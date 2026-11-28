@@ -16,9 +16,9 @@ class DataStreamWebrtcConan(ConanFile):
     generators = "CMakeDeps", "CMakeToolchain"
     requires = (
         f"plotjuggler_sdk/{_SDK_VERSION}",
-        "gtest/1.17.0",
+        "gtest/1.18.0",
         "nlohmann_json/3.12.0",
-        "libdatachannel/0.24.0",
+        "libdatachannel/0.24.8",
         "ixwebsocket/13.0.0",
     )
     default_options = {
