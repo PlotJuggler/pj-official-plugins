@@ -18,7 +18,7 @@ class DataStreamRos2Conan(ConanFile):
     # come from the ROS overlay (osrf/ros image), not Conan.
     requires = (
         f"plotjuggler_sdk/{_SDK_VERSION}",
-        "gtest/1.17.0",
+        "gtest/1.18.0",
         "nlohmann_json/3.12.0",
     )
     default_options = {"*:shared": False}

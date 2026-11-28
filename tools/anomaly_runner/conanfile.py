@@ -26,7 +26,7 @@ class AnomalyRunnerConan(ConanFile):
         "pj_scripting_core/0.2.0",
         "nlohmann_json/3.12.0",
         "libcurl/8.23.0",
-        "gtest/1.17.0",
+        "gtest/1.18.0",
     )
     default_options = {
         "*:shared": False,
