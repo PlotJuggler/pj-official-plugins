@@ -3,7 +3,7 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `parser_ros/`.
 
-## Upcoming
+## [1.5.0] - 2026-11-28
 
 ### Added
 - Navigation messages show in the 3D view: `geometry_msgs/PoseWithCovarianceStamped` (AMCL's pose) and

@@ -3,7 +3,7 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `data_load_mcap/`.
 
-## Upcoming
+## [1.3.7] - 2026-11-28
 
 ### Fixed
 - ROS 2 bags recorded with per-message compression (`compression_mode: message`, zstd) load, also after `mcap filter`; every message used to fail with "Invalid CDR header".
