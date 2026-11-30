@@ -28,6 +28,7 @@ constexpr double kDegPerRad = QuaternionToRPYConverter::kDegPerRad;
 
 // Widget names of the x, y, z, w fields, in slot order.
 constexpr std::array<const char*, 4> kFieldWidgets = {"input_x", "input_y", "input_z", "input_w"};
+constexpr std::string_view kLetters = "xyzw";
 
 std::optional<size_t> fieldSlotOf(std::string_view widget) {
   const auto it = std::find(kFieldWidgets.begin(), kFieldWidgets.end(), widget);
@@ -103,6 +104,18 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
   }
 
   bool onClicked(std::string_view name) override {
+    // "swap_<a>_<b>" exchanges two component fields.
+    if (name.size() == 8 && name.substr(0, 5) == "swap_" && name[6] == '_') {
+      const auto a = qm::namedSlot(name.substr(5, 1));
+      const auto b = qm::namedSlot(name.substr(7, 1));
+      if (a && b && *a != *b) {
+        const auto targets = fields();
+        std::swap(*targets[*a], *targets[*b]);
+        status_msg_ = std::string("Swapped ") + kLetters[*a] + " and " + kLetters[*b] + ".";
+        return true;
+      }
+      return false;
+    }
     if (name == "save_button" && isValid()) {
       // The non-modal PanelEngine ignores requestAccept(), so apply through the toolbox's callback (it owns the
       // host write surface).
