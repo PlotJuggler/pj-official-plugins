@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -15,12 +16,26 @@
 #include <vector>
 
 #include "quaternion_dialog_ui.hpp"
+#include "quaternion_field_match.hpp"
 #include "quaternion_manifest.hpp"
 #include "quaternion_to_rpy.hpp"
 
 namespace {
 
+namespace qm = quaternion_match;
+
 constexpr double kDegPerRad = QuaternionToRPYConverter::kDegPerRad;
+
+// Widget names of the x, y, z, w fields, in slot order.
+constexpr std::array<const char*, 4> kFieldWidgets = {"input_x", "input_y", "input_z", "input_w"};
+
+std::optional<size_t> fieldSlotOf(std::string_view widget) {
+  const auto it = std::find(kFieldWidgets.begin(), kFieldWidgets.end(), widget);
+  if (it == kFieldWidgets.end()) {
+    return std::nullopt;
+  }
+  return static_cast<size_t>(it - kFieldWidgets.begin());
+}
 
 class QuaternionDialog : public PJ::DialogPluginTyped {
  public:
@@ -34,7 +49,11 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
 
   std::string widget_data() override {
     PJ::WidgetData wd;
+    // Each field takes a single series; the frame takes a whole quaternion (any field also accepts one).
     wd.setDropTarget("inputFrame");
+    for (const char* widget : kFieldWidgets) {
+      wd.setDropTarget(widget);
+    }
     wd.setText("input_x", input_x_);
     wd.setText("input_y", input_y_);
     wd.setText("input_z", input_z_);
@@ -95,68 +114,23 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     return false;
   }
 
-  bool onItemsDropped(std::string_view /*name*/, const std::vector<std::string>& items) override {
+  bool onItemsDropped(std::string_view name, const std::vector<std::string>& items) override {
     if (items.empty()) {
       return false;
     }
 
-    const auto& dropped = items.front();
-    auto last_slash = dropped.rfind('/');
-    if (last_slash == std::string::npos) {
-      return false;
+    // A toolbox opened before the data loaded (or before a custom series was created) holds a stale catalog and there
+    // is no toolbox tick, so re-read it on every drop.
+    if (on_refresh_) {
+      on_refresh_();
     }
 
-    std::string prefix = dropped.substr(0, last_slash + 1);
-    std::string suffix = dropped.substr(last_slash + 1);
-
-    static constexpr std::array<std::array<const char*, 4>, 2> kPatterns = {{
-        {{"x", "y", "z", "w"}},
-        {{"qx", "qy", "qz", "qw"}},
-    }};
-
-    auto field_exists = [&](const std::string& field) {
-      return std::find(available_fields_.begin(), available_fields_.end(), field) != available_fields_.end();
-    };
-
-    for (const auto& pattern : kPatterns) {
-      bool suffix_matches = false;
-      for (const auto* p : pattern) {
-        if (suffix == p) {
-          suffix_matches = true;
-          break;
-        }
-      }
-      if (!suffix_matches) {
-        continue;
-      }
-
-      std::string fx = prefix + pattern[0];
-      std::string fy = prefix + pattern[1];
-      std::string fz = prefix + pattern[2];
-      std::string fw = prefix + pattern[3];
-
-      // available_fields_ is filled only in getDialog() and onDataChanged() is not invoked on file load, so a
-      // toolbox opened before any data was loaded has an empty list and would reject every drop. Validate the four
-      // siblings only when the list is populated; otherwise accept the best-effort match (applyTransform()
-      // re-checks against the live catalog on Save).
-      const bool list_known = !available_fields_.empty();
-      if (!list_known || (field_exists(fx) && field_exists(fy) && field_exists(fz) && field_exists(fw))) {
-        input_x_ = fx;
-        input_y_ = fy;
-        input_z_ = fz;
-        input_w_ = fw;
-        output_prefix_ = prefix + "rpy/";
-        status_msg_.clear();
-        // The data snapshot is taken in getDialog() and may be empty; the drop is when the preview's series become
-        // known, so re-read them now. No periodic polling.
-        if (on_refresh_) {
-          on_refresh_();
-        }
-        return true;
-      }
+    if (items.size() == 1) {
+      dropSingle(fieldSlotOf(name), items.front());
+    } else {
+      dropMultiple(items);
     }
-
-    return false;
+    return true;
   }
 
   std::string saveConfig() const override {
@@ -241,6 +215,84 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
   }
 
  private:
+  std::array<std::string*, 4> fields() {
+    return {&input_x_, &input_y_, &input_z_, &input_w_};
+  }
+
+  [[nodiscard]] qm::Fields current() const {
+    return {input_x_, input_y_, input_z_, input_w_};
+  }
+
+  void assign(const qm::Fields& values) {
+    const auto targets = fields();
+    for (size_t i = 0; i < targets.size(); ++i) {
+      *targets[i] = values[i];
+    }
+  }
+
+  // The set fields the catalog does not contain. Empty when there is no catalog, which says nothing about them.
+  [[nodiscard]] std::vector<std::string> notInCatalog(const qm::Fields& candidates) const {
+    std::vector<std::string> missing;
+    for (const auto& field : candidates) {
+      if (!available_fields_.empty() && !field.empty() &&
+          !std::binary_search(available_fields_.begin(), available_fields_.end(), field)) {
+        missing.push_back(field);
+      }
+    }
+    return missing;
+  }
+
+  void setStatusWithMissing(std::string msg) {
+    std::string missing;
+    for (const auto& field : notInCatalog(current())) {
+      missing += (missing.empty() ? "" : ", ") + field;
+    }
+    if (!missing.empty()) {
+      msg += (msg.empty() ? "" : " ") + std::string("Not found in data: ") + missing;
+    }
+    status_msg_ = std::move(msg);
+  }
+
+  void setOutputPrefixFrom(std::string_view dropped) {
+    output_prefix_ = std::string(qm::prefixOf(dropped)) + "rpy/";
+  }
+
+  // `slot` is the field the series was dropped on; empty when it landed on the frame.
+  void dropSingle(std::optional<size_t> slot, const std::string& item) {
+    // x/y/z/w by name: the other three components sit next to it, so fill all four.
+    if (auto siblings = qm::siblingsOf(item); siblings && notInCatalog(*siblings).empty()) {
+      assign(*siblings);
+      setOutputPrefixFrom(item);
+      status_msg_.clear();
+      return;
+    }
+
+    if (!slot) {
+      status_msg_ = "Drop '" + item + "' onto the X, Y, Z or W field.";
+      return;
+    }
+
+    *fields()[*slot] = item;
+    const auto set = current();
+    if (std::count_if(set.begin(), set.end(), [](const auto& s) { return !s.empty(); }) == 1) {
+      setOutputPrefixFrom(item);
+    }
+    setStatusWithMissing({});
+  }
+
+  void dropMultiple(const std::vector<std::string>& items) {
+    const auto targets = fields();
+    if (items.size() > targets.size()) {
+      status_msg_ = "A quaternion has 4 components, but " + std::to_string(items.size()) + " series were dropped.";
+      return;
+    }
+    for (size_t i = 0; i < items.size(); ++i) {
+      *targets[i] = items[i];
+    }
+    setOutputPrefixFrom(items.front());
+    setStatusWithMissing({});
+  }
+
   std::vector<PJ::ChartSeries> computePreview() const {
     auto find = [&](const std::string& name) -> const SeriesData* {
       auto it = series_data_.find(name);
