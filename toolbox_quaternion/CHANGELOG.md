@@ -23,6 +23,10 @@ below; for earlier releases see the git history of `toolbox_quaternion/`.
 - A drop that cannot be matched explains why in the status line, including series missing from the data.
 - Opening the dialog and dropping series read only the four selected series, not every series loaded.
 
+### Fixed
+- The preview chart now plots quaternion series of any numeric type (float32, integers), not only float64. Missing
+  samples leave a gap instead of reading as zero.
+
 ## [1.0.2] - 2026-11-19
 
 ### Added
