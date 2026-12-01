@@ -22,6 +22,30 @@ namespace {
 
 constexpr double kDegPerRad = QuaternionToRPYConverter::kDegPerRad;
 
+// The value column as doubles, whatever its numeric type (PX4 publishes float32 quaternions). Empty for
+// non-numeric columns. Each valuesAs*() is null unless the column has that type.
+template <typename Series>
+std::vector<double> numericValuesAsDouble(const Series& series) {
+  std::vector<double> out;
+  const size_t count = series.timestamps().size();
+  const auto take = [&](const auto* values) {
+    for (size_t i = 0; values != nullptr && i < count; ++i) {
+      out.push_back(static_cast<double>(values[i]));
+    }
+  };
+  take(series.valuesAsFloat64());
+  take(series.valuesAsFloat32());
+  take(series.valuesAsInt8());
+  take(series.valuesAsInt16());
+  take(series.valuesAsInt32());
+  take(series.valuesAsInt64());
+  take(series.valuesAsUint8());
+  take(series.valuesAsUint16());
+  take(series.valuesAsUint32());
+  take(series.valuesAsUint64());
+  return out;
+}
+
 class QuaternionDialog : public PJ::DialogPluginTyped {
  public:
   std::string manifest() const override {
@@ -417,19 +441,18 @@ class QuaternionToolbox : public PJ::ToolboxPluginBase {
         names.push_back(name);
 
         auto series = host.readSeries(f.handle);
-        if (series && series->type() == PJ::PrimitiveType::kFloat64) {
+        if (series) {
           auto ts = series->timestamps();
-          const double* values = series->valuesAsFloat64();
+          std::vector<double> values = numericValuesAsDouble(*series);
           size_t count = ts.size();
 
-          if (values != nullptr) {
+          if (!values.empty()) {
             QuaternionDialog::SeriesData sd;
             sd.timestamps.resize(count);
-            sd.values.resize(count);
             for (size_t i = 0; i < count; ++i) {
               sd.timestamps[i] = static_cast<double>(ts[i]);
-              sd.values[i] = values[i];
             }
+            sd.values = std::move(values);
             data_map[name] = std::move(sd);
           }
         }
