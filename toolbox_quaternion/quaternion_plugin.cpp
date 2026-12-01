@@ -64,6 +64,8 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
         .setChecked("unwrap_check", unwrap_)
         .setChecked("radio_degrees", degrees_)
         .setChecked("radio_radians", !degrees_)
+        .setChecked("radio_idx_xyzw", index_order_ == qm::IndexOrder::kXyzw)
+        .setChecked("radio_idx_wxyz", index_order_ == qm::IndexOrder::kWxyz)
         .setText("status_label", status_msg_)
         .setEnabled("save_button", isValid());
 
@@ -98,6 +100,11 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     }
     if (name == "radio_degrees") {
       degrees_ = checked;
+      return true;
+    }
+    if ((name == "radio_idx_xyzw" || name == "radio_idx_wxyz") && checked) {
+      index_order_ = (name == "radio_idx_xyzw") ? qm::IndexOrder::kXyzw : qm::IndexOrder::kWxyz;
+      remapLastDrop();
       return true;
     }
     return false;
@@ -155,6 +162,7 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     j["output_prefix"] = output_prefix_;
     j["unwrap"] = unwrap_;
     j["degrees"] = degrees_;
+    j["index_order"] = index_order_ == qm::IndexOrder::kWxyz ? "wxyz" : "xyzw";
     return j.dump();
   }
 
@@ -170,6 +178,9 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     output_prefix_ = j.value("output_prefix", std::string{});
     unwrap_ = j.value("unwrap", true);
     degrees_ = j.value("degrees", true);
+    index_order_ =
+        j.value("index_order", std::string{"xyzw"}) == "wxyz" ? qm::IndexOrder::kWxyz : qm::IndexOrder::kXyzw;
+    remap_items_.clear();
     status_msg_.clear();
     return true;
   }
@@ -236,10 +247,13 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     return {input_x_, input_y_, input_z_, input_w_};
   }
 
+  // Sets the fields `values` supplies; empty entries leave the field as it is.
   void assign(const qm::Fields& values) {
     const auto targets = fields();
     for (size_t i = 0; i < targets.size(); ++i) {
-      *targets[i] = values[i];
+      if (!values[i].empty()) {
+        *targets[i] = values[i];
+      }
     }
   }
 
@@ -272,6 +286,8 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
 
   // `slot` is the field the series was dropped on; empty when it landed on the frame.
   void dropSingle(std::optional<size_t> slot, const std::string& item) {
+    remap_items_.clear();
+
     // x/y/z/w by name: the other three components sit next to it, so fill all four.
     if (auto siblings = qm::siblingsOf(item); siblings && notInCatalog(*siblings).empty()) {
       assign(*siblings);
@@ -294,16 +310,38 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
   }
 
   void dropMultiple(const std::vector<std::string>& items) {
-    const auto targets = fields();
-    if (items.size() > targets.size()) {
-      status_msg_ = "A quaternion has 4 components, but " + std::to_string(items.size()) + " series were dropped.";
+    const auto match = qm::matchDropped(items, index_order_);
+    if (!match.ok()) {
+      status_msg_ = match.error;
       return;
     }
-    for (size_t i = 0; i < items.size(); ++i) {
-      *targets[i] = items[i];
-    }
+    assign(match.fields);
     setOutputPrefixFrom(items.front());
-    setStatusWithMissing({});
+
+    // A complete drop that depended on the index order is re-mapped when that setting changes (see remapLastDrop).
+    const bool by_order = match.by != qm::MatchBy::kName;
+    const bool complete =
+        std::none_of(match.fields.begin(), match.fields.end(), [](const auto& s) { return s.empty(); });
+    remap_items_ = (by_order && complete) ? items : std::vector<std::string>{};
+    remap_fields_ = match.fields;
+    setStatusWithMissing(by_order ? orderMessage(match.by) : std::string{});
+  }
+
+  // Re-applies the last order-dependent drop under the new index order, unless the fields were edited since.
+  void remapLastDrop() {
+    if (remap_items_.empty() || current() != remap_fields_) {
+      return;
+    }
+    const auto match = qm::matchDropped(remap_items_, index_order_);
+    assign(match.fields);
+    remap_fields_ = match.fields;
+    status_msg_ = orderMessage(match.by);
+  }
+
+  [[nodiscard]] std::string orderMessage(qm::MatchBy by) const {
+    const char* how =
+        by == qm::MatchBy::kPosition ? "Names not recognised; filled in drop order as " : "Mapped by index as ";
+    return std::string(how) + (index_order_ == qm::IndexOrder::kWxyz ? "wxyz" : "xyzw") + ".";
   }
 
   std::vector<PJ::ChartSeries> computePreview() const {
@@ -361,6 +399,10 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
   std::string output_prefix_ = "rpy/";
   bool unwrap_ = true;
   bool degrees_ = true;
+  qm::IndexOrder index_order_ = qm::IndexOrder::kXyzw;
+  // Last complete drop whose mapping depended on index_order_, and the fields it produced; see remapLastDrop().
+  std::vector<std::string> remap_items_;
+  qm::Fields remap_fields_;
   std::function<void()> on_save_;
   std::function<void()> on_refresh_;
   std::string status_msg_;

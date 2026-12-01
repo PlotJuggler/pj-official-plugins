@@ -102,11 +102,18 @@
              <property name="sizeHint" stdset="0"><size><width>0</width><height>0</height></size></property>
             </spacer>
            </item>
+           <item>
+            <widget class="QLabel" name="hint_label">
+             <property name="text"><string>Drop a series onto a field, or several at once to match them automatically (x/y/z/w, or 0..3 per Index order). Use the Swap buttons to reorder.</string></property>
+             <property name="wordWrap"><bool>true</bool></property>
+             <property name="styleSheet"><string>color: gray; font-size: 10px;</string></property>
+            </widget>
+           </item>
           </layout>
          </widget>
-         <!-- RHS: settings (angle units + unwrap) -->
+         <!-- RHS: settings (angle units + unwrap + index order) -->
          <widget class="QWidget" name="settingsPane">
-          <property name="minimumSize"><size><width>170</width><height>0</height></size></property>
+          <property name="minimumSize"><size><width>260</width><height>0</height></size></property>
           <property name="sizePolicy">
            <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
             <horstretch>0</horstretch>
@@ -120,30 +127,69 @@
            <property name="rightMargin"><number>0</number></property>
            <property name="bottomMargin"><number>8</number></property>
            <item>
-            <!-- Exclusive pair in a horizontal group: the host adapts it into a
-                 segmented DualOptionsWidget (matching the other toolbox dialogs). -->
-            <layout class="QHBoxLayout" name="angleRow">
-             <property name="spacing"><number>0</number></property>
+            <layout class="QHBoxLayout" name="unitRow">
+             <property name="spacing"><number>6</number></property>
              <item>
-              <widget class="QRadioButton" name="radio_radians">
-               <property name="text"><string>Radians</string></property>
-               <attribute name="buttonGroup"><string>angleGroup</string></attribute>
+              <widget class="QLabel" name="unit_label">
+               <property name="text"><string>Unit:</string></property>
               </widget>
              </item>
              <item>
-              <widget class="QRadioButton" name="radio_degrees">
-               <property name="text"><string>Degrees</string></property>
-               <property name="checked"><bool>true</bool></property>
-               <attribute name="buttonGroup"><string>angleGroup</string></attribute>
-              </widget>
+              <!-- Exclusive pair in a horizontal group: the host adapts it into a
+                   segmented DualOptionsWidget (matching the other toolbox dialogs). -->
+              <layout class="QHBoxLayout" name="angleRow">
+               <property name="spacing"><number>0</number></property>
+               <item>
+                <widget class="QRadioButton" name="radio_radians">
+                 <property name="text"><string>Radians</string></property>
+                 <attribute name="buttonGroup"><string>angleGroup</string></attribute>
+                </widget>
+               </item>
+               <item>
+                <widget class="QRadioButton" name="radio_degrees">
+                 <property name="text"><string>Degrees</string></property>
+                 <property name="checked"><bool>true</bool></property>
+                 <attribute name="buttonGroup"><string>angleGroup</string></attribute>
+                </widget>
+               </item>
+              </layout>
              </item>
             </layout>
            </item>
            <item>
             <widget class="QCheckBox" name="unwrap_check">
-             <property name="text"><string>Unwrap Angles</string></property>
+             <property name="text"><string>Unwrap Angles:</string></property>
              <property name="checked"><bool>true</bool></property>
             </widget>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="indexOrderRow">
+             <property name="spacing"><number>6</number></property>
+             <item>
+              <widget class="QLabel" name="index_order_label">
+               <property name="text"><string>Index order:</string></property>
+               <property name="toolTip"><string>Component order of series dropped with bare indices (q/0..q/3 or q/1..q/4). xyzw: ROS. wxyz: PX4, Eigen.</string></property>
+              </widget>
+             </item>
+             <item>
+              <layout class="QHBoxLayout" name="indexRow">
+               <property name="spacing"><number>0</number></property>
+               <item>
+                <widget class="QRadioButton" name="radio_idx_xyzw">
+                 <property name="text"><string>xyzw</string></property>
+                 <property name="checked"><bool>true</bool></property>
+                 <attribute name="buttonGroup"><string>indexOrderGroup</string></attribute>
+                </widget>
+               </item>
+               <item>
+                <widget class="QRadioButton" name="radio_idx_wxyz">
+                 <property name="text"><string>wxyz</string></property>
+                 <attribute name="buttonGroup"><string>indexOrderGroup</string></attribute>
+                </widget>
+               </item>
+              </layout>
+             </item>
+            </layout>
            </item>
            <item>
             <spacer name="optionsSpacer">
@@ -153,6 +199,8 @@
            </item>
            <item>
             <widget class="QLabel" name="status_label">
+             <property name="minimumSize"><size><width>0</width><height>48</height></size></property>
+             <property name="alignment"><set>Qt::AlignLeft|Qt::AlignBottom</set></property>
              <property name="text"><string></string></property>
              <property name="wordWrap"><bool>true</bool></property>
             </widget>
@@ -197,5 +245,6 @@
  </widget>
  <buttongroups>
   <buttongroup name="angleGroup"/>
+  <buttongroup name="indexOrderGroup"/>
  </buttongroups>
 </ui>
