@@ -68,7 +68,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Build every Arrow variant once per run (JFrog first) and hand them to the arrow-consuming
+  # Build every Arrow variant once per run (prebuilt from JFrog when it has them) and hand them to the arrow-consuming
   # plugins as one Conan cache artifact, instead of compiling Arrow (+ boost/grpc/protobuf)
   # in each plugin leg. Arrow's package_id depends on its options, so three variants are primed:
   #   * parquet/snappy: data_load_parquet, data_load_lerobot (~14 min)
@@ -158,8 +158,9 @@ jobs:
             --build=missing -of "$(mktemp -d)"
 
       - name: Upload the Arrow closure to JFrog
-        # The isolated CONAN_HOME holds only the Arrow closure, so "*" publishes exactly that,
-        # priming JFrog so future runs skip the ~50 min Flight build. Idempotent.
+        # The isolated CONAN_HOME holds only the Arrow closure, so "*" publishes what
+        # ConanCenter lacks of it, priming JFrog so future runs skip the ~50 min Flight build.
+        # Idempotent.
         if: github.event_name != 'pull_request' && github.repository == 'PlotJuggler/pj-official-plugins'
         shell: bash
         run: scripts/upload_conan_artifacts.sh

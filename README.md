@@ -50,15 +50,15 @@ webhook/email/command notification; see its [README](tools/anomaly_runner/README
 
 ### Standalone (requires Conan 2.x)
 
-Configure the shared PlotJuggler JFrog Conan remote once per machine. Keeping
-it at index 0 lets Conan try cached PlotJuggler and third-party binaries before
-falling back to ConanCenter:
+Configure the shared PlotJuggler JFrog Conan remote once per machine. It goes
+after ConanCenter: Conan asks ConanCenter first and takes from JFrog only what
+ConanCenter lacks (`plotjuggler_sdk` and the binaries CI built from source).
+Reading is anonymous; only uploading needs a login:
 
 ```bash
+conan remote remove plotjuggler-conan 2>/dev/null || true
 conan remote add plotjuggler-conan \
-  https://plotjuggler.jfrog.io/artifactory/api/conan/plotjuggler-conan \
-  --force --index=0
-conan remote login plotjuggler-conan <user> -p <access-token>
+  https://plotjuggler.jfrog.io/artifactory/api/conan/plotjuggler-conan
 ```
 
 Then build:

@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# Configure the shared PlotJuggler Artifactory repository ahead of ConanCenter.
+# Configure the shared PlotJuggler Artifactory repository behind ConanCenter.
+#
+# ConanCenter is asked first for every recipe and binary, because Artifactory bills each stored and
+# downloaded byte: it serves only what ConanCenter lacks (plotjuggler_sdk, pj_scripting_core, and
+# the binaries CI built from source and upload_conan_artifacts.sh published).
 #
 # The repository allows anonymous READ: without credentials (PRs, fork PRs, local use) the remote is
 # added anonymously; with JFROG_USER / JFROG_TOKEN (push / tag jobs) the script also logs in so
 # upload_conan_artifacts.sh can publish. Keep credentials scoped to the calling workflow step.
 #
-# The remote is a build accelerator, not a correctness requirement: everything it serves is also
-# resolvable from ConanCenter, and ensure_core.sh falls back to building the SDK from its pinned
+# The remote is a build accelerator, not a correctness requirement: a binary it lacks is built
+# from the ConanCenter recipe, and ensure_core.sh falls back to building the SDK from its pinned
 # tag. An unreachable Artifactory therefore degrades to slower builds instead of failing the job;
 # problems surface as ::warning:: in the run summary.
 set -euo pipefail
@@ -20,7 +24,10 @@ drop_remote() {
   conan remote remove "${REMOTE_NAME}" >/dev/null 2>&1 || true
 }
 
-if ! conan remote add "${REMOTE_NAME}" "${REMOTE_URL}" --force --index=0; then
+# Remove before adding: `remote add --force` keeps the position of a remote that already exists,
+# and one registered at index 0 would stay ahead of ConanCenter.
+drop_remote
+if ! conan remote add "${REMOTE_NAME}" "${REMOTE_URL}"; then
   echo "::warning::could not add ${REMOTE_NAME}; resolving from ConanCenter instead"
   drop_remote
   exit 0
@@ -35,8 +42,8 @@ elif ! conan remote login "${REMOTE_NAME}" "${JFROG_USER}" -p "${JFROG_TOKEN}"; 
 fi
 
 first_remote="$(conan remote list 2>/dev/null | sed -n '1s/:.*//p' || true)"
-if [[ "${first_remote}" != "${REMOTE_NAME}" ]]; then
-  echo "::warning::${REMOTE_NAME} is not ordered before ConanCenter (found ${first_remote:-no remote} first); continuing with degraded cache hits"
+if [[ "${first_remote}" == "${REMOTE_NAME}" ]]; then
+  echo "::warning::${REMOTE_NAME} is the first remote (no ConanCenter ahead of it); every package it holds is downloaded from Artifactory"
 fi
 
 conan remote list
