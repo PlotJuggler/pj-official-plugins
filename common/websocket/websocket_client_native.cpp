@@ -24,14 +24,24 @@ struct Client::State {
   EventSink sink;
 };
 
-PJ::Status Client::start(std::string url, EventSink sink, std::vector<std::string> subprotocols) {
+PJ::Status Client::start(
+    std::string url, EventSink sink, std::vector<std::string> subprotocols, ClientOptions options) {
   if (state_ || !sink) {
     return PJ::unexpected(std::string("Client::start needs a fresh socket and an event sink"));
   }
+  // IXWebSocket takes a caFile holding this marker as the PEM itself and anything else as a path.
+  if (!options.ca_pem.empty() && options.ca_pem.find("-----BEGIN CERTIFICATE-----") == std::string::npos) {
+    return PJ::unexpected(std::string("Client::start: ca_pem holds no PEM certificate"));
+  }
   state_ = std::make_shared<State>();
   state_->sink = sink;
+  if (!options.ca_pem.empty() && url.starts_with("wss://")) {
+    ix::SocketTLSOptions tls;
+    tls.caFile = std::move(options.ca_pem);
+    state_->socket.setTLSOptions(tls);
+  }
 #ifndef _WIN32
-  if (url.starts_with("wss://")) {
+  else if (url.starts_with("wss://")) {
     // Debian/Ubuntu, Fedora/RHEL, openSUSE, macOS.
     ix::SocketTLSOptions tls;
     tls.caFile = firstExistingCaFile(

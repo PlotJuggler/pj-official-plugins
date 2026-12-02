@@ -62,6 +62,24 @@ TEST_F(SourceConnectionTest, ALostConnectionWithoutReconnectStopsTheStreamForGoo
   EXPECT_TRUE(fakeSockets().at(0)->stopped);
 }
 
+TEST_F(SourceConnectionTest, EveryAttemptDialsWithTheClientOptions) {
+  Recorder recorder;
+  SourceConnection connection(
+      {.name = "Test device", .connect = 1s, .reconnect = 1ms, .client = {.ca_pem = "-----BEGIN CERTIFICATE-----"}},
+      recorder.handlers());
+  ASSERT_TRUE(connection.start("wss://device.local/ws"));
+  fakeSockets().at(0)->acceptConnection();
+  ASSERT_TRUE(connection.poll());
+  fakeSockets().at(0)->closeFromServer("");
+  ASSERT_TRUE(connection.poll());
+  std::this_thread::sleep_for(5ms);
+  ASSERT_TRUE(connection.poll());
+  ASSERT_EQ(fakeSockets().size(), 2u);
+  for (const auto& socket : fakeSockets()) {
+    EXPECT_EQ(socket->options.ca_pem, "-----BEGIN CERTIFICATE-----");
+  }
+}
+
 TEST_F(SourceConnectionTest, MessagesNameTheUrlWithoutItsSecrets) {
   Recorder recorder;
   SourceConnection connection({.name = "Test bridge", .connect = 1s, .reconnect = std::nullopt}, recorder.handlers());

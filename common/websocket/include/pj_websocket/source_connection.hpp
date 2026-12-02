@@ -34,6 +34,8 @@ struct SourceConnectionOptions {
   /// failing stops the stream.
   std::optional<std::chrono::milliseconds> reconnect;
   size_t inbound_queue_bytes = EventQueue::kDefaultMaxBytes;
+  /// Each attempt's Client::start options, e.g. a device's own root CA.
+  ClientOptions client;
 };
 
 class SourceConnection {
@@ -174,7 +176,7 @@ class SourceConnection {
     drop_warning_ = {};  // the new queue counts its drops from zero
     socket_ = std::make_unique<Client>();
     deadline_ = Clock::now() + options_.connect;
-    return socket_->start(url_, events_, subprotocols_);
+    return socket_->start(url_, events_, subprotocols_, options_.client);
   }
 
   void pump() {
