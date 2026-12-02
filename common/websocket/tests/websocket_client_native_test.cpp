@@ -132,6 +132,13 @@ TEST(WebSocketClientNativeTest, TlsTrustsTheFirstCaBundleThatExists) {
   std::filesystem::remove(bundle);
 }
 
+TEST(WebSocketClientNativeTest, StartRefusesACaThatIsNoPem) {
+  // IXWebSocket would read it as a file path.
+  auto events = std::make_shared<EventQueue>();
+  Client socket;
+  EXPECT_FALSE(socket.start("wss://localhost:1", events, {}, {.ca_pem = "/etc/ssl/cert.pem"}));
+}
+
 /// The Sec-WebSocket-Protocol header of the upgrade request a Client sends when offering
 /// `subprotocols`, as an in-process server sees it.
 std::string offeredSubprotocols(std::vector<std::string> subprotocols) {

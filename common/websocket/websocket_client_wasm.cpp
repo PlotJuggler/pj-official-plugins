@@ -175,7 +175,9 @@ void closeSocket(Task& task) {
 
 }  // namespace
 
-PJ::Status Client::start(std::string url, EventSink sink, std::vector<std::string> subprotocols) {
+// ClientOptions do not apply: the browser verifies wss:// against its own certificate store.
+PJ::Status Client::start(
+    std::string url, EventSink sink, std::vector<std::string> subprotocols, ClientOptions /*options*/) {
   if (state_ || !sink) {
     return PJ::unexpected(std::string("Client::start needs a fresh socket and an event sink"));
   }
