@@ -1,0 +1,184 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>CansubDialog</class>
+ <widget class="QDialog" name="CansubDialog">
+  <property name="geometry">
+   <rect>
+    <x>0</x>
+    <y>0</y>
+    <width>520</width>
+    <height>420</height>
+   </rect>
+  </property>
+  <property name="windowTitle">
+   <string>CANsub</string>
+  </property>
+  <layout class="QVBoxLayout" name="verticalLayout">
+   <property name="spacing"><number>0</number></property>
+   <property name="leftMargin"><number>0</number></property>
+   <property name="topMargin"><number>0</number></property>
+   <property name="rightMargin"><number>0</number></property>
+   <property name="bottomMargin"><number>0</number></property>
+   <item>
+    <widget class="SectionHeaderBand" name="connectionBanner">
+     <property name="text"><string>Device</string></property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QWidget" name="deviceWrap" native="true">
+     <layout class="QGridLayout" name="deviceLayout" columnstretch="0,1">
+      <property name="leftMargin"><number>9</number></property>
+      <property name="topMargin"><number>6</number></property>
+      <property name="rightMargin"><number>9</number></property>
+      <property name="bottomMargin"><number>9</number></property>
+      <item row="0" column="0">
+       <widget class="QLabel" name="labelHost">
+        <property name="text"><string>Host:</string></property>
+       </widget>
+      </item>
+      <item row="0" column="1">
+       <widget class="QLineEdit" name="lineEditHost">
+        <property name="toolTip"><string>The CANsub's host name: its device ID with -eth.local (Ethernet) or -usb.local (USB), e.g. 1c7cdf7e-eth.local. The stream is verified against the CANsub root certificate, which names the host, not its IP address.</string></property>
+       </widget>
+      </item>
+      <item row="1" column="0">
+       <widget class="QLabel" name="labelChannel">
+        <property name="text"><string>Channel:</string></property>
+       </widget>
+      </item>
+      <item row="1" column="1">
+       <widget class="QComboBox" name="comboChannel">
+        <property name="toolTip"><string>The CAN channel to stream. The CANsub serves one client per channel.</string></property>
+       </widget>
+      </item>
+      <item row="2" column="0" colspan="2">
+       <widget class="QLabel" name="labelStatus">
+        <property name="text"><string>The host name, not the IP address: e.g. 1c7cdf7e-eth.local (Ethernet) or 1c7cdf7e-usb.local (USB)</string></property>
+        <property name="wordWrap"><bool>true</bool></property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
+    <widget class="SectionHeaderBand" name="busBanner">
+     <property name="text"><string>CAN bus</string></property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QWidget" name="busWrap" native="true">
+     <layout class="QGridLayout" name="busLayout" columnstretch="0,1">
+      <property name="leftMargin"><number>9</number></property>
+      <property name="topMargin"><number>6</number></property>
+      <property name="rightMargin"><number>9</number></property>
+      <property name="bottomMargin"><number>9</number></property>
+      <item row="0" column="0">
+       <widget class="QLabel" name="labelNominal">
+        <property name="text"><string>Bit rate:</string></property>
+       </widget>
+      </item>
+      <item row="0" column="1">
+       <widget class="QComboBox" name="comboNominal"/>
+      </item>
+      <item row="1" column="0">
+       <widget class="QLabel" name="labelData">
+        <property name="text"><string>Data bit rate:</string></property>
+       </widget>
+      </item>
+      <item row="1" column="1">
+       <widget class="QComboBox" name="comboData">
+        <property name="toolTip"><string>The data phase of CAN FD frames with bit rate switching</string></property>
+       </widget>
+      </item>
+      <item row="2" column="0">
+       <widget class="QLabel" name="labelSamplePoint">
+        <property name="text"><string>Sample point:</string></property>
+       </widget>
+      </item>
+      <item row="2" column="1">
+       <widget class="QComboBox" name="comboSamplePoint"/>
+      </item>
+      <item row="3" column="0" colspan="2">
+       <widget class="QCheckBox" name="checkListenOnly">
+        <property name="text"><string>Listen only (no ACK on the bus)</string></property>
+       </widget>
+      </item>
+      <item row="4" column="0" colspan="2">
+       <widget class="QLabel" name="labelPhy">
+        <property name="wordWrap"><bool>true</bool></property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
+    <widget class="SectionHeaderBand" name="decodingBanner">
+     <property name="text"><string>Decoding</string></property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QWidget" name="decodingWrap" native="true">
+     <layout class="QGridLayout" name="decodingLayout" columnstretch="0,1,0,0">
+      <property name="leftMargin"><number>9</number></property>
+      <property name="topMargin"><number>6</number></property>
+      <property name="rightMargin"><number>9</number></property>
+      <property name="bottomMargin"><number>9</number></property>
+      <item row="0" column="0">
+       <widget class="QLabel" name="labelDbcTitle">
+        <property name="text"><string>DBC:</string></property>
+       </widget>
+      </item>
+      <item row="0" column="1">
+       <widget class="QLabel" name="labelDbc">
+        <property name="text"><string>none</string></property>
+       </widget>
+      </item>
+      <item row="0" column="2">
+       <widget class="QPushButton" name="buttonDbc">
+        <property name="text"><string>Choose .dbc...</string></property>
+       </widget>
+      </item>
+      <item row="0" column="3">
+       <widget class="QPushButton" name="buttonClearDbc">
+        <property name="text"><string>Clear</string></property>
+       </widget>
+      </item>
+      <item row="1" column="0">
+       <widget class="QLabel" name="labelProtocol">
+        <property name="text"><string>Protocol:</string></property>
+       </widget>
+      </item>
+      <item row="1" column="1" colspan="3">
+       <widget class="QComboBox" name="comboProtocol">
+        <property name="toolTip"><string>J1939 and NMEA 2000 match messages by PGN, from any source address</string></property>
+       </widget>
+      </item>
+      <item row="2" column="0" colspan="4">
+       <widget class="QCheckBox" name="checkRawFrames">
+        <property name="text"><string>Raw frames (byte0..byteN) for IDs the DBC does not decode</string></property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
+    <spacer name="verticalSpacer">
+     <property name="orientation"><enum>Qt::Vertical</enum></property>
+     <property name="sizeHint" stdset="0"><size><width>20</width><height>10</height></size></property>
+    </spacer>
+   </item>
+   <item>
+    <widget class="QDialogButtonBox" name="buttonBox">
+     <property name="standardButtons">
+      <set>QDialogButtonBox::Cancel|QDialogButtonBox::Ok</set>
+     </property>
+     <property name="centerButtons">
+      <bool>true</bool>
+     </property>
+    </widget>
+   </item>
+  </layout>
+ </widget>
+ <resources/>
+ <connections/>
+</ui>

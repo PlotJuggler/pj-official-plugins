@@ -1,0 +1,23 @@
+{
+  "id": "cansub-stream",
+  "name": "CANsub CAN interface",
+  "version": "0.1.0",
+  "description": "Live CAN from a CSS Electronics CANsub over its WebSocket API, decoded to signals via DBC (J1939 and NMEA 2000 by PGN).",
+  "author": "PlotJuggler Team",
+  "publisher": "PlotJuggler",
+  "website": "https://github.com/PlotJuggler/pj-official-plugins",
+  "repository": "https://github.com/PlotJuggler/pj-official-plugins",
+  "license": "MIT",
+  "icon_url": "",
+  "category": "data_stream",
+  "tags": [
+    "cansub",
+    "can",
+    "can-fd",
+    "automotive",
+    "stream",
+    "realtime"
+  ],
+  "min_sdk_required": "0.28.0",
+  "min_plotjuggler_version": "4.2.0"
+}

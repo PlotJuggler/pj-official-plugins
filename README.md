@@ -28,6 +28,7 @@
 | [![data_stream_mqtt](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_stream_mqtt.json)](data_stream_mqtt/) | DataSource | MQTT streaming |
 | [![data_stream_foxglove_bridge](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_stream_foxglove_bridge.json)](data_stream_foxglove_bridge/) | DataSource | Foxglove WebSocket bridge |
 | [![data_stream_pj_bridge](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_stream_pj_bridge.json)](data_stream_pj_bridge/) | DataSource | PlotJuggler WebSocket bridge |
+| [data_stream_cansub](data_stream_cansub/) | DataSource | CANsub live CAN stream (DBC decode) |
 | [![data_stream_ros2](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_stream_ros2.json)](data_stream_ros2/) | DataSource | ROS 2 topic streaming |
 | [![data_stream_udp](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_stream_udp.json)](data_stream_udp/) | DataSource | UDP unicast/multicast streaming |
 | [![data_stream_webrtc](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_stream_webrtc.json)](data_stream_webrtc/) | DataSource | WebRTC live H.264 video streaming |
@@ -241,6 +242,7 @@ available (`scripts/ensure_core.sh`).
 | mdflib | data_load_mf4 |
 | dbc_parser_cpp + fast_float | data_load_mf4, data_load_blf, data_load_candump (shared `common/can_dbc`) |
 | lblf | data_load_blf |
+| c-cpp-sdk-cansub (its stream decoder only) | data_stream_cansub |
 
 ### Pinned transitive dependencies
 
