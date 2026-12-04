@@ -3,6 +3,14 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `parser_ros/`.
 
+## Upcoming
+
+### Fixed
+- `pal_statistics_msgs` values whose names list contains an empty or repeated name are plotted. Each such value
+  gets its own series (`unnamed_<index>`, `<name>#<n>`); before, every record of the topic was lost.
+- `pal_statistics_msgs` values recorded before their names message are kept and written once the names arrive,
+  instead of being dropped and leaving `header/stamp` and `header/frame_id` series on the topic.
+
 ## [1.5.0] - 2026-11-28
 
 ### Added

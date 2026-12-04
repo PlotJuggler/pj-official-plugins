@@ -5819,4 +5819,117 @@ TEST(RosParserReuseTest, TFMessageOfChangingFramesMatchesFreshInstance) {
   expectReuseMatchesFresh("tf2_msgs/msg/TFMessage", kTFMessageDef, payloads);
 }
 
+// pal_statistics_msgs: names and values arrive on two topics, matched by the topic prefix and names_version.
+static const char* kPalHeaderDef =
+    "================\n"
+    "MSG: std_msgs/Header\n"
+    "builtin_interfaces/Time stamp\n"
+    "string frame_id\n"
+    "================\n"
+    "MSG: builtin_interfaces/Time\n"
+    "int32 sec\nuint32 nanosec\n";
+
+std::string palNamesDef() {
+  return std::string("std_msgs/Header header\nstring[] names\nuint32 names_version\n") + kPalHeaderDef;
+}
+
+std::string palValuesDef() {
+  return std::string("std_msgs/Header header\nfloat64[] values\nuint32 names_version\n") + kPalHeaderDef;
+}
+
+struct PalStatisticsTopics {
+  RosParserFixture names;
+  RosParserFixture values;
+
+  void setUp(const std::string& prefix) {
+    names.setUp();
+    values.setUp();
+    ASSERT_TRUE(names.handle.loadConfig(nlohmann::json{{"topic_name", prefix + "/names"}}.dump()));
+    ASSERT_TRUE(values.handle.loadConfig(nlohmann::json{{"topic_name", prefix + "/values"}}.dump()));
+    ASSERT_TRUE(names.bindSchema("pal_statistics_msgs/StatisticsNames", palNamesDef()));
+    ASSERT_TRUE(values.bindSchema("pal_statistics_msgs/StatisticsValues", palValuesDef()));
+  }
+
+  bool parseNames(const std::vector<std::string>& list, uint32_t version, int64_t ts) {
+    const auto payload = serializeCdr([&](RosMsgParser::NanoCDR_Serializer& enc) {
+      serializeHeader(enc, 0, 0, "");
+      enc.serializeUInt32(static_cast<uint32_t>(list.size()));
+      for (const auto& name : list) {
+        enc.serializeString(name);
+      }
+      enc.serializeUInt32(version);
+    });
+    return names.parse(payload, ts);
+  }
+
+  bool parseValues(const std::vector<double>& list, uint32_t version, int64_t ts) {
+    const auto payload = serializeCdr([&](RosMsgParser::NanoCDR_Serializer& enc) {
+      serializeHeader(enc, 0, 0, "");
+      enc.serializeUInt32(static_cast<uint32_t>(list.size()));
+      for (double v : list) {
+        enc.serialize(RosMsgParser::FLOAT64, RosMsgParser::Variant(v));
+      }
+      enc.serializeUInt32(version);
+    });
+    return values.parse(payload, ts);
+  }
+};
+
+// Value of a field of a recorded row; a missing field fails the test instead of crashing it.
+double palValue(const PJ::sdk::testing::RecordedRow& row, const std::string& name) {
+  const auto* field = findField(row, name);
+  EXPECT_NE(field, nullptr) << "no field " << name;
+  return field != nullptr ? field->numeric : std::numeric_limits<double>::quiet_NaN();
+}
+
+std::vector<std::string> fieldNames(const PJ::sdk::testing::RecordedRow& row) {
+  std::vector<std::string> out;
+  for (const auto& f : row.fields) {
+    out.push_back(f.name);
+  }
+  return out;
+}
+
+TEST(RosParserTest, PalStatisticsEmptyAndRepeatedNamesGetDistinctFields) {
+  PalStatisticsTopics t;
+  t.setUp("/pal_empty_names/statistics");
+  ASSERT_TRUE(t.parseNames({"a", "", "", "b", "a"}, 1, 1000));
+  ASSERT_TRUE(t.parseValues({1.0, 2.0, 3.0, 4.0, 5.0}, 1, 2000));
+
+  ASSERT_EQ(t.values.recorder.rows().size(), 1u);
+  const auto& row = t.values.recorder.rows()[0];
+  EXPECT_EQ(fieldNames(row), (std::vector<std::string>{"/a", "/unnamed_1", "/unnamed_2", "/b", "/a#1"}));
+  EXPECT_DOUBLE_EQ(palValue(row, "/unnamed_2"), 3.0);
+  EXPECT_DOUBLE_EQ(palValue(row, "/a#1"), 5.0);
+}
+
+TEST(RosParserTest, PalStatisticsValuesBeforeNamesAreEmittedWhenNamesArrive) {
+  PalStatisticsTopics t;
+  t.setUp("/pal_values_first/statistics");
+  ASSERT_TRUE(t.parseValues({1.0, 2.0}, 7, 1000));
+  ASSERT_TRUE(t.parseValues({3.0, 4.0}, 7, 2000));
+  EXPECT_TRUE(t.values.recorder.rows().empty());
+
+  ASSERT_TRUE(t.parseNames({"x", "y"}, 7, 1000));
+  ASSERT_TRUE(t.parseValues({5.0, 6.0}, 7, 3000));
+
+  // Buffered records land on the values topic, with their own timestamps, before the record that flushed them.
+  EXPECT_TRUE(t.names.recorder.rows().empty());
+  const auto& rows = t.values.recorder.rows();
+  ASSERT_EQ(rows.size(), 3u);
+  EXPECT_EQ(rows[0].timestamp, 1000);
+  EXPECT_EQ(rows[1].timestamp, 2000);
+  EXPECT_EQ(rows[2].timestamp, 3000);
+  EXPECT_DOUBLE_EQ(palValue(rows[0], "/x"), 1.0);
+  EXPECT_DOUBLE_EQ(palValue(rows[1], "/y"), 4.0);
+  EXPECT_DOUBLE_EQ(palValue(rows[2], "/x"), 5.0);
+}
+
+TEST(RosParserTest, PalStatisticsValuesWithoutNamesLeaveNoHeaderFields) {
+  PalStatisticsTopics t;
+  t.setUp("/pal_no_names/statistics");
+  ASSERT_TRUE(t.parseValues({1.0, 2.0}, 3, 1000));
+  EXPECT_TRUE(t.values.recorder.rows().empty());
+}
+
 }  // namespace
