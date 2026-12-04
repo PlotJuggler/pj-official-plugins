@@ -33,10 +33,10 @@ class PjOfficialPluginsConan(ConanFile):
         "lz4/1.9.4",
         "zstd/1.5.7",
         "date/3.0.4",
-        "gtest/1.17.0",
+        "gtest/1.18.0",
         "ixwebsocket/12.0.0",
-        "libdatachannel/0.24.0",
-        "asio/1.28.2",
+        "libdatachannel/0.24.8",
+        "asio/1.38.2",
         "liblsl/1.16.2",
         # data_load_mp4 / data_load_lerobot (via common/pj_video_demux).
         "ffmpeg/8.1.2",

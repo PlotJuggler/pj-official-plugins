@@ -18,7 +18,7 @@ class DataLoadBlfConan(ConanFile):
     # pj_can_dbc lib.
     requires = (
         f"plotjuggler_sdk/{_SDK_VERSION}",
-        "gtest/1.17.0",
+        "gtest/1.18.0",
         "nlohmann_json/3.12.0",
         "zlib/1.3.2",
     )

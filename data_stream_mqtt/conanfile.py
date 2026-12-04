@@ -16,7 +16,7 @@ class DataStreamMqttConan(ConanFile):
     generators = "CMakeDeps", "CMakeToolchain"
     requires = (
         f"plotjuggler_sdk/{_SDK_VERSION}",
-        "gtest/1.17.0",
+        "gtest/1.18.0",
         "nlohmann_json/3.12.0",
         "paho-mqtt-cpp/1.6.0",
     )

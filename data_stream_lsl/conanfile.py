@@ -27,7 +27,7 @@ class DataStreamLslConan(ConanFile):
 
     def requirements(self):
         self.requires(f"plotjuggler_sdk/{_SDK_VERSION}")
-        self.requires("gtest/1.17.0")
+        self.requires("gtest/1.18.0")
         self.requires("nlohmann_json/3.12.0")
         self.requires("liblsl/1.16.2")
         # liblsl depends on pugixml/1.13, whose upstream CMakeLists declares a
