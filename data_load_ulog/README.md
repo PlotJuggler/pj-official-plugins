@@ -19,6 +19,9 @@ Requires PlotJuggler 4.2 or later.
 - Embedded log messages become `kLog` objects on the object topic `_log`, for the Log panel: severity `0`..`7` maps to
   fatal (0-2), error, warning, info (5-6), debug; a PX4 module prefix (`[commander] ...`) becomes the source, and the
   tag of a tagged message the category.
+- The vehicle pose becomes frame transforms on the object topic `_tf`, for the 3D view: `map` (ENU, z up) → `local_ned`
+  (static) → `vehicle_ned` (`vehicle_local_position` x, y, z) → `body_frd` (`vehicle_attitude` q). Each edge comes at
+  its own topic's rate; only instance 0 is used, and a non-finite sample writes no transform.
 - No load dialog. The INFO messages and the last value of each parameter are also published as dataset metadata
   (`info`, `parameters`), shown in the host's dataset info view.
 - Truncated or partially corrupt files import everything decodable; recoverable parse problems are reported as a
