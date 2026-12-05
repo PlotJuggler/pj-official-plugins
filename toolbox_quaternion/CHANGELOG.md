@@ -13,9 +13,9 @@ below; for earlier releases see the git history of `toolbox_quaternion/`.
   trailing `/data` or `/value`. Series whose names give no hint fill the components in name order, starting at the
   field they were dropped on. More than four series, or two series naming the same component, are rejected with a
   message.
-- "Index order" setting (xyzw for ROS, wxyz for PX4/Eigen) selects how indices and name order map to components. It is
-  saved with the layout, re-maps the last drop that depended on it, and is disabled when every input names its
-  component.
+- "Index order" setting selects how indices and name order map to components: wxyz (the default, as in PX4 and
+  MAVLink) or xyzw. It is saved with the layout, re-maps the last drop that depended on it, and is disabled when every
+  input names its component.
 
 ### Changed
 - The output prefix follows the inputs on every drop: it is their common path plus `rpy/`.

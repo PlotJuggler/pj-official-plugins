@@ -172,7 +172,7 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     degrees_ = j.value("degrees", true);
     const auto order = j.find("index_order");
     index_order_ =
-        (order != j.end() && order->is_string() && *order == "wxyz") ? qm::IndexOrder::kWxyz : qm::IndexOrder::kXyzw;
+        (order != j.end() && order->is_string() && *order == "xyzw") ? qm::IndexOrder::kXyzw : qm::IndexOrder::kWxyz;
     remap_items_.clear();
     status_msg_.clear();
     return true;
@@ -409,7 +409,8 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
   std::string output_prefix_ = "rpy/";
   bool unwrap_ = true;
   bool degrees_ = true;
-  qm::IndexOrder index_order_ = qm::IndexOrder::kXyzw;
+  // Scalar first: the order of PX4 ULog and MAVLink quaternion arrays, the common sources of unnamed components.
+  qm::IndexOrder index_order_ = qm::IndexOrder::kWxyz;
   // Last complete drop whose mapping depended on index_order_, and the fields it produced; see remapLastDrop().
   std::vector<std::string> remap_items_;
   qm::Fields remap_fields_;
