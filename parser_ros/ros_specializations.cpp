@@ -1,9 +1,11 @@
 #include <data_tamer_v2/data_tamer_parser.hpp>
+#include <deque>
 #include <queue>
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 
 #include "ros_parser_internal.hpp"
 
@@ -14,9 +16,34 @@ namespace {
 // Cross-message state, shared by the parser instances of a thread.
 thread_local std::unordered_map<uint64_t, DataTamerParser::Schema> g_data_tamer_schemas;
 
-// PAL Statistics: outer key = stripped topic prefix, inner key = names_version
+// PAL Statistics: outer key = stripped topic prefix, inner key = names_version. The names are stored as field
+// segments: never empty and unique within one version (see palStatisticsFieldNames).
 thread_local std::unordered_map<std::string, std::unordered_map<uint32_t, std::vector<std::string>>>
     g_pal_statistics_names;
+
+// PAL Statistics values that arrived before their names, same keys, in arrival order. The values parser writes
+// them out once the names are known, so they land on the values topic. A recorder latches the names message and
+// can store it after the first values; the byte cap bounds what a names message that never comes can cost.
+thread_local std::unordered_map<
+    std::string, std::unordered_map<uint32_t, std::deque<std::pair<int64_t, std::vector<double>>>>>
+    g_pal_statistics_values_buffer;
+thread_local size_t g_pal_statistics_buffered_bytes = 0;
+constexpr size_t kPalStatisticsBufferBytes = size_t{64} << 20;
+
+// An empty name becomes "unnamed_<index>" and a repeated one gets "#<n>": every value keeps its own series.
+std::vector<std::string> palStatisticsFieldNames(std::vector<std::string> names) {
+  std::unordered_map<std::string, int> seen;
+  for (size_t i = 0; i < names.size(); i++) {
+    if (names[i].empty()) {
+      names[i] = "unnamed_" + std::to_string(i);
+    }
+    const int repeats = seen[names[i]]++;
+    if (repeats > 0) {
+      names[i] += "#" + std::to_string(repeats);
+    }
+  }
+  return names;
+}
 
 // TSL: keyed by definition hash
 thread_local std::unordered_map<uint64_t, std::vector<std::string>> g_tsl_definitions;
@@ -396,12 +423,11 @@ void RosParser::handlePalStatisticsNames() {
   }
   uint32_t version = deserializer_->deserializeUInt32();
 
-  g_pal_statistics_names[pal_statistics_key_][version] = std::move(names);
+  g_pal_statistics_names[pal_statistics_key_][version] = palStatisticsFieldNames(std::move(names));
 }
 
 void RosParser::handlePalStatisticsValues() {
-  const auto& h = readHeader();
-  emitHeader(h);
+  readHeader();  // Named fields only: no header series.
 
   auto& values = statistics_values_;
   values.resize(readArrayCount(sizeof(double)));
@@ -410,23 +436,44 @@ void RosParser::handlePalStatisticsValues() {
   }
   uint32_t version = deserializer_->deserializeUInt32();
 
-  auto topic_it = g_pal_statistics_names.find(pal_statistics_key_);
-  if (topic_it == g_pal_statistics_names.end()) {
+  const std::vector<std::string>* names = nullptr;
+  if (auto topic_it = g_pal_statistics_names.find(pal_statistics_key_); topic_it != g_pal_statistics_names.end()) {
+    if (auto ver_it = topic_it->second.find(version); ver_it != topic_it->second.end()) {
+      names = &ver_it->second;
+    }
+  }
+
+  auto buffer_topic_it = g_pal_statistics_values_buffer.find(pal_statistics_key_);
+  if (names == nullptr) {
+    const size_t bytes = values.size() * sizeof(double);
+    if (g_pal_statistics_buffered_bytes + bytes <= kPalStatisticsBufferBytes) {
+      g_pal_statistics_values_buffer[pal_statistics_key_][version].emplace_back(current_timestamp_, values);
+      g_pal_statistics_buffered_bytes += bytes;
+    }
     return;
   }
 
-  auto ver_it = topic_it->second.find(version);
-  if (ver_it == topic_it->second.end()) {
-    return;
-  }
-
-  const auto& names = ver_it->second;
-  size_t n = std::min(names.size(), values.size());
-  // Named fields only: drops the header series emitted above.
-  fields_.clear();
   path_.assign("/");
+  if (buffer_topic_it != g_pal_statistics_values_buffer.end()) {
+    if (auto queue_it = buffer_topic_it->second.find(version); queue_it != buffer_topic_it->second.end()) {
+      for (const auto& [buffered_ts, buffered_values] : queue_it->second) {
+        fields_.clear();
+        const size_t n = std::min(names->size(), buffered_values.size());
+        for (size_t i = 0; i < n; i++) {
+          addFieldAt((*names)[i], buffered_values[i]);
+        }
+        // Best effort, like the TSL flush: one rejected record must not cost the current one.
+        (void)emitRecord(buffered_ts);
+        g_pal_statistics_buffered_bytes -= buffered_values.size() * sizeof(double);
+      }
+      buffer_topic_it->second.erase(queue_it);
+    }
+  }
+
+  fields_.clear();
+  const size_t n = std::min(names->size(), values.size());
   for (size_t i = 0; i < n; i++) {
-    addFieldAt(names[i], values[i]);
+    addFieldAt((*names)[i], values[i]);
   }
 }
 
