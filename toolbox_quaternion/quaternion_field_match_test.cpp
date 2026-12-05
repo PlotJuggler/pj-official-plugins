@@ -88,27 +88,99 @@ TEST(QuaternionFieldMatch, DotSeparatedComponentsAreRecognised) {
   EXPECT_EQ((*named)[qm::kW], "pose.orientation.w");
 }
 
-TEST(QuaternionFieldMatch, UnrecognisedNamesFillInDropOrder) {
-  auto r = qm::matchDropped(Items{"a/alpha", "a/beta", "a/gamma", "a/delta"}, qm::IndexOrder::kXyzw);
+TEST(QuaternionFieldMatch, UnrecognisedNamesFillInNameOrder) {
+  auto r = qm::matchDropped(Items{"a/s1", "a/s2", "a/s3", "a/s4"}, qm::IndexOrder::kXyzw);
   ASSERT_TRUE(r.ok());
   EXPECT_EQ(r.by, qm::MatchBy::kPosition);
-  EXPECT_EQ(r.fields[qm::kX], "a/alpha");
-  EXPECT_EQ(r.fields[qm::kW], "a/delta");
+  EXPECT_EQ(r.fields[qm::kX], "a/s1");
+  EXPECT_EQ(r.fields[qm::kW], "a/s4");
 
-  auto wxyz = qm::matchDropped(Items{"a/alpha", "a/beta", "a/gamma", "a/delta"}, qm::IndexOrder::kWxyz);
+  auto wxyz = qm::matchDropped(Items{"a/s1", "a/s2", "a/s3", "a/s4"}, qm::IndexOrder::kWxyz);
   ASSERT_TRUE(wxyz.ok());
-  EXPECT_EQ(wxyz.fields[qm::kW], "a/alpha");
-  EXPECT_EQ(wxyz.fields[qm::kZ], "a/delta");
+  EXPECT_EQ(wxyz.fields[qm::kW], "a/s1");
+  EXPECT_EQ(wxyz.fields[qm::kZ], "a/s4");
 }
 
-TEST(QuaternionFieldMatch, MixedOrDuplicateOrOutOfRangeNamesFallBackToDropOrder) {
-  for (const auto& items : {Items{"a/x", "a/1"}, Items{"a/x", "b/x"}, Items{"a/0", "a/7"}}) {
+TEST(QuaternionFieldMatch, MixedOrOutOfRangeNamesFallBackToNameOrder) {
+  for (const auto& items : {Items{"a/x", "a/1"}, Items{"a/0", "a/7"}}) {
     auto r = qm::matchDropped(items, qm::IndexOrder::kXyzw);
     ASSERT_TRUE(r.ok());
     EXPECT_EQ(r.by, qm::MatchBy::kPosition);
-    EXPECT_EQ(r.fields[qm::kX], items[0]);
-    EXPECT_EQ(r.fields[qm::kY], items[1]);
   }
+}
+
+TEST(QuaternionFieldMatch, TwoSeriesNamingTheSameComponentAreRejected) {
+  EXPECT_FALSE(qm::matchDropped(Items{"imu1/x", "imu1/y", "imu2/x", "imu2/y"}, qm::IndexOrder::kXyzw).ok());
+  EXPECT_FALSE(qm::matchDropped(Items{"a/q.00", "b/q.00"}, qm::IndexOrder::kWxyz).ok());
+}
+
+TEST(QuaternionFieldMatch, ComponentAfterASeparatorIsRecognised) {
+  for (const auto& items :
+       {Items{"o/quat_w", "o/quat_x", "o/quat_y", "o/quat_z"},
+        Items{"o/orientation.w", "o/orientation.x", "o/orientation.y", "o/orientation.z"},
+        // EuRoC ground truth CSV headers carry a unit annotation.
+        Items{"gt/q_RS_w []", "gt/q_RS_x []", "gt/q_RS_y []", "gt/q_RS_z []"}}) {
+    auto r = qm::matchDropped(items, qm::IndexOrder::kXyzw);
+    ASSERT_TRUE(r.ok()) << items[0];
+    EXPECT_EQ(r.by, qm::MatchBy::kName);
+    EXPECT_EQ(r.fields[qm::kW], items[0]);
+    EXPECT_EQ(r.fields[qm::kX], items[1]);
+  }
+  EXPECT_FALSE(qm::namedSlot("a/raw"));
+  EXPECT_FALSE(qm::namedSlot("a/index"));
+}
+
+TEST(QuaternionFieldMatch, DataAndValueWrappersAreLookedThrough) {
+  auto r = qm::matchDropped(Items{"q/w/data", "q/x/data", "q/y/data", "q/z/data"}, qm::IndexOrder::kXyzw);
+  ASSERT_TRUE(r.ok());
+  EXPECT_EQ(r.by, qm::MatchBy::kName);
+  EXPECT_EQ(r.fields[qm::kX], "q/x/data");
+
+  auto siblings = qm::siblingsOf("tf/qz/value");
+  ASSERT_TRUE(siblings);
+  EXPECT_EQ((*siblings)[qm::kW], "tf/qw/value");
+}
+
+TEST(QuaternionFieldMatch, IndexOfAnyStemIsRecognised) {
+  auto r = qm::matchDropped(
+      Items{"o/orientation[0]", "o/orientation[1]", "o/orientation[2]", "o/orientation[3]"}, qm::IndexOrder::kXyzw);
+  ASSERT_TRUE(r.ok());
+  EXPECT_EQ(r.by, qm::MatchBy::kIndex);
+  EXPECT_EQ(r.fields[qm::kW], "o/orientation[3]");
+
+  EXPECT_EQ(qm::componentOf("a/quat_2").index, 2u);
+  EXPECT_EQ(qm::componentOf("a/q2").index, 2u);
+  // Matrix cells are not quaternion components.
+  EXPECT_FALSE(qm::componentOf("a/m[0][1]").index);
+  EXPECT_FALSE(qm::componentOf("a/m_1_2").index);
+}
+
+TEST(QuaternionFieldMatch, PositionFillUsesNaturalNameOrder) {
+  // The host delivers a drop sorted as plain strings: c10 before c9.
+  auto r = qm::matchDropped(Items{"t/c10", "t/c11", "t/c8", "t/c9"}, qm::IndexOrder::kXyzw);
+  ASSERT_TRUE(r.ok());
+  EXPECT_EQ(r.by, qm::MatchBy::kPosition);
+  EXPECT_EQ(r.fields[qm::kX], "t/c8");
+  EXPECT_EQ(r.fields[qm::kY], "t/c9");
+  EXPECT_EQ(r.fields[qm::kZ], "t/c10");
+  EXPECT_EQ(r.fields[qm::kW], "t/c11");
+}
+
+TEST(QuaternionFieldMatch, PartialPositionFillStartsAtTheTargetField) {
+  auto r = qm::matchDropped(Items{"a/alpha", "a/beta"}, qm::IndexOrder::kXyzw, qm::kZ);
+  ASSERT_TRUE(r.ok());
+  EXPECT_TRUE(r.fields[qm::kX].empty());
+  EXPECT_EQ(r.fields[qm::kZ], "a/alpha");
+  EXPECT_EQ(r.fields[qm::kW], "a/beta");
+}
+
+TEST(QuaternionFieldMatch, OutputPrefixIsTheInputsCommonPath) {
+  EXPECT_EQ(
+      qm::outputPrefixFor({"imu/orientation/x", "imu/orientation/y", "imu/orientation/z", "imu/orientation/w"}),
+      "imu/orientation/rpy/");
+  EXPECT_EQ(qm::outputPrefixFor({"q/x/data", "q/y/data", "q/z/data", "q/w/data"}), "q/rpy/");
+  EXPECT_EQ(qm::outputPrefixFor({"a/x", "", "", ""}), "a/rpy/");
+  EXPECT_EQ(qm::outputPrefixFor({"x", "y", "z", "w"}), "rpy/");
 }
 
 TEST(QuaternionFieldMatch, RejectsEmptyAndMoreThanFour) {

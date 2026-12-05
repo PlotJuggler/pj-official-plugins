@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "quaternion_dialog_ui.hpp"
@@ -28,7 +29,6 @@ constexpr double kDegPerRad = QuaternionToRPYConverter::kDegPerRad;
 
 // Widget names of the x, y, z, w fields, in slot order.
 constexpr std::array<const char*, 4> kFieldWidgets = {"input_x", "input_y", "input_z", "input_w"};
-constexpr std::string_view kLetters = "xyzw";
 
 std::optional<size_t> fieldSlotOf(std::string_view widget) {
   const auto it = std::find(kFieldWidgets.begin(), kFieldWidgets.end(), widget);
@@ -118,7 +118,7 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
       if (a && b && *a != *b) {
         const auto targets = fields();
         std::swap(*targets[*a], *targets[*b]);
-        status_msg_ = std::string("Swapped ") + kLetters[*a] + " and " + kLetters[*b] + ".";
+        status_msg_ = std::string("Swapped ") + qm::kLetters[*a] + " and " + qm::kLetters[*b] + ".";
         return true;
       }
       return false;
@@ -139,16 +139,17 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
       return false;
     }
 
-    // A toolbox opened before the data loaded (or before a custom series was created) holds a stale catalog and there
-    // is no toolbox tick, so re-read it on every drop.
+    // Fresh names before matching (drops are checked against them), then the preview series of the new inputs.
     if (on_refresh_) {
       on_refresh_();
     }
-
     if (items.size() == 1) {
       dropSingle(fieldSlotOf(name), items.front());
     } else {
-      dropMultiple(items);
+      dropMultiple(fieldSlotOf(name), items);
+    }
+    if (on_refresh_) {
+      on_refresh_();
     }
     return true;
   }
@@ -162,7 +163,7 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     j["output_prefix"] = output_prefix_;
     j["unwrap"] = unwrap_;
     j["degrees"] = degrees_;
-    j["index_order"] = index_order_ == qm::IndexOrder::kWxyz ? "wxyz" : "xyzw";
+    j["index_order"] = qm::toString(index_order_);
     return j.dump();
   }
 
@@ -178,8 +179,9 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     output_prefix_ = j.value("output_prefix", std::string{});
     unwrap_ = j.value("unwrap", true);
     degrees_ = j.value("degrees", true);
+    const auto order = j.find("index_order");
     index_order_ =
-        j.value("index_order", std::string{"xyzw"}) == "wxyz" ? qm::IndexOrder::kWxyz : qm::IndexOrder::kXyzw;
+        (order != j.end() && order->is_string() && *order == "wxyz") ? qm::IndexOrder::kWxyz : qm::IndexOrder::kXyzw;
     remap_items_.clear();
     status_msg_.clear();
     return true;
@@ -280,43 +282,49 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     status_msg_ = std::move(msg);
   }
 
-  void setOutputPrefixFrom(std::string_view dropped) {
-    output_prefix_ = std::string(qm::prefixOf(dropped)) + "rpy/";
+  // Re-derived on every drop, so Save never publishes one quaternion's angles under another's prefix.
+  void updateOutputPrefix() {
+    output_prefix_ = qm::outputPrefixFor(current());
   }
 
   // `slot` is the field the series was dropped on; empty when it landed on the frame.
   void dropSingle(std::optional<size_t> slot, const std::string& item) {
     remap_items_.clear();
 
-    // x/y/z/w by name: the other three components sit next to it, so fill all four.
-    if (auto siblings = qm::siblingsOf(item); siblings && notInCatalog(*siblings).empty()) {
-      assign(*siblings);
-      setOutputPrefixFrom(item);
-      status_msg_.clear();
+    if (slot) {
+      *fields()[*slot] = item;
+      updateOutputPrefix();
+      setStatusWithMissing({});
       return;
     }
 
-    if (!slot) {
-      status_msg_ = "Drop '" + item + "' onto the X, Y, Z or W field.";
+    // On the frame, an x/y/z/w series brings its three siblings.
+    const auto siblings = qm::siblingsOf(item);
+    if (!siblings) {
+      status_msg_ = "'" + item + "' names no x/y/z/w component; drop it onto the X, Y, Z or W field.";
       return;
     }
-
-    *fields()[*slot] = item;
-    const auto set = current();
-    if (std::count_if(set.begin(), set.end(), [](const auto& s) { return !s.empty(); }) == 1) {
-      setOutputPrefixFrom(item);
+    std::string missing;
+    for (const auto& field : notInCatalog(*siblings)) {
+      missing += (missing.empty() ? "" : ", ") + field;
     }
-    setStatusWithMissing({});
+    if (!missing.empty()) {
+      status_msg_ = "Not found in data: " + missing + ". Drop single series onto the X, Y, Z or W field.";
+      return;
+    }
+    assign(*siblings);
+    updateOutputPrefix();
+    status_msg_.clear();
   }
 
-  void dropMultiple(const std::vector<std::string>& items) {
-    const auto match = qm::matchDropped(items, index_order_);
+  void dropMultiple(std::optional<size_t> slot, const std::vector<std::string>& items) {
+    const auto match = qm::matchDropped(items, index_order_, slot);
     if (!match.ok()) {
       status_msg_ = match.error;
       return;
     }
     assign(match.fields);
-    setOutputPrefixFrom(items.front());
+    updateOutputPrefix();
 
     // A complete drop that depended on the index order is re-mapped when that setting changes (see remapLastDrop).
     const bool by_order = match.by != qm::MatchBy::kName;
@@ -335,13 +343,14 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     const auto match = qm::matchDropped(remap_items_, index_order_);
     assign(match.fields);
     remap_fields_ = match.fields;
-    status_msg_ = orderMessage(match.by);
+    updateOutputPrefix();
+    setStatusWithMissing(orderMessage(match.by));
   }
 
   [[nodiscard]] std::string orderMessage(qm::MatchBy by) const {
     const char* how =
-        by == qm::MatchBy::kPosition ? "Names not recognised; filled in drop order as " : "Mapped by index as ";
-    return std::string(how) + (index_order_ == qm::IndexOrder::kWxyz ? "wxyz" : "xyzw") + ".";
+        by == qm::MatchBy::kPosition ? "Names not recognised; filled in name order as " : "Mapped by index as ";
+    return std::string(how) + std::string(qm::toString(index_order_)) + ".";
   }
 
   std::vector<PJ::ChartSeries> computePreview() const {
@@ -522,6 +531,11 @@ class QuaternionToolbox : public PJ::ToolboxPluginBase {
         const auto& f = all_fields[fi];
         std::string name = topic_name + "/" + std::string(PJ::sdk::toStringView(f.name));
         names.push_back(name);
+        // Only the four inputs are previewed; reading every series would copy the whole catalog on each drop.
+        if (name != dialog_.inputX() && name != dialog_.inputY() && name != dialog_.inputZ() &&
+            name != dialog_.inputW()) {
+          continue;
+        }
 
         auto series = host.readSeries(f.handle);
         if (series && series->type() == PJ::PrimitiveType::kFloat64) {

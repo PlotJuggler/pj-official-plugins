@@ -6,18 +6,21 @@ below; for earlier releases see the git history of `toolbox_quaternion/`.
 ## Upcoming
 
 ### Added
-- Each of the X/Y/Z/W fields is its own drop target, so any series can be assigned to any component.
-- Several series dropped at once are matched to the components: by name (`x/y/z/w`, `qx/qy/qz/qw`), or by bare index
-  (`q/0..q/3`, `q/00..q/03`, `q[0]`, `q.00`, or 1-based `1..4`). Series whose names give no hint fill the components in
-  drop order; only more than four series are rejected.
-- "Index order" setting (xyzw for ROS, wxyz for PX4/Eigen) selects how bare indices map to components. It is saved with
-  the layout and re-maps the last index drop when changed.
+- Each of the X/Y/Z/W fields is its own drop target, so any series can be assigned to any component. Dropping a
+  `.../x` series on the frame still fills all four components from its siblings.
+- Several series dropped at once are matched to the components: by name (`x`, `qx`, `quat_x`, `orientation.x`,
+  `q_RS_x []`), or by index (`q/0..q/3`, `q.00..q.03`, `q[0]`, `orientation[0]`, or 1-based `1..4`), looking through a
+  trailing `/data` or `/value`. Series whose names give no hint fill the components in name order, starting at the
+  field they were dropped on. More than four series, or two series naming the same component, are rejected with a
+  message.
+- "Index order" setting (xyzw for ROS, wxyz for PX4/Eigen) selects how indices and name order map to components. It is
+  saved with the layout and re-maps the last drop that depended on it.
 - A 4x4 button grid next to the fields swaps two components.
 
 ### Changed
-- A drop is no longer rejected when its sibling fields are missing from the catalog, which was stale for series created
-  after the toolbox opened. The catalog is re-read on every drop, and a drop that cannot be matched explains why in the
-  status line.
+- The output prefix follows the inputs on every drop: it is their common path plus `rpy/`.
+- A drop that cannot be matched explains why in the status line, including series missing from the data.
+- Opening the dialog and dropping series read only the four selected series, not every series loaded.
 
 ## [1.0.2] - 2026-11-19
 
