@@ -308,7 +308,7 @@ TEST(QuaternionPluginTest, ConfigRoundTrip) {
   auto handle = library->createHandle();
 
   std::string config =
-      R"({"degrees":true,"input_w":"w","input_x":"x","input_y":"y","input_z":"z","output_prefix":"out/","unwrap":true})";
+      R"({"degrees":true,"index_order":"xyzw","input_w":"w","input_x":"x","input_y":"y","input_z":"z","output_prefix":"out/","unwrap":true})";
   ASSERT_TRUE(handle.loadConfig(config));
   std::string out_config;
   ASSERT_TRUE(handle.saveConfig(out_config));

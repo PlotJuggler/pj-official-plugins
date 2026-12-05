@@ -1,7 +1,9 @@
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <pj_base/sdk/plugin_data_api.hpp>
@@ -12,15 +14,55 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "quaternion_dialog_ui.hpp"
+#include "quaternion_field_match.hpp"
 #include "quaternion_manifest.hpp"
 #include "quaternion_to_rpy.hpp"
 
 namespace {
 
+namespace qm = quaternion_match;
+
 constexpr double kDegPerRad = QuaternionToRPYConverter::kDegPerRad;
+
+// The value column as doubles, whatever its numeric type (PX4 publishes float32 quaternions). Empty for
+// non-numeric columns. Each valuesAs*() is null unless the column has that type. A null sample reads as NaN (its
+// slot holds an unspecified value), keeping the row so the four components stay aligned by index.
+template <typename Series>
+std::vector<double> numericValuesAsDouble(const Series& series) {
+  std::vector<double> out;
+  const size_t count = series.timestamps().size();
+  const auto take = [&](const auto* values) {
+    for (size_t i = 0; values != nullptr && i < count; ++i) {
+      out.push_back(series.isNull(i) ? std::numeric_limits<double>::quiet_NaN() : static_cast<double>(values[i]));
+    }
+  };
+  take(series.valuesAsFloat64());
+  take(series.valuesAsFloat32());
+  take(series.valuesAsInt8());
+  take(series.valuesAsInt16());
+  take(series.valuesAsInt32());
+  take(series.valuesAsInt64());
+  take(series.valuesAsUint8());
+  take(series.valuesAsUint16());
+  take(series.valuesAsUint32());
+  take(series.valuesAsUint64());
+  return out;
+}
+
+// Widget names of the x, y, z, w fields, in slot order.
+constexpr std::array<const char*, 4> kFieldWidgets = {"input_x", "input_y", "input_z", "input_w"};
+
+std::optional<size_t> fieldSlotOf(std::string_view widget) {
+  const auto it = std::find(kFieldWidgets.begin(), kFieldWidgets.end(), widget);
+  if (it == kFieldWidgets.end()) {
+    return std::nullopt;
+  }
+  return static_cast<size_t>(it - kFieldWidgets.begin());
+}
 
 class QuaternionDialog : public PJ::DialogPluginTyped {
  public:
@@ -34,7 +76,11 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
 
   std::string widget_data() override {
     PJ::WidgetData wd;
+    // Each field takes a single series; the frame takes a whole quaternion (any field also accepts one).
     wd.setDropTarget("inputFrame");
+    for (const char* widget : kFieldWidgets) {
+      wd.setDropTarget(widget);
+    }
     wd.setText("input_x", input_x_);
     wd.setText("input_y", input_y_);
     wd.setText("input_z", input_z_);
@@ -44,6 +90,11 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
         .setChecked("unwrap_check", unwrap_)
         .setChecked("radio_degrees", degrees_)
         .setChecked("radio_radians", !degrees_)
+        .setChecked("radio_idx_xyzw", index_order_ == qm::IndexOrder::kXyzw)
+        .setChecked("radio_idx_wxyz", index_order_ == qm::IndexOrder::kWxyz)
+        .setEnabled("radio_idx_xyzw", indexOrderMatters())
+        .setEnabled("radio_idx_wxyz", indexOrderMatters())
+        .setEnabled("index_order_label", indexOrderMatters())
         .setText("status_label", status_msg_)
         .setEnabled("save_button", isValid());
 
@@ -80,6 +131,11 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
       degrees_ = checked;
       return true;
     }
+    if ((name == "radio_idx_xyzw" || name == "radio_idx_wxyz") && checked) {
+      index_order_ = (name == "radio_idx_xyzw") ? qm::IndexOrder::kXyzw : qm::IndexOrder::kWxyz;
+      remapLastDrop();
+      return true;
+    }
     return false;
   }
 
@@ -95,68 +151,24 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     return false;
   }
 
-  bool onItemsDropped(std::string_view /*name*/, const std::vector<std::string>& items) override {
+  bool onItemsDropped(std::string_view name, const std::vector<std::string>& items) override {
     if (items.empty()) {
       return false;
     }
 
-    const auto& dropped = items.front();
-    auto last_slash = dropped.rfind('/');
-    if (last_slash == std::string::npos) {
-      return false;
+    // Fresh names before matching (drops are checked against them), then the preview series of the new inputs.
+    if (on_refresh_) {
+      on_refresh_();
     }
-
-    std::string prefix = dropped.substr(0, last_slash + 1);
-    std::string suffix = dropped.substr(last_slash + 1);
-
-    static constexpr std::array<std::array<const char*, 4>, 2> kPatterns = {{
-        {{"x", "y", "z", "w"}},
-        {{"qx", "qy", "qz", "qw"}},
-    }};
-
-    auto field_exists = [&](const std::string& field) {
-      return std::find(available_fields_.begin(), available_fields_.end(), field) != available_fields_.end();
-    };
-
-    for (const auto& pattern : kPatterns) {
-      bool suffix_matches = false;
-      for (const auto* p : pattern) {
-        if (suffix == p) {
-          suffix_matches = true;
-          break;
-        }
-      }
-      if (!suffix_matches) {
-        continue;
-      }
-
-      std::string fx = prefix + pattern[0];
-      std::string fy = prefix + pattern[1];
-      std::string fz = prefix + pattern[2];
-      std::string fw = prefix + pattern[3];
-
-      // available_fields_ is filled only in getDialog() and onDataChanged() is not invoked on file load, so a
-      // toolbox opened before any data was loaded has an empty list and would reject every drop. Validate the four
-      // siblings only when the list is populated; otherwise accept the best-effort match (applyTransform()
-      // re-checks against the live catalog on Save).
-      const bool list_known = !available_fields_.empty();
-      if (!list_known || (field_exists(fx) && field_exists(fy) && field_exists(fz) && field_exists(fw))) {
-        input_x_ = fx;
-        input_y_ = fy;
-        input_z_ = fz;
-        input_w_ = fw;
-        output_prefix_ = prefix + "rpy/";
-        status_msg_.clear();
-        // The data snapshot is taken in getDialog() and may be empty; the drop is when the preview's series become
-        // known, so re-read them now. No periodic polling.
-        if (on_refresh_) {
-          on_refresh_();
-        }
-        return true;
-      }
+    if (items.size() == 1) {
+      dropSingle(fieldSlotOf(name), items.front());
+    } else {
+      dropMultiple(fieldSlotOf(name), items);
     }
-
-    return false;
+    if (on_refresh_) {
+      on_refresh_();
+    }
+    return true;
   }
 
   std::string saveConfig() const override {
@@ -168,6 +180,7 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     j["output_prefix"] = output_prefix_;
     j["unwrap"] = unwrap_;
     j["degrees"] = degrees_;
+    j["index_order"] = qm::toString(index_order_);
     return j.dump();
   }
 
@@ -183,6 +196,10 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     output_prefix_ = j.value("output_prefix", std::string{});
     unwrap_ = j.value("unwrap", true);
     degrees_ = j.value("degrees", true);
+    const auto order = j.find("index_order");
+    index_order_ =
+        (order != j.end() && order->is_string() && *order == "xyzw") ? qm::IndexOrder::kXyzw : qm::IndexOrder::kWxyz;
+    remap_items_.clear();
     status_msg_.clear();
     return true;
   }
@@ -241,6 +258,146 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
   }
 
  private:
+  // The order means nothing when every assigned field names its component (`.../x`, `quat_w`): it maps only indices
+  // and unrecognised names. With no field set yet it stays available, to be chosen before dropping an array.
+  [[nodiscard]] bool indexOrderMatters() const {
+    const auto set = current();
+    const bool any = std::any_of(set.begin(), set.end(), [](const auto& f) { return !f.empty(); });
+    const bool all_named =
+        std::all_of(set.begin(), set.end(), [](const auto& f) { return f.empty() || qm::namedSlot(f).has_value(); });
+    return !any || !all_named;
+  }
+
+  std::array<std::string*, 4> fields() {
+    return {&input_x_, &input_y_, &input_z_, &input_w_};
+  }
+
+  [[nodiscard]] qm::Fields current() const {
+    return {input_x_, input_y_, input_z_, input_w_};
+  }
+
+  // Sets the fields `values` supplies; empty entries leave the field as it is.
+  void assign(const qm::Fields& values) {
+    const auto targets = fields();
+    for (size_t i = 0; i < targets.size(); ++i) {
+      if (!values[i].empty()) {
+        *targets[i] = values[i];
+      }
+    }
+  }
+
+  // The set fields the catalog does not contain. Empty when there is no catalog, which says nothing about them.
+  template <typename Names>
+  [[nodiscard]] std::vector<std::string> notInCatalog(const Names& candidates) const {
+    std::vector<std::string> missing;
+    for (const auto& field : candidates) {
+      if (!available_fields_.empty() && !field.empty() &&
+          !std::binary_search(available_fields_.begin(), available_fields_.end(), field)) {
+        missing.push_back(field);
+      }
+    }
+    return missing;
+  }
+
+  void setStatusWithMissing(std::string msg) {
+    std::string missing;
+    for (const auto& field : notInCatalog(current())) {
+      missing += (missing.empty() ? "" : ", ") + field;
+    }
+    if (!missing.empty()) {
+      msg += (msg.empty() ? "" : " ") + std::string("Not found in data: ") + missing;
+    }
+    status_msg_ = std::move(msg);
+  }
+
+  // Re-derived on every drop, so Save never publishes one quaternion's angles under another's prefix.
+  void updateOutputPrefix() {
+    output_prefix_ = qm::outputPrefixFor(current());
+  }
+
+  // `slot` is the field the series was dropped on; empty when it landed on the frame.
+  void dropSingle(std::optional<size_t> slot, const std::string& item) {
+    remap_items_.clear();
+
+    if (slot) {
+      *fields()[*slot] = item;
+      updateOutputPrefix();
+      setStatusWithMissing({});
+      return;
+    }
+
+    // On the frame, a series naming its component brings the other three: x/y/z/w siblings by letter, or the rest of
+    // its array by index (`q.01` brings `q.00`..`q.03`), which then map by the index order.
+    const auto joined = [](const std::vector<std::string>& names) {
+      std::string out;
+      for (const auto& n : names) {
+        out += (out.empty() ? "" : ", ") + n;
+      }
+      return out;
+    };
+    const auto not_found = [&](const std::vector<std::string>& missing) {
+      status_msg_ = "Not found in data: " + joined(missing) + ". Drop single series onto the X, Y, Z or W field.";
+    };
+    if (const auto siblings = qm::siblingsOf(item)) {
+      if (const auto missing = notInCatalog(*siblings); !missing.empty()) {
+        not_found(missing);
+        return;
+      }
+      assign(*siblings);
+      updateOutputPrefix();
+      status_msg_.clear();
+      return;
+    }
+    const auto arrays = qm::indexSiblingsOf(item);
+    for (const auto& names : arrays) {
+      if (notInCatalog(names).empty()) {
+        dropMultiple(std::nullopt, names);
+        return;
+      }
+    }
+    if (!arrays.empty()) {
+      not_found(notInCatalog(arrays.front()));
+      return;
+    }
+    status_msg_ = "'" + item + "' names no x/y/z/w component or index; drop it onto the X, Y, Z or W field.";
+  }
+
+  void dropMultiple(std::optional<size_t> slot, const std::vector<std::string>& items) {
+    const auto match = qm::matchDropped(items, index_order_, slot);
+    if (!match.ok()) {
+      status_msg_ = match.error;
+      return;
+    }
+    assign(match.fields);
+    updateOutputPrefix();
+
+    // A complete drop that depended on the index order is re-mapped when that setting changes (see remapLastDrop).
+    const bool by_order = match.by != qm::MatchBy::kName;
+    const bool complete =
+        std::none_of(match.fields.begin(), match.fields.end(), [](const auto& s) { return s.empty(); });
+    remap_items_ = (by_order && complete) ? items : std::vector<std::string>{};
+    remap_fields_ = match.fields;
+    setStatusWithMissing(by_order ? orderMessage(match.by) : std::string{});
+  }
+
+  // Re-applies the last order-dependent drop under the new index order, unless the fields were edited since.
+  void remapLastDrop() {
+    if (remap_items_.empty() || current() != remap_fields_) {
+      return;
+    }
+    const auto match = qm::matchDropped(remap_items_, index_order_);
+    assign(match.fields);
+    remap_fields_ = match.fields;
+    updateOutputPrefix();
+    setStatusWithMissing(orderMessage(match.by));
+  }
+
+  [[nodiscard]] std::string orderMessage(qm::MatchBy by) const {
+    const char* how =
+        by == qm::MatchBy::kPosition ? "Names not recognised; filled in name order as " : "Mapped by index as ";
+    return std::string(how) + std::string(qm::toString(index_order_)) + ".";
+  }
+
   std::vector<PJ::ChartSeries> computePreview() const {
     auto find = [&](const std::string& name) -> const SeriesData* {
       auto it = series_data_.find(name);
@@ -275,10 +432,15 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     // X axis: seconds from the first sample (timestamps are ns).
     double t0 = sx->timestamps.front();
 
+    size_t converted = 0;
     for (size_t i = 0; i < count; ++i) {
       std::array<double, 4> quat = {sx->values[i], sy->values[i], sz->values[i], sw->values[i]};
+      // A missing component (a null sample) leaves a gap rather than poisoning the unwrap state with NaN.
+      if (!std::all_of(quat.begin(), quat.end(), [](double v) { return std::isfinite(v); })) {
+        continue;
+      }
       std::array<double, 3> rpy{};
-      converter.convert(i, quat, rpy);
+      converter.convert(converted++, quat, rpy);
 
       double t = (sx->timestamps[i] - t0) / 1e9;
       roll_s.points.push_back({t, rpy[0]});
@@ -296,6 +458,11 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
   std::string output_prefix_ = "rpy/";
   bool unwrap_ = true;
   bool degrees_ = true;
+  // Scalar first: the order of PX4 ULog and MAVLink quaternion arrays, the common sources of unnamed components.
+  qm::IndexOrder index_order_ = qm::IndexOrder::kWxyz;
+  // Last complete drop whose mapping depended on index_order_, and the fields it produced; see remapLastDrop().
+  std::vector<std::string> remap_items_;
+  qm::Fields remap_fields_;
   std::function<void()> on_save_;
   std::function<void()> on_refresh_;
   std::string status_msg_;
@@ -415,21 +582,25 @@ class QuaternionToolbox : public PJ::ToolboxPluginBase {
         const auto& f = all_fields[fi];
         std::string name = topic_name + "/" + std::string(PJ::sdk::toStringView(f.name));
         names.push_back(name);
+        // Only the four inputs are previewed; reading every series would copy the whole catalog on each drop.
+        if (name != dialog_.inputX() && name != dialog_.inputY() && name != dialog_.inputZ() &&
+            name != dialog_.inputW()) {
+          continue;
+        }
 
         auto series = host.readSeries(f.handle);
-        if (series && series->type() == PJ::PrimitiveType::kFloat64) {
+        if (series) {
           auto ts = series->timestamps();
-          const double* values = series->valuesAsFloat64();
+          std::vector<double> values = numericValuesAsDouble(*series);
           size_t count = ts.size();
 
-          if (values != nullptr) {
+          if (!values.empty()) {
             QuaternionDialog::SeriesData sd;
             sd.timestamps.resize(count);
-            sd.values.resize(count);
             for (size_t i = 0; i < count; ++i) {
               sd.timestamps[i] = static_cast<double>(ts[i]);
-              sd.values[i] = values[i];
             }
+            sd.values = std::move(values);
             data_map[name] = std::move(sd);
           }
         }
