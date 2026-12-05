@@ -14,7 +14,8 @@ below; for earlier releases see the git history of `toolbox_quaternion/`.
   field they were dropped on. More than four series, or two series naming the same component, are rejected with a
   message.
 - "Index order" setting (xyzw for ROS, wxyz for PX4/Eigen) selects how indices and name order map to components. It is
-  saved with the layout and re-maps the last drop that depended on it.
+  saved with the layout, re-maps the last drop that depended on it, and is disabled when every input names its
+  component.
 
 ### Changed
 - The output prefix follows the inputs on every drop: it is their common path plus `rpy/`.

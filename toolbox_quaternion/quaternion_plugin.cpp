@@ -66,6 +66,9 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
         .setChecked("radio_radians", !degrees_)
         .setChecked("radio_idx_xyzw", index_order_ == qm::IndexOrder::kXyzw)
         .setChecked("radio_idx_wxyz", index_order_ == qm::IndexOrder::kWxyz)
+        .setEnabled("radio_idx_xyzw", indexOrderMatters())
+        .setEnabled("radio_idx_wxyz", indexOrderMatters())
+        .setEnabled("index_order_label", indexOrderMatters())
         .setText("status_label", status_msg_)
         .setEnabled("save_button", isValid());
 
@@ -229,6 +232,16 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
   }
 
  private:
+  // The order means nothing when every assigned field names its component (`.../x`, `quat_w`): it maps only indices
+  // and unrecognised names. With no field set yet it stays available, to be chosen before dropping an array.
+  [[nodiscard]] bool indexOrderMatters() const {
+    const auto set = current();
+    const bool any = std::any_of(set.begin(), set.end(), [](const auto& f) { return !f.empty(); });
+    const bool all_named =
+        std::all_of(set.begin(), set.end(), [](const auto& f) { return f.empty() || qm::namedSlot(f).has_value(); });
+    return !any || !all_named;
+  }
+
   std::array<std::string*, 4> fields() {
     return {&input_x_, &input_y_, &input_z_, &input_w_};
   }
