@@ -80,7 +80,7 @@
            </item>
            <item>
             <widget class="QLabel" name="hint_label">
-             <property name="text"><string>Drop a series onto a field, or several at once to match them automatically (x/y/z/w, or 0..3 per Index order).</string></property>
+             <property name="text"><string>Drop a series onto a field to set it, or here to fill all four from its x/y/z/w or indexed siblings (q.00 to q.03). Several series at once are matched automatically.</string></property>
              <property name="wordWrap"><bool>true</bool></property>
              <property name="styleSheet"><string>color: gray; font-size: 10px;</string></property>
             </widget>

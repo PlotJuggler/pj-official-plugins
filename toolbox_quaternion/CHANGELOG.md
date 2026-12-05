@@ -6,8 +6,9 @@ below; for earlier releases see the git history of `toolbox_quaternion/`.
 ## Upcoming
 
 ### Added
-- Each of the X/Y/Z/W fields is its own drop target, so any series can be assigned to any component. Dropping a
-  `.../x` series on the frame still fills all four components from its siblings.
+- Each of the X/Y/Z/W fields is its own drop target, so any series can be assigned to any component. Dropping one
+  series on the frame fills all four components from its siblings: `.../x` brings `.../y`, `.../z`, `.../w`, and one
+  element of an array (e.g. PX4's `vehicle_attitude/q.01`) brings the rest of the array.
 - Several series dropped at once are matched to the components: by name (`x`, `qx`, `quat_x`, `orientation.x`,
   `q_RS_x []`), or by index (`q/0..q/3`, `q.00..q.03`, `q[0]`, `orientation[0]`, or 1-based `1..4`), looking through a
   trailing `/data` or `/value`. Series whose names give no hint fill the components in name order, starting at the

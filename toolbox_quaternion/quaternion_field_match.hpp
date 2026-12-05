@@ -48,6 +48,8 @@ struct Component {
   std::optional<size_t> slot;   // x/y/z/w by letter
   std::optional<size_t> index;  // bare numeric index, before any 1-based shift
   size_t letter_pos = 0;        // position of the x/y/z/w letter in the full name, when `slot` is set
+  size_t index_pos = 0;         // position and width of the index digits in the full name, when `index` is set
+  size_t index_len = 0;
 };
 
 [[nodiscard]] inline bool isDigit(char c) {
@@ -118,6 +120,7 @@ struct Component {
       return out;
     }
     digits = seg.substr(open + 1, seg.size() - open - 2);
+    out.index_pos = begin + open + 1;
     stem = seg.substr(0, open);
   } else {
     size_t i = seg.size();
@@ -125,6 +128,7 @@ struct Component {
       --i;
     }
     digits = seg.substr(i);
+    out.index_pos = begin + i;
     stem = seg.substr(0, i);
     if (!stem.empty()) {
       const bool q_only = stem.size() == 1 && (stem[0] == 'q' || stem[0] == 'Q');
@@ -143,6 +147,7 @@ struct Component {
     return out;
   }
   out.index = static_cast<size_t>(std::stoul(std::string(digits)));
+  out.index_len = digits.size();
   return out;
 }
 
@@ -165,6 +170,31 @@ struct Component {
     field[c.letter_pos] =
         upper ? static_cast<char>(std::toupper(static_cast<unsigned char>(kLetters[i]))) : kLetters[i];
     out[i] = std::move(field);
+  }
+  return out;
+}
+
+/// The four elements of the array a dropped indexed series belongs to (`q.01` gives `q.00`..`q.03`), keeping the
+/// index width. One candidate per base the dropped index fits, 0-based first: `q2` gives `q0..q3` and `q1..q4`, and
+/// the caller keeps the one present in the data.
+[[nodiscard]] inline std::vector<std::vector<std::string>> indexSiblingsOf(std::string_view name) {
+  const Component c = componentOf(name);
+  std::vector<std::vector<std::string>> out;
+  if (!c.index) {
+    return out;
+  }
+  for (size_t base = 0; base <= 1; ++base) {
+    if (*c.index < base || *c.index > base + 3) {
+      continue;
+    }
+    std::vector<std::string> names;
+    for (size_t k = base; k < base + 4; ++k) {
+      std::string digits = std::to_string(k);
+      digits.insert(0, c.index_len > digits.size() ? c.index_len - digits.size() : 0, '0');
+      names.push_back(
+          std::string(name.substr(0, c.index_pos)) + digits + std::string(name.substr(c.index_pos + c.index_len)));
+    }
+    out.push_back(std::move(names));
   }
   return out;
 }

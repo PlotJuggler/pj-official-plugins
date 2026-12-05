@@ -261,7 +261,8 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
   }
 
   // The set fields the catalog does not contain. Empty when there is no catalog, which says nothing about them.
-  [[nodiscard]] std::vector<std::string> notInCatalog(const qm::Fields& candidates) const {
+  template <typename Names>
+  [[nodiscard]] std::vector<std::string> notInCatalog(const Names& candidates) const {
     std::vector<std::string> missing;
     for (const auto& field : candidates) {
       if (!available_fields_.empty() && !field.empty() &&
@@ -299,23 +300,40 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
       return;
     }
 
-    // On the frame, an x/y/z/w series brings its three siblings.
-    const auto siblings = qm::siblingsOf(item);
-    if (!siblings) {
-      status_msg_ = "'" + item + "' names no x/y/z/w component; drop it onto the X, Y, Z or W field.";
+    // On the frame, a series naming its component brings the other three: x/y/z/w siblings by letter, or the rest of
+    // its array by index (`q.01` brings `q.00`..`q.03`), which then map by the index order.
+    const auto joined = [](const std::vector<std::string>& names) {
+      std::string out;
+      for (const auto& n : names) {
+        out += (out.empty() ? "" : ", ") + n;
+      }
+      return out;
+    };
+    const auto not_found = [&](const std::vector<std::string>& missing) {
+      status_msg_ = "Not found in data: " + joined(missing) + ". Drop single series onto the X, Y, Z or W field.";
+    };
+    if (const auto siblings = qm::siblingsOf(item)) {
+      if (const auto missing = notInCatalog(*siblings); !missing.empty()) {
+        not_found(missing);
+        return;
+      }
+      assign(*siblings);
+      updateOutputPrefix();
+      status_msg_.clear();
       return;
     }
-    std::string missing;
-    for (const auto& field : notInCatalog(*siblings)) {
-      missing += (missing.empty() ? "" : ", ") + field;
+    const auto arrays = qm::indexSiblingsOf(item);
+    for (const auto& names : arrays) {
+      if (notInCatalog(names).empty()) {
+        dropMultiple(std::nullopt, names);
+        return;
+      }
     }
-    if (!missing.empty()) {
-      status_msg_ = "Not found in data: " + missing + ". Drop single series onto the X, Y, Z or W field.";
+    if (!arrays.empty()) {
+      not_found(notInCatalog(arrays.front()));
       return;
     }
-    assign(*siblings);
-    updateOutputPrefix();
-    status_msg_.clear();
+    status_msg_ = "'" + item + "' names no x/y/z/w component or index; drop it onto the X, Y, Z or W field.";
   }
 
   void dropMultiple(std::optional<size_t> slot, const std::vector<std::string>& items) {

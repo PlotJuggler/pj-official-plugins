@@ -155,6 +155,36 @@ TEST(QuaternionFieldMatch, IndexOfAnyStemIsRecognised) {
   EXPECT_FALSE(qm::componentOf("a/m_1_2").index);
 }
 
+TEST(QuaternionFieldMatch, IndexSiblingsCoverTheWholeArray) {
+  // .02 fits a 0-based and a 1-based array; the caller keeps the one present in the data.
+  const auto px4 = qm::indexSiblingsOf("vehicle_attitude_setpoint/q_d.02");
+  ASSERT_EQ(px4.size(), 2u);
+  EXPECT_EQ(
+      px4[0], (Items{
+                  "vehicle_attitude_setpoint/q_d.00", "vehicle_attitude_setpoint/q_d.01",
+                  "vehicle_attitude_setpoint/q_d.02", "vehicle_attitude_setpoint/q_d.03"}));
+  // PX4 stores w first: the siblings land like a drop of all four under the default wxyz.
+  const auto r = qm::matchDropped(px4[0], qm::IndexOrder::kWxyz);
+  ASSERT_TRUE(r.ok());
+  EXPECT_EQ(r.fields[qm::kW], "vehicle_attitude_setpoint/q_d.00");
+  EXPECT_EQ(r.fields[qm::kX], "vehicle_attitude_setpoint/q_d.01");
+
+  EXPECT_EQ(qm::indexSiblingsOf("o/orientation[3]")[0][0], "o/orientation[0]");
+  EXPECT_EQ(qm::indexSiblingsOf("q/0/value")[0][2], "q/2/value");
+
+  // An index that fits both bases offers both, 0-based first; 4 only fits 1-based.
+  const auto both = qm::indexSiblingsOf("mav/q2");
+  ASSERT_EQ(both.size(), 2u);
+  EXPECT_EQ(both[0].front(), "mav/q0");
+  EXPECT_EQ(both[1].front(), "mav/q1");
+  const auto one_based = qm::indexSiblingsOf("mav/q4");
+  ASSERT_EQ(one_based.size(), 1u);
+  EXPECT_EQ(one_based[0].back(), "mav/q4");
+
+  EXPECT_TRUE(qm::indexSiblingsOf("a/x").empty());
+  EXPECT_TRUE(qm::indexSiblingsOf("a/q.07").empty());
+}
+
 TEST(QuaternionFieldMatch, PositionFillUsesNaturalNameOrder) {
   // The host delivers a drop sorted as plain strings: c10 before c9.
   auto r = qm::matchDropped(Items{"t/c10", "t/c11", "t/c8", "t/c9"}, qm::IndexOrder::kXyzw);
