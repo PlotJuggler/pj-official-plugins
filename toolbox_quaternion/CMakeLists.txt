@@ -30,6 +30,16 @@ pj_emit_plugin_manifest(toolbox_quaternion_plugin
   MANIFEST_FILE ${CMAKE_CURRENT_SOURCE_DIR}/manifest.json
 )
 
+# Pure component-matching helpers: header-only, no SDK, so they build and run on any host.
+if(TARGET GTest::gtest_main)
+  add_executable(quaternion_field_match_test quaternion_field_match_test.cpp)
+  target_compile_features(quaternion_field_match_test PRIVATE cxx_std_20)
+  target_compile_options(quaternion_field_match_test PRIVATE ${PJ_WARNING_FLAGS})
+  target_include_directories(quaternion_field_match_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(quaternion_field_match_test PRIVATE GTest::gtest_main)
+  add_test(NAME quaternion_field_match_test COMMAND quaternion_field_match_test)
+endif()
+
 # Disabled: quaternion_plugin_test mocks the pre-plotjuggler_sdk-0.15 create_data_processor vtable signature.
 # The plugin .so is unaffected; re-enable once the test is ported.
 if(FALSE AND TARGET GTest::gtest_main)
