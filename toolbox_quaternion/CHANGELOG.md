@@ -15,7 +15,6 @@ below; for earlier releases see the git history of `toolbox_quaternion/`.
   message.
 - "Index order" setting (xyzw for ROS, wxyz for PX4/Eigen) selects how indices and name order map to components. It is
   saved with the layout and re-maps the last drop that depended on it.
-- A 4x4 button grid next to the fields swaps two components.
 
 ### Changed
 - The output prefix follows the inputs on every drop: it is their common path plus `rpy/`.
