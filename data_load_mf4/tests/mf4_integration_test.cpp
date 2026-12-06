@@ -86,4 +86,37 @@ TEST(Mf4Integration, ReadsUnfinalizedCanedgeFrames) {
   EXPECT_TRUE(saw_extended);  // the canedge log carries 29-bit J1939 frames
 }
 
+TEST(Mf4Integration, ReadsCanedgeSplitGroupIdeFlags) {
+  const std::string path = fixture("canedge_fw0109.MF4");
+  if (path.empty()) {
+    GTEST_SKIP() << "set MF4_TEST_DATA_DIR to a dir containing canedge_fw0109.MF4";
+  }
+
+  Mf4Reader reader;
+  ASSERT_TRUE(reader.open(path).has_value());
+
+  // CANedge FW 01.09 writes standard and extended frames to separate groups (CAN1_Rx, CAN1_Rx_IDE, ...) and stores
+  // IDE as a virtual channel whose conversion gives the group's constant flag.
+  std::size_t standard = 0;
+  std::size_t extended = 0;
+  for (std::size_t gi = 0; gi < reader.groups().size(); ++gi) {
+    const auto& g = reader.groups()[gi];
+    if (g.bus_type != 2 || g.sample_count == 0) {  // 2 == CAN
+      continue;
+    }
+    const bool ide_group = g.name.ends_with("_IDE");
+    std::size_t wrong_flag = 0;
+    const auto status = reader.readCanGroup(
+        gi, [&](std::int64_t, std::uint16_t, std::uint32_t, bool is_extended, const std::vector<std::uint8_t>&) {
+          ++(is_extended ? extended : standard);
+          wrong_flag += is_extended != ide_group ? 1 : 0;
+          return true;
+        });
+    EXPECT_TRUE(status.has_value());
+    EXPECT_EQ(wrong_flag, 0u) << g.name;
+  }
+  EXPECT_GT(standard, 0u);
+  EXPECT_GT(extended, 0u);
+}
+
 }  // namespace

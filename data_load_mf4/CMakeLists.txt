@@ -20,8 +20,8 @@ include(${CMAKE_CURRENT_LIST_DIR}/../cmake/EmbedUi.cmake)
 # an exact commit (upstream has no tag).
 CPMAddPackage(
   NAME mdflib
-  URL https://github.com/ihedvall/mdflib/archive/5ad85af2c943a1ab810d0768d3873246a3920ebf.tar.gz
-  URL_HASH SHA256=700e11196d570cb480cddc0258d7a1e74adc0562f2d2dfb3ee60f124f79c8cd4
+  URL https://github.com/ihedvall/mdflib/archive/30c2f153c686848c787babfb7bd57148adf569ed.tar.gz
+  URL_HASH SHA256=4b18ea3f8aad5fc620f9097ce9518424d4a44cf37bf982853d120542d4a29670
   DOWNLOAD_ONLY YES
 )
 
