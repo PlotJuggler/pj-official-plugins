@@ -1538,14 +1538,15 @@ TEST(ULogImportTest, VehiclePoseBecomesFrameTransforms) {
   ULogBuilder builder;
   builder.writeHeader(500000);
   builder.writeFlagBits();
-  builder.writeFormat("vehicle_local_position:uint64_t timestamp;bool xy_valid;float x;float y;float z");
+  builder.writeFormat("vehicle_local_position:uint64_t timestamp;bool xy_valid;bool z_valid;float x;float y;float z");
   builder.writeFormat("vehicle_attitude:uint64_t timestamp;float[4] q");
   builder.writeSubscription(1, 0, "vehicle_local_position");
   builder.writeSubscription(2, 0, "vehicle_attitude");
   builder.writeSubscription(3, 1, "vehicle_attitude");
-  const auto position = [](uint64_t ts, float x, float y, float z) {
+  const auto position = [](uint64_t ts, float x, float y, float z, uint8_t xy_valid = 1) {
     FieldDataBuilder fields;
     fields.append<uint64_t>(ts);
+    fields.append<uint8_t>(xy_valid);
     fields.append<uint8_t>(1);
     fields.append<float>(x);
     fields.append<float>(y);
@@ -1563,37 +1564,44 @@ TEST(ULogImportTest, VehiclePoseBecomesFrameTransforms) {
   builder.writeData(2, attitude(1000000, 0.0F, 0.0F, 0.0F, 1.0F));
   builder.writeData(1, position(1100000, 1.0F, 2.0F, -3.0F));
   builder.writeData(1, position(1200000, std::numeric_limits<float>::quiet_NaN(), 2.0F, -3.0F));
+  builder.writeData(1, position(1250000, 4.0F, 5.0F, -6.0F, 0));    // xy not valid: no transform
   builder.writeData(3, attitude(1300000, 1.0F, 0.0F, 0.0F, 0.0F));  // second instance: no transform
 
   RecordingHost host;
   const auto outcome = importBytes(builder.data(), host);
   ASSERT_TRUE(outcome.ok) << outcome.error;
 
-  EXPECT_EQ(host.rows["vehicle_local_position"].size(), 2u) << "the scalar series keep every record";
-  ASSERT_EQ(host.transforms.size(), 3u);
+  EXPECT_EQ(host.rows["vehicle_local_position"].size(), 3u) << "the scalar series keep every record";
+  ASSERT_EQ(host.transforms.size(), 4u);
   const auto& [attitude_ts, body] = host.transforms[0];
   EXPECT_EQ(attitude_ts, 1000000LL * 1000);
   EXPECT_EQ(body.timestamp_ns, 1000000LL * 1000);
-  EXPECT_EQ(body.parent_frame_id, "vehicle_ned");
-  EXPECT_EQ(body.child_frame_id, "body_frd");
+  EXPECT_EQ(body.parent_frame_id, "base_link_ned");
+  EXPECT_EQ(body.child_frame_id, "base_link_frd");
   EXPECT_EQ(body.rotation, (PJ::sdk::Quaternion{.x = 0.0, .y = 0.0, .z = 1.0, .w = 0.0}));  // PX4 q is (w, x, y, z)
   EXPECT_EQ(body.translation, PJ::sdk::Vector3{});
 
   const auto& [position_ts, vehicle] = host.transforms[1];
   EXPECT_EQ(position_ts, 1100000LL * 1000);
-  EXPECT_EQ(vehicle.parent_frame_id, "local_ned");
-  EXPECT_EQ(vehicle.child_frame_id, "vehicle_ned");
+  EXPECT_EQ(vehicle.parent_frame_id, "map_ned");
+  EXPECT_EQ(vehicle.child_frame_id, "base_link_ned");
   EXPECT_EQ(vehicle.translation, (PJ::sdk::Vector3{.x = 1.0, .y = 2.0, .z = -3.0}));
   EXPECT_EQ(vehicle.rotation, PJ::sdk::Quaternion{});
 
   const auto& [static_ts, local] = host.transforms[2];
   EXPECT_EQ(static_ts, 500000LL * 1000) << "the start of the log";
   EXPECT_EQ(local.parent_frame_id, "map");
-  EXPECT_EQ(local.child_frame_id, "local_ned");
+  EXPECT_EQ(local.child_frame_id, "map_ned");
   EXPECT_NEAR(local.rotation.x, std::sqrt(0.5), 1e-12);
   EXPECT_NEAR(local.rotation.y, std::sqrt(0.5), 1e-12);
   EXPECT_EQ(local.rotation.z, 0.0);
   EXPECT_EQ(local.rotation.w, 0.0);
+
+  const auto& [flu_ts, flu] = host.transforms[3];
+  EXPECT_EQ(flu_ts, 500000LL * 1000);
+  EXPECT_EQ(flu.parent_frame_id, "base_link_frd");
+  EXPECT_EQ(flu.child_frame_id, "base_link");
+  EXPECT_EQ(flu.rotation, (PJ::sdk::Quaternion{.x = 1.0, .y = 0.0, .z = 0.0, .w = 0.0}));
   EXPECT_EQ(std::count(host.object_topics.begin(), host.object_topics.end(), "_tf"), 1);
 }
 

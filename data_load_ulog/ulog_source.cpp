@@ -230,10 +230,11 @@ std::string sampleList(const std::vector<std::string>& names, size_t max_shown) 
   return out;
 }
 
-/// The vehicle pose as frame transforms on the `_tf` object topic, for the 3D view:
-///   map (ENU, z up) -> local_ned (static) -> vehicle_ned (vehicle_local_position x, y, z) -> body_frd
-///   (vehicle_attitude q).
-/// Each edge comes at its own topic's rate; only instance 0 is used, and a non-finite sample writes no transform.
+/// The vehicle pose as frame transforms on the `_tf` object topic, for the 3D view, with MAVROS frame names:
+///   map (ENU, z up) -> map_ned (static) -> base_link_ned (vehicle_local_position x, y, z) -> base_link_frd
+///   (vehicle_attitude q) -> base_link (FLU, static).
+/// Each edge comes at its own topic's rate; only instance 0 is used. An invalid position (`xy_valid` or `z_valid`
+/// false) or a non-finite sample writes no transform.
 class VehiclePoseTransforms {
  public:
   /// `host` null (no object store) writes nothing.
@@ -243,23 +244,27 @@ class VehiclePoseTransforms {
     if (host_ == nullptr || added.multiId() != 0) {
       return;
     }
-    const auto float_field = [&](const std::string& name, int array_length) -> std::shared_ptr<ulog_cpp::Field> {
+    using Type = ulog_cpp::Field::BasicType;
+    const auto field = [&](const std::string& name, Type type,
+                           int array_length = -1) -> std::shared_ptr<ulog_cpp::Field> {
       const auto it = format.fieldMap().find(name);
-      if (it == format.fieldMap().end() || it->second->type().type != ulog_cpp::Field::BasicType::FLOAT ||
+      if (it == format.fieldMap().end() || it->second->type().type != type ||
           it->second->arrayLength() != array_length) {
         return nullptr;
       }
       return it->second;
     };
     if (added.messageName() == "vehicle_local_position") {
-      x_ = float_field("x", -1);
-      y_ = float_field("y", -1);
-      z_ = float_field("z", -1);
+      x_ = field("x", Type::FLOAT);
+      y_ = field("y", Type::FLOAT);
+      z_ = field("z", Type::FLOAT);
+      xy_valid_ = field("xy_valid", Type::BOOL);
+      z_valid_ = field("z_valid", Type::BOOL);
       if (x_ && y_ && z_) {
         position_id_ = msg_id;
       }
     } else if (added.messageName() == "vehicle_attitude") {
-      q_ = float_field("q", 4);
+      q_ = field("q", Type::FLOAT, 4);
       if (q_) {
         attitude_id_ = msg_id;
       }
@@ -271,11 +276,16 @@ class VehiclePoseTransforms {
     const auto value = [&](const ulog_cpp::Field& field, int index = -1) {
       return ulog_cpp::Value(field, data.data(), index).as<double>();
     };
+    // A missing valid flag counts as valid.
+    const auto valid = [&](const std::shared_ptr<ulog_cpp::Field>& flag) { return !flag || value(*flag) != 0.0; };
     if (data.msgId() == position_id_) {
+      if (!valid(xy_valid_) || !valid(z_valid_)) {
+        return;
+      }
       push({
           .timestamp_ns = ts,
-          .parent_frame_id = "local_ned",
-          .child_frame_id = "vehicle_ned",
+          .parent_frame_id = "map_ned",
+          .child_frame_id = "base_link_ned",
           .translation = {.x = value(*x_), .y = value(*y_), .z = value(*z_)},
           .rotation = {},
       });
@@ -283,15 +293,16 @@ class VehiclePoseTransforms {
       // PX4 orders the quaternion w, x, y, z.
       push({
           .timestamp_ns = ts,
-          .parent_frame_id = "vehicle_ned",
-          .child_frame_id = "body_frd",
+          .parent_frame_id = "base_link_ned",
+          .child_frame_id = "base_link_frd",
           .translation = {},
           .rotation = {.x = value(*q_, 1), .y = value(*q_, 2), .z = value(*q_, 3), .w = value(*q_, 0)},
       });
     }
   }
 
-  /// Writes the static `map` -> `local_ned` edge at `ts` (the start of the log) when any pose was written.
+  /// Writes the static edges `map` -> `map_ned` and `base_link_frd` -> `base_link` at `ts` (the start of the log)
+  /// when any pose was written.
   /// Returns the first host error, empty when none.
   const std::string& finish(PJ::Timestamp ts) {
     if (topic_) {
@@ -300,9 +311,17 @@ class VehiclePoseTransforms {
       push({
           .timestamp_ns = ts,
           .parent_frame_id = "map",
-          .child_frame_id = "local_ned",
+          .child_frame_id = "map_ned",
           .translation = {},
           .rotation = {.x = kHalfSqrt2, .y = kHalfSqrt2, .z = 0.0, .w = 0.0},
+      });
+      // FRD <- FLU (ROS body axes): a half turn about x.
+      push({
+          .timestamp_ns = ts,
+          .parent_frame_id = "base_link_frd",
+          .child_frame_id = "base_link",
+          .translation = {},
+          .rotation = {.x = 1.0, .y = 0.0, .z = 0.0, .w = 0.0},
       });
     }
     return error_;
@@ -339,7 +358,7 @@ class VehiclePoseTransforms {
   std::string error_;
   std::optional<uint16_t> position_id_;
   std::optional<uint16_t> attitude_id_;
-  std::shared_ptr<ulog_cpp::Field> x_, y_, z_, q_;
+  std::shared_ptr<ulog_cpp::Field> x_, y_, z_, xy_valid_, z_valid_, q_;
 };
 
 /// Writes each data record to the host as the reader hands it over; only the record being decoded is held, so peak
