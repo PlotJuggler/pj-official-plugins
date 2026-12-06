@@ -35,7 +35,7 @@ struct SourceConnectionOptions {
   std::optional<std::chrono::milliseconds> reconnect;
   size_t inbound_queue_bytes = EventQueue::kDefaultMaxBytes;
   /// Each attempt's Client::start options, e.g. a device's own root CA.
-  ClientOptions client;
+  ClientOptions client{};
 };
 
 class SourceConnection {
