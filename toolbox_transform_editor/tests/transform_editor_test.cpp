@@ -2293,8 +2293,9 @@ namespace {
 class SeriesCatalogHost : public FakeCatalogHost {
  public:
   SeriesCatalogHost& numbers(
-      const std::string& topic, const std::string& field, std::vector<std::int64_t> ts, std::vector<double> values) {
-    addTopic(topic).addField(topic, field);
+      const std::string& topic, const std::string& field, std::vector<std::int64_t> ts, std::vector<double> values,
+      const std::string& dataset = {}) {
+    addTopic(topic, dataset).addField(topic, field);
     auto& c = *columns_.emplace_back(std::make_unique<Column>());
     c.ts = std::move(ts);
     c.numbers = std::move(values);
@@ -2934,4 +2935,163 @@ TEST(TransformEditorFloorTest, OnDemandSubmitReportsUnsupportedOnFloorHost) {
   EXPECT_EQ(host.dp.persistent_creates, 0);
   EXPECT_EQ(host.dp.create_v2_calls, 0);
   EXPECT_EQ(host.dp.submit_calls, 0) << "no trial on a host without the typed requests";
+}
+
+namespace {
+
+using Dropped = PJ::DialogPluginTyped::DroppedItem;
+
+// Two recordings, data sources 1 ("A") and 2 ("B"), that both carry the field "a/x".
+void twoRecordingsWithAX(FakeCatalogHost& catalog) {
+  catalog.addTopic("a", "A").addField("a", "x");
+  catalog.addTopic("a", "B").addField("a", "x");
+}
+
+}  // namespace
+
+TEST(TransformEditorDatasets, TheSameFieldOfTwoRecordingsIsTwoInputsEachNamingItsRecording) {
+  Rig rig;
+  twoRecordingsWithAX(rig.catalog);
+  rig.refresh();
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"a/x", 1}}));
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"a/x", 2}}));
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"a/x", 1}}));
+  EXPECT_EQ(rig.dialog().sources(), (std::vector<std::string>{"A:a/x", "B:a/x"})) << "the same drop twice is one row";
+  const auto rows = rig.widgets()["tableSources"]["rows"];
+  ASSERT_EQ(rows.size(), 2u);
+  EXPECT_EQ(rows[0][3], "number");
+  EXPECT_EQ(rows[1][3], "number");
+
+  rig.dialog().onCodeChanged("functionText", "return value - v1");
+  rig.refresh();
+  rig.createNamed("dz");
+  ASSERT_EQ(rig.dp.created.size(), 1u);
+  EXPECT_EQ(rig.dp.created[0].kind, "transform");
+  EXPECT_EQ(rig.dp.created[0].inputs, (std::vector<std::string>{"A:a/x", "B:a/x"}));
+}
+
+TEST(TransformEditorDatasets, AFieldOnlyOneRecordingCarriesStaysBare) {
+  Rig rig;
+  rig.catalog.addTopic("a", "A").addField("a", "x");
+  rig.catalog.addTopic("b", "B").addField("b", "y");
+  rig.refresh();
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"a/x", 1}, Dropped{"b/y", 0}}));
+  EXPECT_EQ(rig.dialog().sources(), (std::vector<std::string>{"a/x", "b/y"}));
+}
+
+TEST(TransformEditorDatasets, WithoutTheRecordingAnAmbiguousDropIsRefusedAndSaysWhy) {
+  Rig rig;
+  twoRecordingsWithAX(rig.catalog);
+  rig.refresh();
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"a/x", 0}}));
+  EXPECT_TRUE(rig.dialog().sources().empty()) << "a bare name would read whichever recording the host picks";
+  const std::string status = statusOf(rig);
+  EXPECT_NE(status.find("'a/x' is in several recordings"), std::string::npos) << status;
+
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"a/x", 2}}));
+  EXPECT_EQ(rig.dialog().sources(), (std::vector<std::string>{"B:a/x"}));
+  EXPECT_EQ(statusOf(rig).find("several recordings"), std::string::npos) << "the next drop clears the remark";
+}
+
+TEST(TransformEditorDatasets, TheBatchTableTellsTheRecordingsApartTheSameWay) {
+  Rig rig;
+  twoRecordingsWithAX(rig.catalog);
+  rig.catalog.addTopic("c", "B").addField("c", "z");
+  rig.refresh();
+  EXPECT_TRUE(rig.dialog().onDroppedItems(
+      "tableBatchSources", {Dropped{"a/x", 1}, Dropped{"a/x", 2}, Dropped{"a/x", 2}, Dropped{"c/z", 2}}));
+  EXPECT_EQ(rig.dialog().batchSources(), (std::vector<std::string>{"A:a/x", "B:a/x", "c/z"}));
+
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableBatchSources", {Dropped{"a/x", 0}}));
+  EXPECT_EQ(rig.dialog().batchSources().size(), 3u);
+  const std::string placeholder = rig.widgets()["framePlotPreviewBatch"]["chart_placeholder"];
+  EXPECT_NE(placeholder.find("'a/x' is in several recordings"), std::string::npos) << placeholder;
+}
+
+TEST(TransformEditorDatasets, ANameTheHostAlreadyQualifiedIsKept) {
+  Rig rig;
+  rig.catalog.addTopic("a", "runA").addField("a", "x");
+  rig.catalog.addObjectTopic("/obj", "kPointCloud", 1, 0, 1000000000, "{}", "runA");
+  rig.catalog.addTopic("a", "runB").addField("a", "x");
+  rig.catalog.addObjectTopic("/obj", "kPointCloud", 1, 0, 1000000000, "{}", "runB");
+  rig.refresh();
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"runA:/obj", 1}, Dropped{"runB:a/x", 2}}));
+  EXPECT_EQ(rig.dialog().sources(), (std::vector<std::string>{"runA:/obj", "runB:a/x"}));
+  EXPECT_EQ(rig.widgets()["tableSources"]["rows"][0][3], "point cloud");
+}
+
+TEST(TransformEditorDatasets, ARecordingWhoseQualifiedNameAnotherRecordingClaimsIsRefused) {
+  Rig rig;
+  // "run" + ":" + "1:z/x" reads back as recording "run:1", field "z/x".
+  rig.catalog.addTopic("1:z", "run").addField("1:z", "x");
+  rig.catalog.addTopic("1:z", "run:1").addField("1:z", "x");
+  rig.refresh();
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"1:z/x", 1}}));
+  EXPECT_TRUE(rig.dialog().sources().empty());
+  EXPECT_NE(statusOf(rig).find("'1:z/x' is in several recordings"), std::string::npos) << statusOf(rig);
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"1:z/x", 2}}));
+  EXPECT_EQ(rig.dialog().sources(), (std::vector<std::string>{"run:1:1:z/x"}));
+}
+
+TEST(TransformEditorDatasets, ThePreviewGhostIsTheDraggedRecordingsField) {
+  Rig rig;
+  SeriesCatalogHost host;
+  host.numbers("a", "x", {0, 1000000000}, {1.0, 1.0}, "A")
+      .numbers("a", "x", {0, 1000000000}, {5.0, 5.0}, "B")
+      .numbers("__te_preview___0", "value", {0, 1000000000}, {10.0, 10.0});
+  TransformEditorPreviewTestPeer::bindHost(rig.editor, host.makeHost());
+  rig.refresh();
+  rig.dialog().onDroppedItems("tableSources", {Dropped{"a/x", 2}});
+  rig.dialog().onCodeChanged("functionText", "return value * 2");
+  rig.refresh();
+  const auto series = rig.widgets()["framePlotPreview"]["chart_series"];
+  ASSERT_EQ(series.size(), 2u) << series.dump();
+  EXPECT_EQ(series[0]["label"], "B:a/x");
+  ASSERT_FALSE(series[0]["points"].empty()) << series.dump();
+  EXPECT_EQ(series[0]["points"][0][1].get<double>(), 5.0) << "recording B's samples, not A's";
+}
+
+TEST(TransformEditorDatasets, AQualifiedInputIsAScalarOnAHostWithoutCatalogV2) {
+  TransformEditorPreviewTestPeer::FloorHost host;
+  twoRecordingsWithAX(host.catalog);
+  TransformEditorToolbox editor;
+  TransformEditorPreviewTestPeer::bind(editor, host);
+  TransformEditorPreviewTestPeer::load(
+      editor, R"({"output_name":"dbl","function_body":"return value*2","sources":["B:a/x"]})");
+  EXPECT_EQ(TransformEditorPreviewTestPeer::createReason(editor), "");
+  TransformEditorPreviewTestPeer::saveAsIs(editor);
+  ASSERT_EQ(host.dp.persistent_creates, 1);
+  EXPECT_EQ(host.dp.created[0].inputs, std::vector<std::string>{"B:a/x"});
+}
+
+TEST(TransformEditorDatasets, AnOnDemandRecipeNamesTheVarAfterTheFieldAndReadsTheQualifiedInput) {
+  Rig rig;
+  twoRecordingsWithAX(rig.catalog);
+  rig.refresh();
+  rig.dialog().onDroppedItems("tableSources", {Dropped{"/cloud", 0}, Dropped{"a/x", 2}});
+  EXPECT_EQ(rig.dialog().sources(), (std::vector<std::string>{"/cloud", "B:a/x"}));
+  EXPECT_EQ(rig.dialog().variableNames(), (std::vector<std::string>{"cloud", "x"}));
+}
+
+TEST(TransformEditorDatasets, ModifyOfAReopenedSeriesSendsTheSameRecordings) {
+  Rig rig;
+  twoRecordingsWithAX(rig.catalog);
+  rig.refresh();
+  rig.dialog().onDroppedItems("tableSources", {Dropped{"a/x", 2}, Dropped{"a/x", 1}});
+  rig.dialog().onCodeChanged("functionText", "return value - v1");
+  rig.refresh();
+  rig.createNamed("dz");
+  ASSERT_EQ(rig.dp.created.size(), 1u);
+  const std::string stored = rig.dialog().saveConfig();  // what Create stores as the series' editor params
+
+  Rig reopened;
+  twoRecordingsWithAX(reopened.catalog);
+  reopened.load(stored);
+  reopened.refresh();
+  EXPECT_EQ(reopened.widgets()["pushButtonCreate"]["button_text"], "Modify");
+  EXPECT_EQ(reopened.dialog().sources(), (std::vector<std::string>{"B:a/x", "A:a/x"}));
+  TransformEditorPreviewTestPeer::save(reopened.editor);
+  ASSERT_EQ(reopened.dp.created.size(), 1u);
+  EXPECT_EQ(reopened.dp.created[0].id, "dz");
+  EXPECT_EQ(reopened.dp.created[0].inputs, (std::vector<std::string>{"B:a/x", "A:a/x"}));
 }

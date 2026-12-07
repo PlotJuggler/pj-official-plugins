@@ -19,6 +19,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <pj_base/builtin/builtin_object.hpp>
+#include <pj_base/sdk/dataset_qualified_name.hpp>
 #include <pj_base/sdk/platform.hpp>
 #include <pj_base/sdk/plugin_data_api.hpp>
 #include <pj_base/sdk/service_traits.hpp>
@@ -924,7 +925,9 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     // The one-line status: the result of the last trial, else why Create is disabled.
     const std::string reason = canCreateReason();
     std::string status = status_text_;
-    if (!needs_note_.empty()) {
+    if (!drop_note_.empty()) {
+      status = drop_note_;
+    } else if (!needs_note_.empty()) {
       status = needs_note_;
     } else if (status.empty() || (!reason.empty() && !validation_error_.empty())) {
       status = reason;
@@ -970,7 +973,11 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     if (!batch_validation_error_.empty()) {
       batch_term += batch_validation_error_ + "\n";
     }
-    wd.setChartPlaceholder("framePlotPreviewBatch", batch_term.empty() ? batch_script_note_ : batch_term);
+    std::string batch_placeholder = batch_term.empty() ? batch_script_note_ : batch_term;
+    if (!batch_drop_note_.empty()) {
+      batch_placeholder = batch_drop_note_ + (batch_placeholder.empty() ? "" : "\n" + batch_placeholder);
+    }
+    wd.setChartPlaceholder("framePlotPreviewBatch", batch_placeholder);
 
     // Each tab owns its Create action and validation gate. The reason a disabled Create is disabled goes
     // on the status line and, where the host shows it, on the button.
@@ -1373,6 +1380,27 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     return false;
   }
 
+  // A name several data sources carry is added qualified with the one it was dragged from, which the host
+  // resolves inside that source; a bare one would read whichever source the host finds first.
+  bool onDroppedItems(std::string_view widget_name, const std::vector<DroppedItem>& items) override {
+    const bool batch = widget_name == "tableBatchSources";
+    if ((widget_name != "tableSources" && !batch) || viewBlocks(widget_name) || (batch && edit_mode_)) {
+      return DialogPluginTyped::onDroppedItems(widget_name, items);
+    }
+    std::vector<std::string> names;
+    std::string refusals;
+    for (const DroppedItem& item : items) {
+      std::string refusal;
+      if (auto name = droppedInputName(item, refusal)) {
+        names.push_back(std::move(*name));
+      } else {
+        refusals += (refusals.empty() ? "" : "\n") + refusal;
+      }
+    }
+    (batch ? batch_drop_note_ : drop_note_) = std::move(refusals);
+    return names.empty() || onItemsDropped(widget_name, names);
+  }
+
   bool onItemDoubleClicked(std::string_view name, int index) override {
     if (viewBlocks(name)) {
       return true;
@@ -1633,6 +1661,14 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   }
   void setInputTypeResolver(std::function<std::string(const std::string&)> cb) {
     input_type_of_ = std::move(cb);
+  }
+  // Every data source name of the catalog, and the (id, name) of the sources that carry a series name.
+  struct SeriesCarriers {
+    std::vector<std::string> source_names;
+    std::vector<std::pair<uint32_t, std::string>> carriers;
+  };
+  void setSeriesCarriersResolver(std::function<SeriesCarriers(const std::string&)> cb) {
+    carriers_of_ = std::move(cb);
   }
   void setOnSaveBatch(std::function<void()> cb) {
     on_save_batch_ = std::move(cb);
@@ -2358,6 +2394,37 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     return input_type_of_ ? input_type_of_(source) : "number";
   }
 
+  // The input name of a dropped item, or nothing with `refusal` set when several sources carry it and the
+  // one it was dragged from cannot be named. A qualified name only addresses its source while no other source
+  // name claims a longer prefix of it, and while no other source has the same name.
+  std::optional<std::string> droppedInputName(const DroppedItem& item, std::string& refusal) const {
+    if (!carriers_of_) {
+      return item.name;
+    }
+    const SeriesCarriers found = carriers_of_(item.name);
+    const PJ::Span<const std::string> source_names(found.source_names.data(), found.source_names.size());
+    if (found.carriers.size() < 2 || PJ::sdk::splitDatasetQualifier(item.name, source_names).qualified) {
+      return item.name;
+    }
+    const std::string ambiguous = "'" + item.name + "' is in several recordings, and ";
+    if (item.data_source_id == 0) {
+      refusal = ambiguous + "this PlotJuggler does not say which one you dragged";
+      return std::nullopt;
+    }
+    const auto dragged = std::find_if(found.carriers.begin(), found.carriers.end(), [&item](const auto& carrier) {
+      return carrier.first == item.data_source_id;
+    });
+    if (dragged != found.carriers.end() && !dragged->second.empty() &&
+        std::count(found.source_names.begin(), found.source_names.end(), dragged->second) == 1) {
+      std::string qualified = PJ::sdk::qualifiedSeriesName(dragged->second, item.name);
+      if (PJ::sdk::splitDatasetQualifier(qualified, source_names).dataset_source == dragged->second) {
+        return qualified;
+      }
+    }
+    refusal = ambiguous + "the name of the one you dragged does not tell it apart";
+    return std::nullopt;
+  }
+
   // "Create...": ask for the name. The prefill is the last name, else the first output the trial learned.
   void openCreatePrompt() {
     prompt_ = Prompt::Create;
@@ -2535,10 +2602,13 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   std::string series_note_;
   std::string readout_;
   std::string needs_note_;        // "needs: cloud (point cloud)" after a library function found no input for a variable
+  std::string drop_note_;         // why the last drop on the inputs left items out; the next drop replaces it
+  std::string batch_drop_note_;   // the same for the batch inputs
   std::string scene_embed_kind_;  // the embedded scene view of the preview; empty = none
   std::vector<PJ::SceneTopic> scene_embed_topics_;
   bool preview_has_numbers_ = true;
   std::function<std::string(const std::string&)> input_type_of_;
+  std::function<SeriesCarriers(const std::string&)> carriers_of_;
   std::function<bool(const std::string&)> own_recipe_exists_;
   bool edit_mode_ = false;  // opened to modify an existing series (locks the name, button = Modify)
   struct ViewState {
@@ -2623,6 +2693,7 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
  public:
   TransformEditorToolbox() {
     dialog_.setInputTypeResolver([this](const std::string& source) { return inputTypeOf(source); });
+    dialog_.setSeriesCarriersResolver([this](const std::string& name) { return seriesCarriers(name); });
     dialog_.setOwnRecipeLookup([this](const std::string& name) { return ownRecipeExists(name); });
   }
 
@@ -2818,27 +2889,57 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     dialog_.catalogChanged();  // the input types, and so the build, may differ
   }
 
-  // Calls fn(topic, path, field) for every field of the v1 catalog snapshot, `path` being the "topic/field"
-  // name with a ROS leaf's leading '/' dropped (matching the host's joinTopicField; a naive
+  // Calls fn(topic_index, topic, path, field) for every field of the v1 catalog snapshot, `path` being the
+  // "topic/field" name with a ROS leaf's leading '/' dropped (matching the host's joinTopicField; a naive
   // `topic + "/" + field` would rebuild "topic//field"), and once per topic with a null `field` first.
   // fn returns false to stop the walk.
   template <class Fn>
   static void forEachScalarPath(const PJ::sdk::CatalogSnapshot& catalog, Fn&& fn) {
     const auto fields = catalog.fields();
-    for (const auto& t : catalog.topics()) {
+    const auto topics = catalog.topics();
+    for (uint32_t ti = 0; ti < topics.size(); ++ti) {
+      const auto& t = topics[ti];
       const std::string tname(t.name.data, t.name.size);
-      if (!fn(tname, tname, static_cast<const PJ_field_info_t*>(nullptr))) {
+      if (!fn(ti, tname, tname, static_cast<const PJ_field_info_t*>(nullptr))) {
         return;
       }
       const uint32_t end = t.first_field + t.field_count;
       for (uint32_t fi = t.first_field; fi < end && fi < fields.size(); ++fi) {
         const std::string fname(fields[fi].name.data, fields[fi].name.size);
         const std::string leaf = (!fname.empty() && fname.front() == '/') ? fname.substr(1) : fname;
-        if (!fn(tname, tname.empty() ? leaf : tname + "/" + leaf, &fields[fi])) {
+        if (!fn(ti, tname, tname.empty() ? leaf : tname + "/" + leaf, &fields[fi])) {
           return;
         }
       }
     }
+  }
+
+  // The data sources whose scalar topics or fields are named `name`, as the dialog's drop asks.
+  TransformEditorDialog::SeriesCarriers seriesCarriers(const std::string& name) const {
+    TransformEditorDialog::SeriesCarriers out;
+    auto catalog = catalogHost().catalogSnapshot();
+    if (!catalog) {
+      return out;
+    }
+    std::map<uint32_t, std::string> names_by_id;
+    for (const auto& source : catalog->dataSources()) {
+      out.source_names.emplace_back(PJ::sdk::toStringView(source.name));
+      names_by_id[source.handle.id] = out.source_names.back();
+    }
+    const auto topics = catalog->topics();
+    const std::string path = derived_recipes::canonicalSeriesPath(name);
+    forEachScalarPath(
+        *catalog, [&](uint32_t ti, const std::string& topic, const std::string& full, const PJ_field_info_t*) {
+          const uint32_t id = topics[ti].source.id;
+          const bool named = topic == path || full == path || topic == name || full == name;
+          if (named && std::none_of(out.carriers.begin(), out.carriers.end(), [id](const auto& carrier) {
+                return carrier.first == id;
+              })) {
+            out.carriers.emplace_back(id, names_by_id[id]);
+          }
+          return true;
+        });
+    return out;
   }
 
   // Whether `source` names a scalar topic or `topic/field` of the host's v1 catalog snapshot.
@@ -2847,12 +2948,16 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     if (!catalog) {
       return false;
     }
-    const std::string path = derived_recipes::canonicalSeriesPath(source);
+    // A "dataset:" qualifier narrows the search to that source's topics.
+    const auto match = derived_recipes::matchDatasetQualifier(*catalog, source);
+    const std::string path = derived_recipes::canonicalSeriesPath(match.bare);
     bool found = false;
-    forEachScalarPath(*catalog, [&](const std::string& topic, const std::string& full, const PJ_field_info_t*) {
-      found = topic == path || full == path || topic == source || full == source;
-      return !found;
-    });
+    forEachScalarPath(
+        *catalog, [&](uint32_t ti, const std::string& topic, const std::string& full, const PJ_field_info_t*) {
+          found = ti >= match.topic_lo && ti < match.topic_hi &&
+                  (topic == path || full == path || topic == match.bare || full == match.bare);
+          return !found;
+        });
     return found;
   }
 
@@ -3475,20 +3580,29 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     if (!catalog) {
       return handles;
     }
+    // A "dataset:" qualifier narrows a name to that source's topics.
+    std::vector<derived_recipes::QualifierMatch> matches;
+    matches.reserve(names.size());
+    for (const std::string& name : names) {
+      matches.push_back(derived_recipes::matchDatasetQualifier(*catalog, name));
+    }
     std::size_t remaining = names.size();
-    forEachScalarPath(*catalog, [&](const std::string& tname, const std::string& full, const PJ_field_info_t* f) {
-      if (f == nullptr) {
-        return remaining != 0;
-      }
-      for (std::size_t i = 0; i < names.size(); ++i) {
-        if (handles[i] || names[i].empty() || (tname != names[i] && full != names[i])) {
-          continue;
-        }
-        handles[i] = PJ::sdk::FieldHandle{f->handle};
-        --remaining;
-      }
-      return remaining != 0;
-    });
+    forEachScalarPath(
+        *catalog, [&](uint32_t ti, const std::string& tname, const std::string& full, const PJ_field_info_t* f) {
+          if (f == nullptr) {
+            return remaining != 0;
+          }
+          for (std::size_t i = 0; i < names.size(); ++i) {
+            const auto& match = matches[i];
+            if (handles[i] || names[i].empty() || ti < match.topic_lo || ti >= match.topic_hi ||
+                (tname != match.bare && full != match.bare)) {
+              continue;
+            }
+            handles[i] = PJ::sdk::FieldHandle{f->handle};
+            --remaining;
+          }
+          return remaining != 0;
+        });
     return handles;
   }
 
