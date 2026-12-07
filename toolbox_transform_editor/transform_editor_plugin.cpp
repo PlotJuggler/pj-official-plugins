@@ -1387,14 +1387,21 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     if ((widget_name != "tableSources" && !batch) || viewBlocks(widget_name) || (batch && edit_mode_)) {
       return DialogPluginTyped::onDroppedItems(widget_name, items);
     }
+    std::vector<DropInput> inputs;
+    if (drop_inputs_of_) {
+      inputs = drop_inputs_of_(items);
+    } else {
+      for (const DroppedItem& item : items) {
+        inputs.push_back({item.name, {}});
+      }
+    }
     std::vector<std::string> names;
     std::string refusals;
-    for (const DroppedItem& item : items) {
-      std::string refusal;
-      if (auto name = droppedInputName(item, refusal)) {
-        names.push_back(std::move(*name));
+    for (DropInput& input : inputs) {
+      if (input.refusal.empty()) {
+        names.push_back(std::move(input.name));
       } else {
-        refusals += (refusals.empty() ? "" : "\n") + refusal;
+        refusals += (refusals.empty() ? "" : "\n") + input.refusal;
       }
     }
     (batch ? batch_drop_note_ : drop_note_) = std::move(refusals);
@@ -1662,13 +1669,13 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   void setInputTypeResolver(std::function<std::string(const std::string&)> cb) {
     input_type_of_ = std::move(cb);
   }
-  // Every data source name of the catalog, and the (id, name) of the sources that carry a series name.
-  struct SeriesCarriers {
-    std::vector<std::string> source_names;
-    std::vector<std::pair<uint32_t, std::string>> carriers;
+  // The input name a dropped item adds, or, when `refusal` is set, why it is left out.
+  struct DropInput {
+    std::string name;
+    std::string refusal;
   };
-  void setSeriesCarriersResolver(std::function<SeriesCarriers(const std::string&)> cb) {
-    carriers_of_ = std::move(cb);
+  void setDropResolver(std::function<std::vector<DropInput>(const std::vector<DroppedItem>&)> cb) {
+    drop_inputs_of_ = std::move(cb);
   }
   void setOnSaveBatch(std::function<void()> cb) {
     on_save_batch_ = std::move(cb);
@@ -2394,37 +2401,6 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     return input_type_of_ ? input_type_of_(source) : "number";
   }
 
-  // The input name of a dropped item, or nothing with `refusal` set when several sources carry it and the
-  // one it was dragged from cannot be named. A qualified name only addresses its source while no other source
-  // name claims a longer prefix of it, and while no other source has the same name.
-  std::optional<std::string> droppedInputName(const DroppedItem& item, std::string& refusal) const {
-    if (!carriers_of_) {
-      return item.name;
-    }
-    const SeriesCarriers found = carriers_of_(item.name);
-    const PJ::Span<const std::string> source_names(found.source_names.data(), found.source_names.size());
-    if (found.carriers.size() < 2 || PJ::sdk::splitDatasetQualifier(item.name, source_names).qualified) {
-      return item.name;
-    }
-    const std::string ambiguous = "'" + item.name + "' is in several recordings, and ";
-    if (item.data_source_id == 0) {
-      refusal = ambiguous + "this PlotJuggler does not say which one you dragged";
-      return std::nullopt;
-    }
-    const auto dragged = std::find_if(found.carriers.begin(), found.carriers.end(), [&item](const auto& carrier) {
-      return carrier.first == item.data_source_id;
-    });
-    if (dragged != found.carriers.end() && !dragged->second.empty() &&
-        std::count(found.source_names.begin(), found.source_names.end(), dragged->second) == 1) {
-      std::string qualified = PJ::sdk::qualifiedSeriesName(dragged->second, item.name);
-      if (PJ::sdk::splitDatasetQualifier(qualified, source_names).dataset_source == dragged->second) {
-        return qualified;
-      }
-    }
-    refusal = ambiguous + "the name of the one you dragged does not tell it apart";
-    return std::nullopt;
-  }
-
   // "Create...": ask for the name. The prefill is the last name, else the first output the trial learned.
   void openCreatePrompt() {
     prompt_ = Prompt::Create;
@@ -2608,7 +2584,7 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   std::vector<PJ::SceneTopic> scene_embed_topics_;
   bool preview_has_numbers_ = true;
   std::function<std::string(const std::string&)> input_type_of_;
-  std::function<SeriesCarriers(const std::string&)> carriers_of_;
+  std::function<std::vector<DropInput>(const std::vector<DroppedItem>&)> drop_inputs_of_;
   std::function<bool(const std::string&)> own_recipe_exists_;
   bool edit_mode_ = false;  // opened to modify an existing series (locks the name, button = Modify)
   struct ViewState {
@@ -2693,7 +2669,7 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
  public:
   TransformEditorToolbox() {
     dialog_.setInputTypeResolver([this](const std::string& source) { return inputTypeOf(source); });
-    dialog_.setSeriesCarriersResolver([this](const std::string& name) { return seriesCarriers(name); });
+    dialog_.setDropResolver([this](const auto& items) { return dropInputs(items); });
     dialog_.setOwnRecipeLookup([this](const std::string& name) { return ownRecipeExists(name); });
   }
 
@@ -2914,31 +2890,70 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     }
   }
 
-  // The data sources whose scalar topics or fields are named `name`, as the dialog's drop asks.
-  TransformEditorDialog::SeriesCarriers seriesCarriers(const std::string& name) const {
-    TransformEditorDialog::SeriesCarriers out;
+  // Whether a catalog topic or its "topic/field" path names `series`, as written or canonicalised (`path`).
+  static bool namesSeries(
+      const std::string& topic, const std::string& full, const std::string& series, const std::string& path) {
+    return topic == path || full == path || topic == series || full == series;
+  }
+
+  // The input name of each dropped item, or why it is left out. A name several data sources carry becomes
+  // "source:name" for the one it was dragged from, which the host resolves inside that source; a bare one
+  // would read whichever source the host finds first. The qualified name only addresses its source while
+  // no other source has the same name and none claims a longer prefix of it. One snapshot and one catalog
+  // pass serve the whole drop.
+  std::vector<TransformEditorDialog::DropInput> dropInputs(
+      const std::vector<PJ::DialogPluginTyped::DroppedItem>& items) const {
+    std::vector<TransformEditorDialog::DropInput> out;
+    out.reserve(items.size());
+    for (const auto& item : items) {
+      out.push_back({item.name, {}});
+    }
     auto catalog = catalogHost().catalogSnapshot();
-    if (!catalog) {
+    if (!catalog || catalog->dataSources().size() < 2) {
       return out;
     }
-    std::map<uint32_t, std::string> names_by_id;
-    for (const auto& source : catalog->dataSources()) {
-      out.source_names.emplace_back(PJ::sdk::toStringView(source.name));
-      names_by_id[source.handle.id] = out.source_names.back();
-    }
+    const auto sources = catalog->dataSources();
     const auto topics = catalog->topics();
-    const std::string path = derived_recipes::canonicalSeriesPath(name);
+    std::vector<std::string> paths;
+    paths.reserve(items.size());
+    for (const auto& item : items) {
+      paths.push_back(derived_recipes::canonicalSeriesPath(item.name));
+    }
+    // Per item, the sources carrying its name: id -> source name.
+    std::vector<std::map<uint32_t, std::string>> carriers(items.size());
     forEachScalarPath(
         *catalog, [&](uint32_t ti, const std::string& topic, const std::string& full, const PJ_field_info_t*) {
-          const uint32_t id = topics[ti].source.id;
-          const bool named = topic == path || full == path || topic == name || full == name;
-          if (named && std::none_of(out.carriers.begin(), out.carriers.end(), [id](const auto& carrier) {
-                return carrier.first == id;
-              })) {
-            out.carriers.emplace_back(id, names_by_id[id]);
+          const PJ_data_source_handle_t source = topics[ti].source;
+          for (std::size_t i = 0; i < items.size(); ++i) {
+            if (!carriers[i].contains(source.id) && namesSeries(topic, full, items[i].name, paths[i])) {
+              carriers[i].emplace(source.id, derived_recipes::objectTopicDatasetName(sources, source));
+            }
           }
           return true;
         });
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      const auto& item = items[i];
+      if (carriers[i].size() < 2 || derived_recipes::matchDatasetQualifier(*catalog, item.name).bare != item.name) {
+        continue;  // one carrier, or already qualified
+      }
+      const std::string ambiguous = "'" + item.name + "' is in several recordings, and ";
+      if (item.data_source_id == 0) {
+        out[i].refusal = ambiguous + "this PlotJuggler does not say which one you dragged";
+        continue;
+      }
+      const auto dragged = carriers[i].find(item.data_source_id);
+      if (dragged != carriers[i].end() && !dragged->second.empty() &&
+          std::count_if(sources.begin(), sources.end(), [&](const auto& source) {
+            return PJ::sdk::toStringView(source.name) == dragged->second;
+          }) == 1) {
+        std::string qualified = PJ::sdk::qualifiedSeriesName(dragged->second, item.name);
+        if (derived_recipes::matchDatasetQualifier(*catalog, qualified).bare == item.name) {
+          out[i].name = std::move(qualified);
+          continue;
+        }
+      }
+      out[i].refusal = ambiguous + "the name of the one you dragged does not tell it apart";
+    }
     return out;
   }
 
@@ -2954,8 +2969,7 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     bool found = false;
     forEachScalarPath(
         *catalog, [&](uint32_t ti, const std::string& topic, const std::string& full, const PJ_field_info_t*) {
-          found = ti >= match.topic_lo && ti < match.topic_hi &&
-                  (topic == path || full == path || topic == match.bare || full == match.bare);
+          found = ti >= match.topic_lo && ti < match.topic_hi && namesSeries(topic, full, match.bare, path);
           return !found;
         });
     return found;
