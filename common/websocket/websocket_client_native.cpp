@@ -29,27 +29,28 @@ PJ::Status Client::start(
   if (state_ || !sink) {
     return PJ::unexpected(std::string("Client::start needs a fresh socket and an event sink"));
   }
-  // IXWebSocket takes a caFile holding this marker as the PEM itself and anything else as a path.
-  if (!options.ca_pem.empty() && options.ca_pem.find("-----BEGIN CERTIFICATE-----") == std::string::npos) {
-    return PJ::unexpected(std::string("Client::start: ca_pem holds no PEM certificate"));
+  if (auto error = clientOptionsError(options); !error.empty()) {
+    return PJ::unexpected("Client::start: " + error);
   }
   state_ = std::make_shared<State>();
   state_->sink = sink;
-  if (!options.ca_pem.empty() && url.starts_with("wss://")) {
+  // IXWebSocket applies TLS options only to a TLS socket, so a set CA is passed whatever the
+  // URL's scheme: IXWebSocket also accepts "WSS://" and follows a ws:// redirect to wss://.
+  if (!options.ca_pem.empty() || url.starts_with("wss://")) {
     ix::SocketTLSOptions tls;
-    tls.caFile = std::move(options.ca_pem);
-    state_->socket.setTLSOptions(tls);
-  }
+    if (!options.ca_pem.empty()) {
+      tls.caFile = std::move(options.ca_pem);
+    }
 #ifndef _WIN32
-  else if (url.starts_with("wss://")) {
-    // Debian/Ubuntu, Fedora/RHEL, openSUSE, macOS.
-    ix::SocketTLSOptions tls;
-    tls.caFile = firstExistingCaFile(
-        {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
-         "/etc/ssl/cert.pem"});
+    else {
+      // Debian/Ubuntu, Fedora/RHEL, openSUSE, macOS.
+      tls.caFile = firstExistingCaFile(
+          {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
+           "/etc/ssl/cert.pem"});
+    }
+#endif
     state_->socket.setTLSOptions(tls);
   }
-#endif
   state_->socket.setUrl(url);
   for (const auto& subprotocol : subprotocols) {
     state_->socket.addSubProtocol(subprotocol);

@@ -8,21 +8,25 @@
 #include <gtest/gtest.h>
 #include <ixwebsocket/IXGetFreePort.h>
 #include <ixwebsocket/IXNetSystem.h>
+#include <ixwebsocket/IXSocketTLSOptions.h>
 #include <ixwebsocket/IXWebSocketServer.h>
 
 #include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <memory>
 #include <optional>
 #include <pj_websocket/websocket_client.hpp>
+#include <sstream>
 #include <string>
 #include <thread>
 
 namespace {
 
 using PJ::WebSocket::Client;
+using PJ::WebSocket::clientOptionsError;
 using PJ::WebSocket::Event;
 using PJ::WebSocket::EventQueue;
 using PJ::WebSocket::firstExistingCaFile;
@@ -137,6 +141,104 @@ TEST(WebSocketClientNativeTest, StartRefusesACaThatIsNoPem) {
   auto events = std::make_shared<EventQueue>();
   Client socket;
   EXPECT_FALSE(socket.start("wss://localhost:1", events, {}, {.ca_pem = "/etc/ssl/cert.pem"}));
+}
+
+// clientOptionsError() runs on every backend, so it cannot call IXWebSocket; it must still accept
+// exactly the ca_pem values IXWebSocket reads as in-memory PEM.
+TEST(WebSocketClientNativeTest, ACaIsAcceptedExactlyWhenIxWebSocketReadsItAsPem) {
+  for (const std::string ca :
+       {"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", "/etc/ssl/cert.pem", "BEGIN CERTIFICATE",
+        "SYSTEM"}) {
+    ix::SocketTLSOptions tls;
+    tls.caFile = ca;
+    EXPECT_EQ(clientOptionsError({.ca_pem = ca}).empty(), tls.isUsingInMemoryCAs()) << ca;
+  }
+}
+
+/// Test PKI in tests/data, valid until 2126: test_ca.pem is a private root CA, test_server.pem
+/// (key test_server.key) the server certificate it signed, SAN IP 127.0.0.1 and DNS localhost.
+/// Made with openssl (prime256v1 keys, -days 36500); the CA key was discarded.
+std::string testData(const std::string& name) {
+  return std::string(PJ_WEBSOCKET_TEST_DATA_DIR) + "/" + name;
+}
+
+std::string readFile(const std::string& path) {
+  std::ifstream file(path, std::ios::binary);
+  std::ostringstream content;
+  content << file.rdbuf();
+  return content.str();
+}
+
+/// A wss:// server on 127.0.0.1 presenting test_server.pem; it asks no client certificate.
+class TlsServer {
+ public:
+  TlsServer() : port_(ix::getFreePort()), server_(port_, "127.0.0.1") {
+    ix::SocketTLSOptions tls;
+    tls.tls = true;
+    tls.certFile = testData("test_server.pem");
+    tls.keyFile = testData("test_server.key");
+    tls.caFile = "NONE";
+    server_.setTLSOptions(tls);
+    server_.setOnClientMessageCallback(
+        [](const std::shared_ptr<ix::ConnectionState>&, ix::WebSocket&, const ix::WebSocketMessagePtr&) {});
+    listening_ = server_.listen().first;
+    if (listening_) {
+      server_.start();
+    }
+  }
+  ~TlsServer() {
+    server_.stop();
+  }
+  TlsServer(const TlsServer&) = delete;
+  TlsServer& operator=(const TlsServer&) = delete;
+
+  [[nodiscard]] bool listening() const {
+    return listening_;
+  }
+  [[nodiscard]] int port() const {
+    return port_;
+  }
+
+ private:
+  int port_;
+  ix::WebSocketServer server_;
+  bool listening_ = false;
+};
+
+/// The first open, close or error of a connection to `url` with `ca_pem`.
+std::optional<Event> firstOutcome(const std::string& url, std::string ca_pem) {
+  auto events = std::make_shared<EventQueue>();
+  Client socket;
+  EXPECT_TRUE(socket.start(url, events, {}, {.ca_pem = std::move(ca_pem)}));
+  auto outcome = waitFor(*events, [](const Event& event) {
+    return event.type == EventType::kOpen || event.type == EventType::kError || event.type == EventType::kClosed;
+  });
+  socket.stop();
+  return outcome;
+}
+
+TEST(WebSocketClientNativeTest, ACustomRootCaVerifiesAServerItSigned) {
+#ifndef _WIN32
+  std::signal(SIGPIPE, SIG_IGN);  // mbedTLS writes without MSG_NOSIGNAL; a reset peer would kill the test
+#endif
+  ix::initNetSystem();
+  TlsServer server;
+  ASSERT_TRUE(server.listening());
+  const std::string ca_pem = readFile(testData("test_ca.pem"));
+  ASSERT_TRUE(clientOptionsError({.ca_pem = ca_pem}).empty());
+  const std::string port = std::to_string(server.port());
+
+  // Any spelling of the scheme gets the CA: IXWebSocket opens TLS for "WSS://" too.
+  for (const auto& url : {"wss://127.0.0.1:" + port, "WSS://127.0.0.1:" + port}) {
+    const auto trusted = firstOutcome(url, ca_pem);
+    ASSERT_TRUE(trusted) << url;
+    EXPECT_EQ(trusted->type, EventType::kOpen) << url << ": " << trusted->payload;
+  }
+
+  // Without it, the system store does not know the private root.
+  const auto untrusted = firstOutcome("wss://127.0.0.1:" + port, "");
+  ASSERT_TRUE(untrusted);
+  EXPECT_NE(untrusted->type, EventType::kOpen);
 }
 
 /// The Sec-WebSocket-Protocol header of the upgrade request a Client sends when offering
