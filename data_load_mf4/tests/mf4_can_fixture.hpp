@@ -17,6 +17,7 @@
 #include <memory>
 #include <pj_utf8_path/utf8_path.hpp>
 #include <string>
+#include <vector>
 
 namespace mf4_test {
 
@@ -24,9 +25,10 @@ inline constexpr std::uint64_t kFixtureStartNs = 1'700'000'000'000'000'000ULL;  
 inline constexpr std::uint64_t kFixturePeriodNs = 10'000'000ULL;                // 10 ms -> 100 Hz
 
 /// Writes a CAN bus-log MF4 with frames on two bus channels into one
-/// CAN_DataFrame channel group: 3 frames of id 0x100 on bus 1, 2 frames of
+/// CAN_DataFrame channel group: 3 frames of id 0x100 (payload `payload_0x100`) on bus 1, 2 frames of
 /// extended id 0x18FEF100 on bus 2.
-inline void writeCanBusMf4(const std::string& path) {
+inline void writeCanBusMf4(
+    const std::string& path, const std::vector<std::uint8_t>& payload_0x100 = {1, 2, 3, 4, 5, 6, 7, 8}) {
   auto writer = mdf::MdfFactory::CreateMdfWriter(mdf::MdfWriterType::MdfBusLogger);
   // Through a buffer opened here: mdflib's Init(std::string) fails on a non-ASCII name with libstdc++ 11.
   auto file = std::make_shared<std::filebuf>();
@@ -50,7 +52,7 @@ inline void writeCanBusMf4(const std::string& path) {
     mdf::CanMessage msg;
     msg.MessageId(0x100);
     msg.BusChannel(1);
-    msg.DataBytes({1, 2, 3, 4, 5, 6, 7, 8});
+    msg.DataBytes(payload_0x100);
     writer->SaveCanMessage(*data_frame_cg, kFixtureStartNs + i * kFixturePeriodNs, msg);
   }
   for (std::uint64_t i = 0; i < 2; ++i) {
