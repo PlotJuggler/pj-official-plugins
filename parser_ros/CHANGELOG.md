@@ -3,7 +3,7 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `parser_ros/`.
 
-## Upcoming
+## [1.5.1] - 2026-12-08
 
 ### Fixed
 - `pal_statistics_msgs` values whose names list contains an empty or repeated name are plotted. Each such value

@@ -3,7 +3,7 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `data_load_mf4/`.
 
-## Upcoming
+## [0.2.1] - 2026-12-08
 
 ### Changed
 - Updated the bundled mdflib (commit `30c2f15`), picking up upstream bug fixes.

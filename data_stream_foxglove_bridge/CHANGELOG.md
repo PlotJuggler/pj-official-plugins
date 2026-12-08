@@ -3,7 +3,10 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `data_stream_foxglove_bridge/`.
 
-## Upcoming
+## [1.4.1] - 2026-12-08
+
+### Changed
+- Requires PlotJuggler 4.2.0 or newer (earlier hosts keep 1.4.0).
 
 ### Fixed
 - Built with IXWebSocket 13.0.0. PlotJuggler could crash when two `wss://` connections of this plugin closed at the same time

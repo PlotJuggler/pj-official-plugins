@@ -1,7 +1,7 @@
 {
   "id": "foxglove-bridge",
   "name": "Foxglove Bridge",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Stream live ROS data from a Foxglove WebSocket server, such as foxglove_bridge running on your robot (the same server Foxglove Studio connects to).",
   "author": "PlotJuggler Team",
   "publisher": "PlotJuggler",
@@ -18,5 +18,5 @@
     "websocket"
   ],
   "min_sdk_required": "0.28.0",
-  "min_plotjuggler_version": "4.0.0"
+  "min_plotjuggler_version": "4.2.0"
 }

@@ -3,6 +3,13 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `toolbox_assistant_agent/`.
 
+## [0.5.4] - 2026-12-08
+
+### Fixed
+- On Windows, the assistant works for a user whose profile folder name has characters outside the system code page
+  (for example Cyrillic or CJK on a Western-language system). Its working folder used to resolve to a path that does
+  not exist.
+
 ## [0.5.3] - 2026-11-24
 
 ### Changed

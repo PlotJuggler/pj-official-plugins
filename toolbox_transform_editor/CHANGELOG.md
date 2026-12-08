@@ -3,7 +3,7 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `toolbox_transform_editor/`.
 
-## Upcoming
+## [1.3.2] - 2026-12-08
 
 ### Fixed
 - With two recordings loaded that both have a field of the same name, dropping that field from either one adds

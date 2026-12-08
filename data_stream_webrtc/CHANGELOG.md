@@ -3,7 +3,11 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `data_stream_webrtc/`.
 
-## Upcoming
+## [1.0.6] - 2026-12-08
+
+### Changed
+- Requires PlotJuggler 4.2.0 or newer (earlier hosts keep 1.0.5).
+- Built with libdatachannel 0.24.8, picking up upstream bug fixes.
 
 ### Fixed
 - Built with IXWebSocket 13.0.0. PlotJuggler could crash when two HTTPS requests of this plugin closed at the same
