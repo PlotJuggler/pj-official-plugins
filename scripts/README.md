@@ -27,7 +27,7 @@ Scripts for releasing PlotJuggler extensions and submitting them to the extensio
 Each official plugin declares `min_sdk_required` in its manifest, independently of the build pin
 in `SDK_VERSION`; the minimum must not exceed the build pin. Raise a plugin's minimum only when it
 acquires a new mandatory host requirement, including through shared code (policy:
-[`CLAUDE.md`](../CLAUDE.md#plugin-sdk-compatibility--required-pr-review)).
+[`AGENTS.md`](../AGENTS.md#plugin-sdk-compatibility--required-pr-review)).
 
 `python3 scripts/bump_core_version.py --check` validates the declarations in PR CI; the manifest
 validator also checks them before local releases, packaging and registry submission, and published

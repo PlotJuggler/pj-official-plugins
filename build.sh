@@ -21,7 +21,7 @@ Develop against an UNRELEASED SDK (no Conan release needed):
       the Conan cache AS the pinned SDK_VERSION, rebuilding it every run.
       NOT reproducible — never use for release artifacts; refused in CI.
 
-Sanitizer lanes (compiled with Clang; see "Sanitizer lanes" in CLAUDE.md):
+Sanitizer lanes (compiled with Clang; see "Sanitizer lanes" in AGENTS.md):
   ./build.sh --asan [plugin_dir]   AddressSanitizer: instrumented plugins, tests not built
   ./build.sh --tsan [plugin_dir]   ThreadSanitizer: instrumented plugins, tests built and run
 
