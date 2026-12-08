@@ -68,7 +68,8 @@ class SourceConnection {
   /// frames the dialog did not drain. A reconnection dials the handoff's url, subprotocols and
   /// client options.
   bool adopt(Handoff handoff) {
-    if (!handoff.socket || !handoff.socket->isOpen() || !options_error_.empty()) {
+    if (!handoff.socket || !handoff.socket->isOpen() || !options_error_.empty() ||
+        !clientOptionsError(handoff.client).empty()) {
       return false;
     }
     begin(std::move(handoff.url), std::move(handoff.subprotocols), std::move(handoff.client));

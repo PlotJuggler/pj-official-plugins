@@ -112,7 +112,8 @@ TEST_F(SourceConnectionTest, ClientOptionsThatCannotBeUsedAreRefusedBeforeAnyAtt
   EXPECT_TRUE(fakeSockets().empty());
 
   Recorder recorder;
-  SourceConnection connection({.name = "Test device", .client = path_not_pem}, recorder.handlers());
+  SourceConnection connection(
+      {.name = "Test device", .reconnect = std::nullopt, .client = path_not_pem}, recorder.handlers());
   auto status = connection.start("wss://device.local/ws?token=t");
   ASSERT_FALSE(status);
   EXPECT_EQ(
@@ -125,6 +126,19 @@ TEST_F(SourceConnectionTest, ClientOptionsThatCannotBeUsedAreRefusedBeforeAnyAtt
   fakeSockets().at(0)->acceptConnection();
   valid.tick();
   EXPECT_FALSE(connection.adopt(valid.take()));
+
+  // A handoff whose own options are unusable is declined too: its reconnects would dial with them.
+  SourceConnection fine({.name = "Test device", .reconnect = std::nullopt}, recorder.handlers());
+  PJ::WebSocket::Handoff bad{
+      std::make_unique<PJ::WebSocket::Client>(),
+      std::make_shared<PJ::WebSocket::EventQueue>(),
+      "wss://device.local/ws",
+      {},
+      path_not_pem};
+  ASSERT_TRUE(bad.socket->start(bad.url, bad.events));
+  fakeSockets().back()->acceptConnection();
+  (void)bad.events->drain();
+  EXPECT_FALSE(fine.adopt(std::move(bad)));
 }
 
 TEST_F(SourceConnectionTest, MessagesNameTheUrlWithoutItsSecrets) {
