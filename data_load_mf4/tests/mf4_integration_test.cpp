@@ -9,8 +9,8 @@
 #include "../mf4_reader.hpp"
 
 // Real-file integration tests. The fixtures (real automotive logs) are not
-// committed; point MF4_TEST_DATA_DIR at a directory containing
-// ASAP2_Demo_V171.mf4 and canedge_00000001.MF4 to run these. Skipped otherwise.
+// committed; point MF4_TEST_DATA_DIR at a directory holding the files listed in
+// README.md to run these. Skipped otherwise.
 namespace {
 
 using mf4_detail::Mf4Reader;
@@ -104,19 +104,22 @@ TEST(Mf4Integration, ReadsCanedgeSplitGroupIdeFlags) {
     if (g.bus_type != 2 || g.sample_count == 0) {  // 2 == CAN
       continue;
     }
-    const bool ide_group = g.name.ends_with("_IDE");
+    const bool ide_group = g.name.find("_IDE") != std::string::npos;  // also CAN*_Rx_FD_IDE_*, CAN*_RTR_IDE_*
+    std::size_t frames = 0;
     std::size_t wrong_flag = 0;
     const auto status = reader.readCanGroup(
         gi, [&](std::int64_t, std::uint16_t, std::uint32_t, bool is_extended, const std::vector<std::uint8_t>&) {
+          ++frames;
           ++(is_extended ? extended : standard);
           wrong_flag += is_extended != ide_group ? 1 : 0;
           return true;
         });
     EXPECT_TRUE(status.has_value());
+    EXPECT_EQ(frames, g.sample_count) << g.name;
     EXPECT_EQ(wrong_flag, 0u) << g.name;
   }
-  EXPECT_GT(standard, 0u);
-  EXPECT_GT(extended, 0u);
+  EXPECT_EQ(standard, 1925u);  // CAN9_Rx 320 + CAN1_Rx 1605
+  EXPECT_EQ(extended, 518u);   // CAN1_Rx_IDE
 }
 
 }  // namespace

@@ -6,10 +6,11 @@ below; for earlier releases see the git history of `data_load_mf4/`.
 ## Upcoming
 
 ### Changed
-- Updated the bundled mdflib to its latest commit, picking up upstream bug fixes.
+- Updated the bundled mdflib (commit `30c2f15`), picking up upstream bug fixes.
 
 ### Fixed
-- Standard CAN frames in CANedge logs from firmware 01.09 are decoded with the DBC. They used to be read as extended IDs, so most messages did not match.
+- Standard CAN frames in CANedge logs that store standard and extended frames in separate groups are decoded with the DBC. They used to be read as extended IDs, so most messages did not match.
+- A frame shorter than its DBC message decodes the signals it carries, as the candump loader does, instead of being counted as "could not be decoded".
 
 ## [0.2.0] - 2026-11-26
 

@@ -62,13 +62,13 @@ binary-fixture budget); download them from upstream:
 |------|-------|----------|
 | `ASAP2_Demo_V171.mf4` (finalized measurement, named signals + conversions) | 1.2 MB | `https://raw.githubusercontent.com/danielhrisca/asammdf/master/test/asammdf/gui/resources/ASAP2_Demo_V171.mf4` |
 | `canedge_00000001.MF4` (unfinalized CANedge raw-CAN log, J1939) | 3.0 MB | `https://raw.githubusercontent.com/CSS-Electronics/api-examples/master/examples/other/asammdf-basics/input/00000001.MF4` |
-| `canedge_fw0109.MF4` (unfinalized CANedge FW 01.09 log, split standard/extended groups) | 0.2 MB | `https://raw.githubusercontent.com/CSS-Electronics/api-examples/master/examples/other/sample-data/fw-01-09/00000001.MF4` |
+| `canedge_fw0109.MF4` (unfinalized CANedge FW 01.09 log, split standard/extended groups) | 0.2 MB | `https://raw.githubusercontent.com/CSS-Electronics/api-examples/4fbd1198ef077dd84359497b69165f036dae7c1a/examples/other/sample-data/fw-01-09/00000001.MF4` |
 
 ```bash
 MF4_SAMPLES="$(mktemp -d)" && cd "$MF4_SAMPLES"
 curl -sL -O https://raw.githubusercontent.com/danielhrisca/asammdf/master/test/asammdf/gui/resources/ASAP2_Demo_V171.mf4
 curl -sL -o canedge_00000001.MF4 https://raw.githubusercontent.com/CSS-Electronics/api-examples/master/examples/other/asammdf-basics/input/00000001.MF4
-curl -sL -o canedge_fw0109.MF4 https://raw.githubusercontent.com/CSS-Electronics/api-examples/master/examples/other/sample-data/fw-01-09/00000001.MF4
+curl -sL -o canedge_fw0109.MF4 https://raw.githubusercontent.com/CSS-Electronics/api-examples/4fbd1198ef077dd84359497b69165f036dae7c1a/examples/other/sample-data/fw-01-09/00000001.MF4
 
 MF4_TEST_DATA_DIR="$MF4_SAMPLES" ctest --test-dir <build> -R mf4 --output-on-failure
 ```

@@ -74,6 +74,15 @@ TEST_F(Mf4LayoutPaths, NonAsciiFolderImports) {
   checkNonAsciiFolderImports();
 }
 
+TEST_F(Mf4LayoutPaths, FrameShorterThanItsMessageDecodesTheSignalsItCarries) {
+  // A 2-byte frame against the 8-byte Engine message: Speed (bits 0-15) is in the payload.
+  mf4_test::writeCanBusMf4(generic(old_ / "run.mf4"), {0x10, 0x27});
+  const auto result = runWith(old_ / "run.mf4", json::array({generic(old_ / "vehicle.dbc")}));
+  ASSERT_TRUE(result.ok) << result.error;
+  ASSERT_TRUE(result.hasTopic(topic("Engine")));
+  EXPECT_EQ(result.rows.at(topic("Engine")), 3u);
+}
+
 TEST_F(Mf4LayoutPaths, MissingDbcReportsNotFoundWarning) {
   checkMissingDbcReportsNotFoundWarning();
 }
