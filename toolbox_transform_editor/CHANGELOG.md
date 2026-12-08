@@ -3,6 +3,14 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `toolbox_transform_editor/`.
 
+## Upcoming
+
+### Fixed
+- With two recordings loaded that both have a field of the same name, dropping that field from either one adds
+  an input that reads that recording, so the preview runs and Create is enabled; the same field from both is two
+  inputs. On a PlotJuggler that does not say which recording a field was dragged from, such a field is not added
+  and the status line says why. This applies to the batch inputs too.
+
 ## [1.3.1] - 2026-11-26
 
 ### Fixed
