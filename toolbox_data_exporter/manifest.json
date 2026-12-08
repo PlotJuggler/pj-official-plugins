@@ -1,7 +1,7 @@
 {
   "id": "toolbox-data-exporter",
   "name": "CSV/Parquet Exporter",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Export selected time series to CSV or Parquet files.",
   "author": "PlotJuggler Team",
   "publisher": "PlotJuggler",

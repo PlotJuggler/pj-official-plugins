@@ -3,6 +3,12 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `toolbox_data_exporter/`.
 
+## [1.0.1] - 2026-12-08
+
+### Changed
+- Built with the PlotJuggler SDK 1.2.0 and the shared UTF-8 path helper. Exporting works as before, to non-ASCII
+  paths on Windows included.
+
 ## [1.0.0] - 2026-11-15
 
 ### Changed
