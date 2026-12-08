@@ -34,7 +34,7 @@ class PjOfficialPluginsConan(ConanFile):
         "zstd/1.5.7",
         "date/3.0.4",
         "gtest/1.17.0",
-        "ixwebsocket/12.0.0",
+        "ixwebsocket/13.0.0",
         "libdatachannel/0.24.0",
         "asio/1.28.2",
         "liblsl/1.16.2",
