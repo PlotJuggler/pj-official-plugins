@@ -26,7 +26,9 @@ TEST(Utf8Path, RoundTripKeepsEveryByte) {
 }
 
 TEST(Utf8Path, PathHoldsTheCodePointsNotTheBytes) {
-  EXPECT_EQ(pathFromUtf8(utf8String(kFileName)).u8string(), std::u8string(kFileName));
+  // EXPECT_TRUE, not EXPECT_EQ: printing a u8string needs gtest's PrintU8StringTo, absent from the C++17 gtest
+  // binary Conan falls back to when no C++20 one is published.
+  EXPECT_TRUE(pathFromUtf8(utf8String(kFileName)).u8string() == std::u8string(kFileName));
 }
 
 TEST(Utf8Path, OpensAFileInsideANonAsciiFolder) {
