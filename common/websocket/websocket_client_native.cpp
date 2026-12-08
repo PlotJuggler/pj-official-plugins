@@ -24,22 +24,33 @@ struct Client::State {
   EventSink sink;
 };
 
-PJ::Status Client::start(std::string url, EventSink sink, std::vector<std::string> subprotocols) {
+PJ::Status Client::start(
+    std::string url, EventSink sink, std::vector<std::string> subprotocols, ClientOptions options) {
   if (state_ || !sink) {
     return PJ::unexpected(std::string("Client::start needs a fresh socket and an event sink"));
   }
+  if (auto error = clientOptionsError(options); !error.empty()) {
+    return PJ::unexpected("Client::start: " + error);
+  }
   state_ = std::make_shared<State>();
   state_->sink = sink;
-#ifndef _WIN32
-  if (url.starts_with("wss://")) {
-    // Debian/Ubuntu, Fedora/RHEL, openSUSE, macOS.
+  // IXWebSocket applies TLS options only to a TLS socket, so a set CA is passed whatever the
+  // URL's scheme: IXWebSocket also accepts "WSS://" and follows a ws:// redirect to wss://.
+  if (!options.ca_pem.empty() || url.starts_with("wss://")) {
     ix::SocketTLSOptions tls;
-    tls.caFile = firstExistingCaFile(
-        {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
-         "/etc/ssl/cert.pem"});
+    if (!options.ca_pem.empty()) {
+      tls.caFile = std::move(options.ca_pem);
+    }
+#ifndef _WIN32
+    else {
+      // Debian/Ubuntu, Fedora/RHEL, openSUSE, macOS.
+      tls.caFile = firstExistingCaFile(
+          {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
+           "/etc/ssl/cert.pem"});
+    }
+#endif
     state_->socket.setTLSOptions(tls);
   }
-#endif
   state_->socket.setUrl(url);
   for (const auto& subprotocol : subprotocols) {
     state_->socket.addSubProtocol(subprotocol);

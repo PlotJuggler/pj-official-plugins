@@ -15,12 +15,14 @@ std::vector<std::shared_ptr<FakeSocket>>& fakeSockets() {
 
 }  // namespace testing
 
-PJ::Status Client::start(std::string url, EventSink sink, std::vector<std::string> subprotocols) {
+PJ::Status Client::start(
+    std::string url, EventSink sink, std::vector<std::string> subprotocols, ClientOptions options) {
   state_ = std::make_shared<State>();
   state_->fake = std::make_shared<testing::FakeSocket>();
   state_->fake->url = std::move(url);
   state_->fake->sink = std::move(sink);
   state_->fake->subprotocols = std::move(subprotocols);
+  state_->fake->options = std::move(options);
   testing::fakeSockets().push_back(state_->fake);
   return PJ::okStatus();
 }

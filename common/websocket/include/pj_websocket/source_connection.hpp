@@ -34,6 +34,9 @@ struct SourceConnectionOptions {
   /// failing stops the stream.
   std::optional<std::chrono::milliseconds> reconnect;
   size_t inbound_queue_bytes = EventQueue::kDefaultMaxBytes;
+  /// Each attempt's Client::start options, e.g. a device's own root CA. An adopted connection
+  /// re-dials with the dialog's options instead.
+  ClientOptions client{};
 };
 
 class SourceConnection {
@@ -53,18 +56,23 @@ class SourceConnection {
   };
 
   /// The handlers usually capture the owning source, which cannot be copied or moved once it
-  /// holds a SourceConnection.
+  /// holds a SourceConnection. Options that clientOptionsError() rejects make adopt() decline
+  /// and start() fail with that error.
   SourceConnection(SourceConnectionOptions options, Handlers handlers)
-      : options_(std::move(options)), handlers_(std::move(handlers)) {}
+      : options_(std::move(options)),
+        handlers_(std::move(handlers)),
+        options_error_(clientOptionsError(options_.client)) {}
 
   /// [onStart] Takes over the dialog's connection when it is open and returns true. The next
   /// poll() reports it through on_open(false), as for a fresh connection, and then delivers the
-  /// frames the dialog did not drain. A reconnection dials the handoff's url and subprotocols.
+  /// frames the dialog did not drain. A reconnection dials the handoff's url, subprotocols and
+  /// client options.
   bool adopt(Handoff handoff) {
-    if (!handoff.socket || !handoff.socket->isOpen()) {
+    if (!handoff.socket || !handoff.socket->isOpen() || !options_error_.empty() ||
+        !clientOptionsError(handoff.client).empty()) {
       return false;
     }
-    begin(std::move(handoff.url), std::move(handoff.subprotocols));
+    begin(std::move(handoff.url), std::move(handoff.subprotocols), std::move(handoff.client));
     socket_ = std::move(handoff.socket);
     events_ = std::move(handoff.events);
     phase_ = Phase::kConnecting;
@@ -76,7 +84,10 @@ class SourceConnection {
   /// [onStart] Starts connecting to `url`; poll() applies the outcome. Fails only when the
   /// attempt cannot even be scheduled.
   [[nodiscard]] PJ::Status start(std::string url, std::vector<std::string> subprotocols = {}) {
-    begin(std::move(url), std::move(subprotocols));
+    if (!options_error_.empty()) {
+      return PJ::unexpected("failed to connect to " + options_.name + " at " + cleanUrl(url) + ": " + options_error_);
+    }
+    begin(std::move(url), std::move(subprotocols), options_.client);
     phase_ = Phase::kConnecting;
     if (auto status = dial(); !status) {
       return PJ::unexpected(
@@ -160,10 +171,11 @@ class SourceConnection {
     kFailed,        ///< stopped by fatal_error_ until stop()
   };
 
-  void begin(std::string url, std::vector<std::string> subprotocols) {
+  void begin(std::string url, std::vector<std::string> subprotocols, ClientOptions client) {
     stop();
     url_ = std::move(url);
     subprotocols_ = std::move(subprotocols);
+    client_ = std::move(client);
     drop_label_ = options_.name + " stream at " + cleanUrl(url_);
   }
 
@@ -174,7 +186,7 @@ class SourceConnection {
     drop_warning_ = {};  // the new queue counts its drops from zero
     socket_ = std::make_unique<Client>();
     deadline_ = Clock::now() + options_.connect;
-    return socket_->start(url_, events_, subprotocols_);
+    return socket_->start(url_, events_, subprotocols_, client_);
   }
 
   void pump() {
@@ -253,9 +265,11 @@ class SourceConnection {
 
   const SourceConnectionOptions options_;
   const Handlers handlers_;
+  const std::string options_error_;  ///< clientOptionsError(options_.client)
 
   std::string url_;
   std::vector<std::string> subprotocols_;
+  ClientOptions client_;
   std::string drop_label_;
   std::unique_ptr<Client> socket_;
   EventSink events_;  ///< fresh per attempt

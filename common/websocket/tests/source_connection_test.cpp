@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <memory>
+#include <pj_websocket/connection_dialog.hpp>
 #include <pj_websocket/source_connection.hpp>
 #include <pj_websocket/testing/fake_websocket_client.hpp>
 #include <string>
@@ -17,6 +18,7 @@
 namespace {
 
 using namespace std::chrono_literals;
+using PJ::WebSocket::DialogConnection;
 using PJ::WebSocket::SourceConnection;
 using PJ::WebSocket::testing::fakeSockets;
 
@@ -60,6 +62,83 @@ TEST_F(SourceConnectionTest, ALostConnectionWithoutReconnectStopsTheStreamForGoo
   EXPECT_FALSE(connection.poll());
   EXPECT_EQ(fakeSockets().size(), 1u);
   EXPECT_TRUE(fakeSockets().at(0)->stopped);
+}
+
+TEST_F(SourceConnectionTest, EveryAttemptDialsWithTheClientOptions) {
+  Recorder recorder;
+  SourceConnection connection(
+      {.name = "Test device", .connect = 1s, .reconnect = 1ms, .client = {.ca_pem = "-----BEGIN CERTIFICATE-----"}},
+      recorder.handlers());
+  ASSERT_TRUE(connection.start("wss://device.local/ws"));
+  fakeSockets().at(0)->acceptConnection();
+  ASSERT_TRUE(connection.poll());
+  fakeSockets().at(0)->closeFromServer("");
+  ASSERT_TRUE(connection.poll());
+  std::this_thread::sleep_for(5ms);
+  ASSERT_TRUE(connection.poll());
+  ASSERT_EQ(fakeSockets().size(), 2u);
+  for (const auto& socket : fakeSockets()) {
+    EXPECT_EQ(socket->options.ca_pem, "-----BEGIN CERTIFICATE-----");
+  }
+}
+
+TEST_F(SourceConnectionTest, TheDialogsClientOptionsReachTheSourceAndItsReconnects) {
+  const std::string ca_pem = "-----BEGIN CERTIFICATE-----";
+  DialogConnection dialog({.connect = 1s, .client = {.ca_pem = ca_pem}}, {});
+  dialog.connect("wss://device.local/ws");
+  ASSERT_EQ(fakeSockets().size(), 1u);
+  EXPECT_EQ(fakeSockets().at(0)->options.ca_pem, ca_pem);
+  fakeSockets().at(0)->acceptConnection();
+  dialog.tick();
+  ASSERT_TRUE(dialog.connected());
+
+  Recorder recorder;  // the source's own options carry no CA: the adopted connection's win
+  SourceConnection connection({.name = "Test device", .connect = 1s, .reconnect = 1ms}, recorder.handlers());
+  ASSERT_TRUE(connection.adopt(dialog.take()));
+  ASSERT_TRUE(connection.poll());
+  fakeSockets().at(0)->closeFromServer("");
+  ASSERT_TRUE(connection.poll());
+  std::this_thread::sleep_for(5ms);
+  ASSERT_TRUE(connection.poll());
+  ASSERT_EQ(fakeSockets().size(), 2u);
+  EXPECT_EQ(fakeSockets().at(1)->options.ca_pem, ca_pem);
+}
+
+TEST_F(SourceConnectionTest, ClientOptionsThatCannotBeUsedAreRefusedBeforeAnyAttempt) {
+  const PJ::WebSocket::ClientOptions path_not_pem{.ca_pem = "/etc/ssl/cert.pem"};
+  DialogConnection dialog({.client = path_not_pem}, {});
+  dialog.connect("wss://device.local/ws");
+  EXPECT_TRUE(dialog.idle());
+  EXPECT_TRUE(fakeSockets().empty());
+
+  Recorder recorder;
+  SourceConnection connection(
+      {.name = "Test device", .reconnect = std::nullopt, .client = path_not_pem}, recorder.handlers());
+  auto status = connection.start("wss://device.local/ws?token=t");
+  ASSERT_FALSE(status);
+  EXPECT_EQ(
+      status.error(), "failed to connect to Test device at wss://device.local/ws: ca_pem holds no PEM certificate");
+  EXPECT_TRUE(fakeSockets().empty());
+
+  // Nor does it take over a dialog's open connection, so the source's start() reports the error.
+  DialogConnection valid({}, {});
+  valid.connect("wss://device.local/ws");
+  fakeSockets().at(0)->acceptConnection();
+  valid.tick();
+  EXPECT_FALSE(connection.adopt(valid.take()));
+
+  // A handoff whose own options are unusable is declined too: its reconnects would dial with them.
+  SourceConnection fine({.name = "Test device", .reconnect = std::nullopt}, recorder.handlers());
+  PJ::WebSocket::Handoff bad{
+      std::make_unique<PJ::WebSocket::Client>(),
+      std::make_shared<PJ::WebSocket::EventQueue>(),
+      "wss://device.local/ws",
+      {},
+      path_not_pem};
+  ASSERT_TRUE(bad.socket->start(bad.url, bad.events));
+  fakeSockets().back()->acceptConnection();
+  (void)bad.events->drain();
+  EXPECT_FALSE(fine.adopt(std::move(bad)));
 }
 
 TEST_F(SourceConnectionTest, MessagesNameTheUrlWithoutItsSecrets) {
@@ -133,7 +212,11 @@ TEST_F(SourceConnectionTest, AnAdoptedConnectionOpensOnTheFirstPollAndRedialsAsT
   Recorder recorder;
   SourceConnection connection({.name = "Test bridge", .connect = 1s, .reconnect = 10ms}, recorder.handlers());
   PJ::WebSocket::Handoff handoff{
-      std::make_unique<PJ::WebSocket::Client>(), std::make_shared<PJ::WebSocket::EventQueue>(), "ws://robot:1", {"v1"}};
+      std::make_unique<PJ::WebSocket::Client>(),
+      std::make_shared<PJ::WebSocket::EventQueue>(),
+      "ws://robot:1",
+      {"v1"},
+      {}};
   ASSERT_TRUE(handoff.socket->start(handoff.url, handoff.events, handoff.subprotocols));
   fakeSockets().at(0)->acceptConnection();
   (void)handoff.events->drain();            // the dialog applied the open...
