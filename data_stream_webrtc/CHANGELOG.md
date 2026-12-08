@@ -3,6 +3,12 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `data_stream_webrtc/`.
 
+## Upcoming
+
+### Fixed
+- Built with IXWebSocket 13.0.0. PlotJuggler could crash when two HTTPS requests of this plugin closed at the same
+  time, and TLS 1.3 reads and closing a connection are more robust.
+
 ## [1.0.5] - 2026-11-24
 
 ### Fixed

@@ -3,6 +3,13 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `data_stream_pj_bridge/`.
 
+## Upcoming
+
+### Fixed
+- Built with IXWebSocket 13.0.0. PlotJuggler could crash when two `wss://` connections of this plugin closed at the same time
+  (two instances, or a dialog attempt while another instance streams), and TLS 1.3 reads and closing a connection
+  are more robust.
+
 ## [1.2.1] - 2026-11-25
 
 ### Fixed

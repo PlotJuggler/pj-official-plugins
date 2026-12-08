@@ -182,6 +182,7 @@ echo "Build directory: $CMAKE_BUILD_DIR"
 # -s:b compiler.cppstd=20: the root recipe pulls protobuf into the build context (tool_requires,
 # for protoc). protobuf 6.x requires C++17 and a default build profile (e.g. MSVC cppstd=14) fails
 # its validate(); host -s does not cover the build context.
+"$SCRIPT_DIR/scripts/export_recipes.sh"
 conan install "$CONAN_RECIPE" --output-folder="$BUILD_DIR" --build=missing \
   -s build_type="$BUILD_TYPE" \
   -s compiler.cppstd=20 \

@@ -1,0 +1,4 @@
+sources:
+  13.0.0:
+    sha256: 39620f5b7f85f806e8189cffde9c3ffbb37f8374fccf57d3e5aaced929690ea3
+    url: https://github.com/machinezone/IXWebSocket/archive/refs/tags/v13.0.0.tar.gz
