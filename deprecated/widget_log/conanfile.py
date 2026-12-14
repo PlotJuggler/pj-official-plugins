@@ -21,7 +21,7 @@ class LogViewerConan(ConanFile):
         f"plotjuggler_sdk/{_SDK_VERSION}",
         "nlohmann_json/3.12.0",
         # The root CMakeLists' find_package(GTest) runs for every per-plugin build.
-        "gtest/1.17.0",
+        "gtest/1.18.0",
     )
     default_options = {
         "*:shared": False,

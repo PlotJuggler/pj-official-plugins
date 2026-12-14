@@ -3,7 +3,7 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `toolbox_quaternion/`.
 
-## Upcoming
+## [1.1.0] - 2026-12-08
 
 ### Added
 - Each of the X/Y/Z/W fields is its own drop target, so any series can be assigned to any component. Dropping one

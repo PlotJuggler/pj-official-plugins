@@ -15,6 +15,8 @@
 # problems surface as ::warning:: in the run summary.
 set -euo pipefail
 
+"$(dirname "${BASH_SOURCE[0]}")/export_recipes.sh"
+
 REMOTE_NAME="plotjuggler-conan"
 REMOTE_URL="https://plotjuggler.jfrog.io/artifactory/api/conan/plotjuggler-conan"
 

@@ -157,6 +157,26 @@ using EventSink = std::shared_ptr<EventQueue>;
 /// which its mbedTLS build can read only on Windows): the CA bundle wss:// is verified against.
 [[nodiscard]] std::string firstExistingCaFile(const std::vector<std::string>& candidates);
 
+/// Per-connection settings of a Client beyond its URL.
+struct ClientOptions {
+  /// PEM certificate(s) that verify a wss:// server instead of the system store, for a device
+  /// with its own root CA. The browser backend ignores it: the browser verifies against its own
+  /// store, so there the user installs that root.
+  std::string ca_pem;
+};
+
+/// Empty when `options` can be used, else what is wrong with them. Checked by the dialog and the
+/// source up front, on every backend, so a setting the native backend cannot use is reported
+/// before the first attempt instead of failing each reconnect.
+[[nodiscard]] inline std::string clientOptionsError(const ClientOptions& options) {
+  // IXWebSocket takes a caFile holding this marker as the PEM itself and anything else as a
+  // path; the native test checks this agrees with ix::SocketTLSOptions::isUsingInMemoryCAs().
+  if (!options.ca_pem.empty() && options.ca_pem.find("-----BEGIN CERTIFICATE-----") == std::string::npos) {
+    return "ca_pem holds no PEM certificate";
+  }
+  return {};
+}
+
 /// WebSocket client with the same contract on every backend:
 ///  - start() returns before the connection completes; open, frames, close and errors arrive
 ///    later in the sink. Call it once per object.
@@ -176,10 +196,11 @@ class Client {
   Client& operator=(const Client&) = delete;
 
   /// Begins connecting to `url` (ws:// or wss://, any path), offering `subprotocols` in order
-  /// (none: no Sec-WebSocket-Protocol header) and letting the server pick one. Fails only when
-  /// the attempt cannot even be scheduled; a refused or unreachable server is reported as a
-  /// kError/kClosed event.
-  [[nodiscard]] PJ::Status start(std::string url, EventSink sink, std::vector<std::string> subprotocols = {});
+  /// (none: no Sec-WebSocket-Protocol header) and letting the server pick one. Fails when the
+  /// attempt cannot even be scheduled, or (native backend) when clientOptionsError() rejects
+  /// `options`; a refused or unreachable server is reported as a kError/kClosed event.
+  [[nodiscard]] PJ::Status start(
+      std::string url, EventSink sink, std::vector<std::string> subprotocols = {}, ClientOptions options = {});
 
   /// Sends a text frame when open; otherwise the frame is dropped.
   void sendText(std::string text);
@@ -203,6 +224,7 @@ struct Handoff {
   EventSink events;
   std::string url;
   std::vector<std::string> subprotocols;
+  ClientOptions client{};
 };
 
 /// [owner thread] Throttles the warning that the owner fell behind and the queue dropped data

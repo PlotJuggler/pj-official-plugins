@@ -21,7 +21,7 @@ Develop against an UNRELEASED SDK (no Conan release needed):
       the Conan cache AS the pinned SDK_VERSION, rebuilding it every run.
       NOT reproducible — never use for release artifacts; refused in CI.
 
-Sanitizer lanes (compiled with Clang; see "Sanitizer lanes" in CLAUDE.md):
+Sanitizer lanes (compiled with Clang; see "Sanitizer lanes" in AGENTS.md):
   ./build.sh --asan [plugin_dir]   AddressSanitizer: instrumented plugins, tests not built
   ./build.sh --tsan [plugin_dir]   ThreadSanitizer: instrumented plugins, tests built and run
 
@@ -182,6 +182,7 @@ echo "Build directory: $CMAKE_BUILD_DIR"
 # -s:b compiler.cppstd=20: the root recipe pulls protobuf into the build context (tool_requires,
 # for protoc). protobuf 6.x requires C++17 and a default build profile (e.g. MSVC cppstd=14) fails
 # its validate(); host -s does not cover the build context.
+"$SCRIPT_DIR/scripts/export_recipes.sh"
 conan install "$CONAN_RECIPE" --output-folder="$BUILD_DIR" --build=missing \
   -s build_type="$BUILD_TYPE" \
   -s compiler.cppstd=20 \

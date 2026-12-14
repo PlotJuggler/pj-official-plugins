@@ -16,8 +16,8 @@ class DataStreamUdpConan(ConanFile):
     generators = "CMakeDeps", "CMakeToolchain"
     requires = (
         f"plotjuggler_sdk/{_SDK_VERSION}",
-        "gtest/1.17.0",
-        "asio/1.28.2",
+        "gtest/1.18.0",
+        "asio/1.38.2",
         "nlohmann_json/3.12.0",
     )
     default_options = {"*:shared": False}

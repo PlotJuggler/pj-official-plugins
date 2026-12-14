@@ -122,7 +122,8 @@ class Mf4Source : public PJ::FileSourceBase {
                 return false;  // abort mid-group
               }
               pj_can_dbc::DecodeResult result = pj_can_dbc::DecodeResult::kNoMatch;
-              const auto signals = decoder.decode(id, extended, data, result);
+              // mdflib cuts DataBytes to the frame's length: decode the signals that fit, as candump does.
+              const auto signals = decoder.decode(id, extended, data, result, /*variable_length=*/true);
               if (result == pj_can_dbc::DecodeResult::kNoMatch) {
                 ++unmatched_frames;
                 return true;

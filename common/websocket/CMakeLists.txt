@@ -47,6 +47,8 @@ if(TARGET GTest::gtest_main)
     target_compile_options(pj_websocket_native_test PRIVATE ${PJ_WARNING_FLAGS})
     target_link_libraries(pj_websocket_native_test PRIVATE
       pj_websocket_native plotjuggler_sdk::plugin_sdk ixwebsocket::ixwebsocket GTest::gtest_main)
+    target_compile_definitions(pj_websocket_native_test PRIVATE
+      PJ_WEBSOCKET_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     add_test(NAME pj_websocket_native_test COMMAND pj_websocket_native_test)
   endif()
 endif()

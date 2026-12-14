@@ -3,6 +3,12 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `data_load_csv/`.
 
+## [1.0.13] - 2026-12-08
+
+### Changed
+- Built with the PlotJuggler SDK 1.2.0 and the shared UTF-8 path helper. Opening files works as before, non-ASCII
+  paths on Windows included.
+
 ## [1.0.12] - 2026-11-24
 
 ### Fixed

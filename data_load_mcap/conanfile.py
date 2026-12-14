@@ -17,7 +17,7 @@ class DataLoadMcapConan(ConanFile):
     # mcap headers are vendored in contrib/mcap/ (parallel-reader fork); lz4 and zstd decompress chunks.
     requires = (
         f"plotjuggler_sdk/{_SDK_VERSION}",
-        "gtest/1.17.0",
+        "gtest/1.18.0",
         "nlohmann_json/3.12.0",
         "lz4/1.10.0",
         "zstd/1.5.7",

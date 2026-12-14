@@ -176,6 +176,9 @@ struct DialogConnectionOptions {
   std::chrono::milliseconds retry_first{1000};
   std::chrono::milliseconds retry_max{10000};
   size_t inbound_queue_bytes = EventQueue::kDefaultMaxBytes;
+  /// Each attempt's Client::start options, e.g. a device's own root CA; handed to the source
+  /// with the connection.
+  ClientOptions client{};
 };
 
 /// A dialog's own connection. Every transition happens on the dialog thread, driven by the
@@ -195,13 +198,19 @@ class DialogConnection {
   };
 
   /// The handlers usually capture the owning dialog, which cannot be copied or moved once it
-  /// holds a DialogConnection.
+  /// holds a DialogConnection. Options that clientOptionsError() rejects disable Connect, and
+  /// the status line says why.
   DialogConnection(DialogConnectionOptions options, Handlers handlers)
-      : options_(options), handlers_(std::move(handlers)) {}
+      : options_(std::move(options)),
+        handlers_(std::move(handlers)),
+        options_error_(clientOptionsError(options_.client)) {}
 
   /// [idle] Starts connecting to `url`, retrying with a fresh backoff until disconnect(). Every
   /// retry dials this same `url`: a config loaded meanwhile applies from the next connect().
   void connect(std::string url, std::vector<std::string> subprotocols = {}) {
+    if (!options_error_.empty()) {
+      return;
+    }
     url_ = std::move(url);
     subprotocols_ = std::move(subprotocols);
     retry_delay_ = options_.retry_first;
@@ -219,7 +228,7 @@ class DialogConnection {
   /// dialog never connected.
   [[nodiscard]] Handoff take() {
     state_ = State::kIdle;
-    return {std::move(socket_), std::move(events_), url_, subprotocols_};
+    return {std::move(socket_), std::move(events_), url_, subprotocols_, options_.client};
   }
 
   /// Applies queued events, the attempt deadline and the retry timer. True when the UI must refresh.
@@ -270,7 +279,7 @@ class DialogConnection {
     // it cancels, and while connected it disconnects; the status line says which state it is in.
     wd.setButtonIconNamed("buttonConnect", "plug_connect");
     const auto& url = endpoint.url();
-    wd.setEnabled("buttonConnect", !connecting() && (!idle() || url.has_value()));
+    wd.setEnabled("buttonConnect", options_error_.empty() && !connecting() && (!idle() || url.has_value()));
     wd.setLabel("labelConnectionStatus", idle() && !url ? url.error() : status());
   }
 
@@ -284,12 +293,13 @@ class DialogConnection {
     kConnected,
   };
 
-  /// Connecting / retrying in N s with the last error / connected; empty when idle. The URL,
-  /// also where the last error quotes it, is shown cleaned (cleanUrl): no token on screen.
+  /// Connecting / retrying in N s with the last error / connected; when idle, empty unless the
+  /// client options are unusable. The URL, also where the last error quotes it, is shown cleaned
+  /// (cleanUrl): no token on screen.
   [[nodiscard]] std::string status() const {
     switch (state_) {
       case State::kIdle:
-        return {};
+        return options_error_;
       case State::kConnecting:
         return "Connecting to " + cleanUrl(url_) + "...";
       case State::kRetrying:
@@ -306,7 +316,7 @@ class DialogConnection {
     socket_ = std::make_unique<Client>();
     state_ = State::kConnecting;
     attempt_deadline_ = Clock::now() + options_.connect;
-    if (auto status = socket_->start(url_, events_, subprotocols_); !status) {
+    if (auto status = socket_->start(url_, events_, subprotocols_, options_.client); !status) {
       scheduleRetry(status.error());
     }
   }
@@ -369,6 +379,7 @@ class DialogConnection {
 
   DialogConnectionOptions options_;
   Handlers handlers_;
+  std::string options_error_;  ///< clientOptionsError(options_.client)
   State state_ = State::kIdle;
   std::string url_;
   std::vector<std::string> subprotocols_;

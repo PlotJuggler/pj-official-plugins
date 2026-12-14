@@ -15,6 +15,7 @@ namespace PJ::WebSocket::testing {
 struct FakeSocket {
   std::string url;
   std::vector<std::string> subprotocols;
+  ClientOptions options;
   EventSink sink;
   std::vector<std::string> sent;
   bool open = false;
