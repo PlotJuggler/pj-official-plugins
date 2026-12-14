@@ -42,6 +42,12 @@ TEST(Ros2SchemaTypeNameTest, PreservesInterfaceCategory) {
   EXPECT_EQ(schemaTypeName("example_interfaces/srv/AddTwoInts_Request"), "example_interfaces/AddTwoInts_Request");
 }
 
+TEST(Ros2SchemaTypeNameTest, ArraySuffixKeepsBoundedSequencesDistinctFromFixedArrays) {
+  EXPECT_EQ(schemaArraySuffix(0, false), "[]");
+  EXPECT_EQ(schemaArraySuffix(3, false), "[3]");
+  EXPECT_EQ(schemaArraySuffix(3, true), "[<=3]");
+}
+
 TEST(DesiredTopicsSlotTest, TakeOnEmptySlotReturnsNullopt) {
   DesiredTopicsSlot slot;
   EXPECT_FALSE(slot.take().has_value());

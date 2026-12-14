@@ -102,13 +102,7 @@ inline std::string buildRos2Schema(const std::string& base_type) {
       }
 
       if (member.is_array_) {
-        if (member.array_size_ > 0) {
-          schema += "[";
-          schema += std::to_string(member.array_size_);
-          schema += "]";
-        } else {
-          schema += "[]";
-        }
+        schema += schemaArraySuffix(member.array_size_, member.is_upper_bound_);
       }
       schema += ' ';
       schema += member.name_;
