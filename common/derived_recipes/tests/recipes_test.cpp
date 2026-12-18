@@ -114,7 +114,9 @@ TEST(DerivedRecipes, AHoldJoinClassDeclaresItAndParsesBack) {
     EXPECT_EQ(parsed->text_output, text);
     EXPECT_EQ(parsed->body, "return value + v1");
   }
-  EXPECT_FALSE(parseTransformScript(buildTransformScript("id", "name", "", "return value", 0).script)->hold_join);
+  const auto exact = parseTransformScript(buildTransformScript("id", "name", "", "return value", 0).script);
+  ASSERT_TRUE(exact.has_value());
+  EXPECT_FALSE(exact->hold_join);
   const std::string python =
       buildTransformScript("id", "name", "", "return value + v1", 1, "python", false, /*hold_join=*/true).script;
   EXPECT_NE(python.find("    output = \"double\"\n    join = \"hold\"\n"), std::string::npos) << python;

@@ -2262,6 +2262,9 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
           "buttonLibraryBox", "buttonLoadFunctions", "buttonSaveFunctions", "tab_2"}) {
       wd.setEnabled(name, false);
     }
+    if (!view_->is_template) {
+      wd.setVisible("holdJoinCheck", false);  // an unread script may declare either join
+    }
     wd.setEnabled("buttonSaveCurrent", view_->is_template);
     wd.setVisible("pushButtonCreate", false);  // disabled already: canCreateReason() is the read-only notice
     if (!view_->is_template) {
@@ -4087,6 +4090,9 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
               ? std::string("this PlotJuggler cannot run text outputs: update it to use Text output")
               : "function produced no output: it must return exactly " + n + (text ? " string" : " value") + plural +
                     " per point (counted from its return statements)" +
+                    (num_extra > 0 && !hold ? "; it runs only where all the inputs share a timestamp: check Hold "
+                                              "other inputs to run it at every sample of value"
+                                            : "") +
                     (text || dialog_.editMode() ? "" : "; check Text output to return labels");
       dialog_.setValidationError(msg);
     }
