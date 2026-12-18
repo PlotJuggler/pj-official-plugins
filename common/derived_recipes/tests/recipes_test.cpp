@@ -120,7 +120,8 @@ TEST(DerivedRecipes, AHoldJoinClassDeclaresItAndParsesBack) {
   EXPECT_NE(python.find("    output = \"double\"\n    join = \"hold\"\n"), std::string::npos) << python;
   // Another join the parser does not know is not the builder's shape.
   std::string other = buildTransformScript("id", "name", "", "return value + v1", 1, "luau", false, true).script;
-  other.replace(other.find("join = \"hold\""), 13, "join = \"near\"");
+  const std::string hold = "join = \"hold\"";
+  other.replace(other.find(hold), hold.size(), "join = \"near\"");
   EXPECT_FALSE(parseTransformScript(other).has_value());
 }
 

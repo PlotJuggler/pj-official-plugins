@@ -623,7 +623,11 @@ BuiltScript buildTransformScript(
   src += body + "\n";
   src += kLuauFactoryClose;
   src += std::string(kLuauClassOpen) + id + std::string(kLuauClassNameKey) + name + std::string(kLuauClassOutputKey) +
-         output + std::string(hold_join ? kLuauClassJoinHold : std::string_view{}) + std::string(kLuauClassClose);
+         output;
+  if (hold_join) {
+    src += kLuauClassJoinHold;
+  }
+  src += kLuauClassClose;
   src += kLuauClassRest;
   out.script = std::move(src);
   return out;
