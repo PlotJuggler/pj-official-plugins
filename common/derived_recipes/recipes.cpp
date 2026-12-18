@@ -529,9 +529,10 @@ namespace {
 constexpr std::string_view kLuauFactoryOpen = "local function _pj_make()\n";
 constexpr std::string_view kLuauFunctionOpen = "  return function(";  // + transformParams(n) + ")\n"
 constexpr std::string_view kLuauFactoryClose = "  end\nend\n";
-constexpr std::string_view kLuauClassOpen = "local T = { id = \"";   // + id
-constexpr std::string_view kLuauClassNameKey = "\", name = \"";      // + name
-constexpr std::string_view kLuauClassOutputKey = "\", output = \"";  // + "double" or "string"
+constexpr std::string_view kLuauClassOpen = "local T = { id = \"";    // + id
+constexpr std::string_view kLuauClassNameKey = "\", name = \"";       // + name
+constexpr std::string_view kLuauClassOutputKey = "\", output = \"";   // + "double" or "string"
+constexpr std::string_view kLuauClassJoinHold = "\", join = \"hold";  // after the output, for a hold join
 constexpr std::string_view kLuauClassClose = "\" }\n";
 constexpr std::string_view kLuauClassRest =
     "T.__index = T\n"
@@ -568,7 +569,7 @@ std::string transformParams(std::size_t num_extra) {
 // body that `return`s M values feeds M output topics.
 BuiltScript buildTransformScript(
     const std::string& raw_id, const std::string& raw_name, const std::string& global_code, const std::string& body,
-    std::size_t num_extra, std::string_view language, bool text_output) {
+    std::size_t num_extra, std::string_view language, bool text_output, bool hold_join) {
   const std::string id = luaStringEscape(raw_id);
   const std::string output = text_output ? "string" : "double";
   const std::string name = luaStringEscape(raw_name);
@@ -597,6 +598,9 @@ BuiltScript buildTransformScript(
     src += "    id = \"" + id + "\"\n";
     src += "    name = \"" + name + "\"\n";
     src += "    output = \"" + output + "\"\n";
+    if (hold_join) {
+      src += "    join = \"hold\"\n";
+    }
     src += "    @staticmethod\n";
     src += "    def create(params):\n        return T()\n";
     src += "    def calculate(self, time, value, *args):\n        return _pj_fn(time, value, *args)\n";
@@ -619,7 +623,11 @@ BuiltScript buildTransformScript(
   src += body + "\n";
   src += kLuauFactoryClose;
   src += std::string(kLuauClassOpen) + id + std::string(kLuauClassNameKey) + name + std::string(kLuauClassOutputKey) +
-         output + std::string(kLuauClassClose);
+         output;
+  if (hold_join) {
+    src += kLuauClassJoinHold;
+  }
+  src += kLuauClassClose;
   src += kLuauClassRest;
   out.script = std::move(src);
   return out;
@@ -652,14 +660,20 @@ std::optional<ParsedTransformScript> parseTransformScript(std::string_view scrip
     return std::nullopt;
   }
   std::string_view rest = script.substr(0, script.size() - kLuauClassRest.size());
-  bool text_output = false;
-  if (const std::string text = std::string(kLuauClassOutputKey) + "string" + std::string(kLuauClassClose);
-      rest.ends_with(text)) {
-    text_output = true;
+  // The class table ends `output = "<type>"`, then `, join = "hold"` when set, then ` }`.
+  if (!rest.ends_with(kLuauClassClose)) {
+    return std::nullopt;
+  }
+  rest.remove_suffix(kLuauClassClose.size());
+  ParsedTransformScript parsed;
+  if (rest.ends_with(kLuauClassJoinHold)) {
+    parsed.hold_join = true;
+    rest.remove_suffix(kLuauClassJoinHold.size());
+  }
+  if (const std::string text = std::string(kLuauClassOutputKey) + "string"; rest.ends_with(text)) {
+    parsed.text_output = true;
     rest.remove_suffix(text.size());
-  } else if (
-      const std::string number = std::string(kLuauClassOutputKey) + "double" + std::string(kLuauClassClose);
-      rest.ends_with(number)) {
+  } else if (const std::string number = std::string(kLuauClassOutputKey) + "double"; rest.ends_with(number)) {
     rest.remove_suffix(number.size());
   } else {
     return std::nullopt;
@@ -694,8 +708,6 @@ std::optional<ParsedTransformScript> parseTransformScript(std::string_view scrip
   if (signatures != 1 || sig_start == 0 || sig_end == std::string_view::npos) {
     return std::nullopt;
   }
-  ParsedTransformScript parsed;
-  parsed.text_output = text_output;
   parsed.global_code = std::string(region.substr(0, sig_start - 1));
   parsed.body = std::string(region.substr(sig_end + 1));
   return parsed;

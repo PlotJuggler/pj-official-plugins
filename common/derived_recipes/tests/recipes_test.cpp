@@ -104,6 +104,29 @@ TEST(DerivedRecipes, ParseTransformScriptReadsATextClass) {
   EXPECT_EQ(text->body, "return \"on\"");
 }
 
+TEST(DerivedRecipes, AHoldJoinClassDeclaresItAndParsesBack) {
+  for (const bool text : {false, true}) {
+    const std::string script =
+        buildTransformScript("id", "name", "g = 1", "return value + v1", 1, "luau", text, /*hold_join=*/true).script;
+    const auto parsed = parseTransformScript(script);
+    ASSERT_TRUE(parsed.has_value()) << script;
+    EXPECT_TRUE(parsed->hold_join);
+    EXPECT_EQ(parsed->text_output, text);
+    EXPECT_EQ(parsed->body, "return value + v1");
+  }
+  const auto exact = parseTransformScript(buildTransformScript("id", "name", "", "return value", 0).script);
+  ASSERT_TRUE(exact.has_value());
+  EXPECT_FALSE(exact->hold_join);
+  const std::string python =
+      buildTransformScript("id", "name", "", "return value + v1", 1, "python", false, /*hold_join=*/true).script;
+  EXPECT_NE(python.find("    output = \"double\"\n    join = \"hold\"\n"), std::string::npos) << python;
+  // Another join the parser does not know is not the builder's shape.
+  std::string other = buildTransformScript("id", "name", "", "return value + v1", 1, "luau", false, true).script;
+  const std::string hold = "join = \"hold\"";
+  other.replace(other.find(hold), hold.size(), "join = \"near\"");
+  EXPECT_FALSE(parseTransformScript(other).has_value());
+}
+
 TEST(DerivedRecipes, ParseTransformScriptRefusesAClassTheBuilderDidNotEndTheSameWay) {
   const std::string script = buildTransformScript("id", "name", "g = 1", "return value", 0, "luau").script;
   ASSERT_TRUE(parseTransformScript(script).has_value());
@@ -163,6 +186,31 @@ TEST(DerivedRecipes, ParseTransformScriptReadsWhatThePlotJugglerHostBuilds) {
   // The editor's builder writes the same text for the same input.
   EXPECT_EQ(
       buildTransformScript("speed_x2", "speed_x2", "local k = 2", "    return value * k", 0, "luau").script,
+      host_script);
+}
+
+// The same for a hold join (the host's builder with hold_join true, as create_derived_series with join "hold").
+TEST(DerivedRecipes, ParseTransformScriptReadsTheHoldJoinThePlotJugglerHostBuilds) {
+  const std::string host_script =
+      "-- pj-script: luau\n"
+      "local function _pj_make()\n"
+      "\n"
+      "  return function(time, value, v1)\n"
+      "return value * v1\n"
+      "  end\n"
+      "end\n"
+      "local T = { id = \"power\", name = \"power\", output = \"double\", join = \"hold\" }\n"
+      "T.__index = T\n"
+      "function T.create(_) return setmetatable({ fn = _pj_make() }, T) end\n"
+      "function T:calculate(t, v, ...) return self.fn(t, v, ...) end\n"
+      "return T\n";
+  const auto parsed = parseTransformScript(host_script);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_TRUE(parsed->hold_join);
+  EXPECT_FALSE(parsed->text_output);
+  EXPECT_EQ(parsed->body, "return value * v1");
+  EXPECT_EQ(
+      buildTransformScript("power", "power", "", "return value * v1", 1, "luau", false, /*hold_join=*/true).script,
       host_script);
 }
 
