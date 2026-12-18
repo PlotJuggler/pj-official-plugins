@@ -816,6 +816,10 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     wd.setVisible("textOutputCheck", !on_demand);
     wd.setChecked("textOutputCheck", text_output_);
     wd.setEnabled("textOutputCheck", !edit_mode_);
+    // How a series recipe with more than one input joins them. Modify can switch it: the host replays the series.
+    wd.setVisible("holdJoinCheck", !on_demand && sources_.size() > 1);
+    wd.setChecked("holdJoinCheck", hold_join_);
+    wd.setEnabled("holdJoinCheck", true);  // a view's read-only pass, after this, disables it
 
     // Function Library sub-panel: one-shot open/close commands, then live population while it is open.
     if (emit_open_library_) {
@@ -1317,6 +1321,11 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
       formChanged();
       return true;
     }
+    if (name == "holdJoinCheck") {
+      hold_join_ = checked;
+      formChanged();
+      return true;
+    }
     // Single-tab script language (Lua / Python); the preview re-runs so the host's verdict on the
     // chosen language surfaces.
     if (name == "luaButton" && checked) {
@@ -1503,6 +1512,9 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     if (textOutput()) {
       cfg["text_output"] = true;  // absent = numbers
     }
+    if (holdJoin()) {
+      cfg["hold_join"] = true;  // absent = the inputs' shared timestamps only
+    }
     // The on-demand form fields ride along only for that kind, so a transform's saved state keeps the shape
     // older editors read.
     if (isOnDemand()) {
@@ -1577,6 +1589,7 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     auto_body_.clear();
     language_ = cfg.value("language", std::string{"luau"});
     text_output_ = cfg.value("text_output", false);
+    hold_join_ = cfg.value("hold_join", false);
     loadKindState(cfg, user_params_text);
     current_tab_ = 0;             // open on the Single tab
     pending_tab_restore_ = true;  // one-shot: push the tab to the UI
@@ -1635,11 +1648,13 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     auto_body_.clear();
     language_ = view.value("language", std::string{}) == "python" ? "python" : "luau";
     text_output_ = false;
+    hold_join_ = false;
     if (language_ == "luau" && state.kind == RecipeKind::kTransform) {
       if (auto parts = derived_recipes::parseTransformScript(function_body_)) {
         global_code_ = std::move(parts->global_code);
         function_body_ = std::move(parts->body);
         text_output_ = parts->text_output;
+        hold_join_ = parts->hold_join;
         state.is_template = true;
       }
     }
@@ -2221,6 +2236,10 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   bool textOutput() const {
     return text_output_ && !isOnDemand();
   }
+  // Whether a series recipe with more than one input declares join = "hold"; one input has nothing to join.
+  bool holdJoin() const {
+    return hold_join_ && !isOnDemand() && sources_.size() > 1;
+  }
   bool editMode() const {
     return edit_mode_;
   }
@@ -2239,7 +2258,7 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
       wd.setReadOnly(name, true);
     }
     for (const char* name :
-         {"luaButton", "pythonButton", "pinCurrentTimeCheck", "textOutputCheck", "buttonClearSources",
+         {"luaButton", "pythonButton", "pinCurrentTimeCheck", "textOutputCheck", "holdJoinCheck", "buttonClearSources",
           "buttonLibraryBox", "buttonLoadFunctions", "buttonSaveFunctions", "tab_2"}) {
       wd.setEnabled(name, false);
     }
@@ -2553,6 +2572,7 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   std::string language_ = "luau";        // single-tab script language: "luau" | "python" (radios)
   std::string batch_language_ = "luau";  // batch-tab script language (radios)
   bool text_output_ = false;             // the Text output check: the series recipe returns labels
+  bool hold_join_ = false;               // the Hold other inputs check: v1..vN at their newest sample
   std::string output_name_;
   std::string global_code_;
   std::string function_body_ = "return value";
@@ -2777,10 +2797,10 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     // samples arrive — so a streaming source produces a streaming output that
     // survives the plugin/panel closing.
     const std::string id = output_names.front();  // host namespaces it under the plugin id
-    const std::string script =
-        derived_recipes::buildTransformScript(
-            id, output_names.front(), global, body, num_extra, dialog_.language(), dialog_.textOutput())
-            .script;
+    const std::string script = derived_recipes::buildTransformScript(
+                                   id, output_names.front(), global, body, num_extra, dialog_.language(),
+                                   dialog_.textOutput(), dialog_.holdJoin())
+                                   .script;
 
     std::vector<std::string_view> inputs(input_topics.begin(), input_topics.end());
     std::vector<std::string_view> outputs(output_names.begin(), output_names.end());
@@ -3961,8 +3981,9 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
       preview_outputs.push_back(preview_id + "_" + std::to_string(k));
     }
     const bool text = dialog_.textOutput();
+    const bool hold = dialog_.holdJoin();
     const derived_recipes::BuiltScript built = derived_recipes::buildTransformScript(
-        preview_id, preview_id, global, body, num_extra, dialog_.language(), text);
+        preview_id, preview_id, global, body, num_extra, dialog_.language(), text, hold);
     const std::string& script = built.script;
 
     // Evaluate the code FIRST via the SDK (cheap: compile + one test point, no node).
@@ -3973,7 +3994,7 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     // An unchecked script goes on: installing the preview compiles it, and its refusal is the verdict.
     const ScriptVerdict& verdict = scriptVerdict("transform", dialog_.language(), [&] {
       return derived_recipes::buildTransformScript(
-          "__validate__", "__validate__", global, body, num_extra, dialog_.language(), text);
+          "__validate__", "__validate__", global, body, num_extra, dialog_.language(), text, hold);
     });
     const auto& invalid = verdict.error;
     dialog_.setValidationError(invalid.value_or(""));

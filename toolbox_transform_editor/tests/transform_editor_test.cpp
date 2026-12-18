@@ -3095,3 +3095,69 @@ TEST(TransformEditorDatasets, ModifyOfAReopenedSeriesSendsTheSameRecordings) {
   EXPECT_EQ(reopened.dp.created[0].id, "dz");
   EXPECT_EQ(reopened.dp.created[0].inputs, (std::vector<std::string>{"B:a/x", "A:a/x"}));
 }
+
+TEST(TransformEditorHoldJoin, TheCheckAppearsWithASecondSeriesAndDeclaresTheJoinInThePreviewAndTheCreatedTransform) {
+  Rig rig;
+  rig.refresh();
+  rig.dialog().onItemsDropped("tableSources", {"a/x"});
+  EXPECT_FALSE(rig.widgets()["holdJoinCheck"]["visible"].get<bool>()) << "one input has nothing to join";
+  rig.dialog().onItemsDropped("tableSources", {"b/y"});
+  rig.dialog().onCodeChanged("functionText", "return value * v1");
+  auto widgets = rig.widgets();
+  EXPECT_TRUE(widgets["holdJoinCheck"]["visible"].get<bool>());
+  EXPECT_FALSE(widgets["holdJoinCheck"]["checked"].get<bool>()) << "shared timestamps unless asked";
+  rig.refresh();
+  EXPECT_EQ(rig.dp.last_script.find("join"), std::string::npos) << rig.dp.last_script;
+
+  EXPECT_TRUE(rig.dialog().onToggled("holdJoinCheck", true));
+  rig.refresh();
+  EXPECT_NE(rig.dp.last_script.find("join = \"hold\""), std::string::npos) << "the preview runs the hold join";
+  EXPECT_TRUE(rig.widgets()["holdJoinCheck"]["checked"].get<bool>());
+
+  rig.createNamed("power");
+  ASSERT_EQ(rig.dp.created.size(), 1u);
+  EXPECT_NE(rig.dp.created[0].script.find("join = \"hold\""), std::string::npos) << rig.dp.created[0].script;
+  EXPECT_EQ(nlohmann::json::parse(rig.dialog().saveConfig()).value("hold_join", false), true);
+}
+
+TEST(TransformEditorHoldJoin, OneInputDeclaresNoJoin) {
+  Rig rig;
+  rig.refresh();
+  rig.dialog().onItemsDropped("tableSources", {"a/x"});
+  rig.dialog().onToggled("holdJoinCheck", true);
+  EXPECT_FALSE(nlohmann::json::parse(rig.dialog().saveConfig()).contains("hold_join"));
+  rig.createNamed("same");
+  ASSERT_EQ(rig.dp.created.size(), 1u);
+  EXPECT_EQ(rig.dp.created[0].script.find("join"), std::string::npos) << rig.dp.created[0].script;
+}
+
+TEST(TransformEditorHoldJoin, AReopenedSeriesKeepsItsJoinAndModifyCanSwitchIt) {
+  Rig rig;
+  rig.load(R"({"output_name":"power","function_body":"return value*v1","sources":["a/x","b/y"],"hold_join":true})");
+  auto widgets = rig.widgets();
+  EXPECT_TRUE(widgets["holdJoinCheck"]["checked"].get<bool>());
+  EXPECT_TRUE(widgets["holdJoinCheck"]["enabled"].get<bool>()) << "the host replays the series with the new join";
+  rig.dialog().onToggled("holdJoinCheck", false);
+  TransformEditorPreviewTestPeer::save(rig.editor);
+  ASSERT_EQ(rig.dp.created.size(), 1u);
+  EXPECT_EQ(rig.dp.created[0].script.find("join"), std::string::npos) << rig.dp.created[0].script;
+  EXPECT_FALSE(nlohmann::json::parse(rig.dialog().saveConfig()).contains("hold_join")) << "absent = shared timestamps";
+}
+
+TEST(TransformEditorView, AHoldJoinFormulaShowsTheCheckLockedOn) {
+  Rig rig;
+  rig.load(viewConfig(
+      "transform", "luau", "{}",
+      derived_recipes::buildTransformScript("power", "power", "", "return value * v1", 1, "luau", false, true).script));
+  rig.refresh();
+  auto widgets = rig.widgets();
+  EXPECT_TRUE(widgets["holdJoinCheck"]["checked"].get<bool>());
+  EXPECT_FALSE(widgets["holdJoinCheck"]["enabled"].get<bool>());
+  rig.dialog().onToggled("holdJoinCheck", false);
+  EXPECT_TRUE(rig.widgets()["holdJoinCheck"]["checked"].get<bool>()) << "a view takes no toggle";
+
+  rig.load(R"({"output_name":"power","function_body":"return value*v1","sources":["a/x","b/y"]})");
+  widgets = rig.widgets();
+  EXPECT_FALSE(widgets["holdJoinCheck"]["checked"].get<bool>());
+  EXPECT_TRUE(widgets["holdJoinCheck"]["enabled"].get<bool>()) << "an own series after a view";
+}

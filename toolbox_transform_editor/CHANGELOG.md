@@ -3,6 +3,15 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `toolbox_transform_editor/`.
 
+## Upcoming
+
+### Added
+- **Hold other inputs**: with two series or more, a check under the inputs runs the function at every sample of
+  `value`, with `v1`, `v2`... at their newest sample at or before it, so series sampled at different times no longer
+  give an empty result. Unchecked, the function runs only at the timestamps all the inputs share, as before. It needs
+  PlotJuggler 4.2.3 or later; an older one ignores it. Modify can switch it, and a formula an AI agent created with a
+  hold join opens with the check set.
+
 ## [1.3.2] - 2026-12-08
 
 ### Fixed

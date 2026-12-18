@@ -55,22 +55,26 @@ struct BuiltScript {
 
 // The per-sample transform chunk (Luau, or a Python module with a class T);
 // `id` and `name` are escaped for the string literals they land in. `text_output` declares
-// output = "string": the body returns a label per sample instead of a number.
+// output = "string": the body returns a label per sample instead of a number. `hold_join` declares
+// join = "hold": the function runs at every sample of the first input, each other input at its newest
+// sample at or before it (a host older than PlotJuggler 4.2.3 ignores it and joins on equal timestamps).
 [[nodiscard]] BuiltScript buildTransformScript(
     const std::string& id, const std::string& name, const std::string& global_code, const std::string& body,
-    std::size_t num_extra, std::string_view language = "luau", bool text_output = false);
+    std::size_t num_extra, std::string_view language = "luau", bool text_output = false, bool hold_join = false);
 
 // The user's two parts of a Luau chunk buildTransformScript wrote.
 struct ParsedTransformScript {
   std::string global_code;
   std::string body;
   bool text_output = false;  // the class declares output = "string"
+  bool hold_join = false;    // the class declares join = "hold"
 };
 
 // Inverse of buildTransformScript for the Luau shape: the global section and the function body, as they
 // were passed in. nullopt for any other script: Python, a hand-written class, a chunk another generator
 // shaped differently, a class that does not end exactly as the builder writes it (an `output` other than
-// "double" or "string" included), or a chunk with more than one line that looks like the function's signature.
+// "double" or "string", or a `join` other than "hold", included), or a chunk with more than one line that
+// looks like the function's signature.
 [[nodiscard]] std::optional<ParsedTransformScript> parseTransformScript(std::string_view script);
 
 // Cap on how many near misses an error names, so a wide catalog does not turn one error into a
