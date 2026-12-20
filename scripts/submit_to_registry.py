@@ -391,12 +391,15 @@ def create_registry_pr(entry: dict, dry_run: bool = False, release_notes: str | 
     ).decode("utf-8")
 
     print(f"  Committing registry.json update...")
+    # The body goes on stdin: the registry is larger than one argument may be on Linux (128 KiB).
     subprocess.run(
-        ["gh", "api", f"repos/{REGISTRY_REPO}/contents/registry.json", "-X", "PUT",
-         "-f", f"message=Update {extension_id} to v{version}",
-         "-f", f"content={content_b64}",
-         "-f", f"branch={branch_name}",
-         "-f", f"sha={base_sha}"],
+        ["gh", "api", f"repos/{REGISTRY_REPO}/contents/registry.json", "-X", "PUT", "--input", "-"],
+        input=json.dumps({
+            "message": f"Update {extension_id} to v{version}",
+            "content": content_b64,
+            "branch": branch_name,
+            "sha": base_sha,
+        }),
         capture_output=True,
         text=True,
         check=True,
