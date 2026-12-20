@@ -1,0 +1,136 @@
+// Copyright 2026 Davide Faconti
+// SPDX-License-Identifier: MIT
+//
+// mosaicod >= 0.8 protobuf wire codec (mosaico-cpp-sdk flight/wire_proto.hpp).
+// The fixtures are bytes captured from a mosaicod 0.9.0 server holding the
+// nissan_leaf_drive recording; the expected values were decoded with the
+// generated protobuf classes of the mosaicolabs 0.9.0 Python SDK.
+
+#include "flight/wire_proto.hpp"
+
+#include <gtest/gtest.h>
+
+#include <string>
+
+namespace {
+
+using namespace mosaico;
+
+const std::string kServerInfo(
+    "\x0a\x05\x30\x2e\x39\x2e\x30\x12\x02\x10\x09\x1a\x10\x08\x80\x80\x80\x19\x10\x80\x80\x80\x80\x02"
+    "\x18\x80\x80\xc0\x0c",
+    29);
+const std::string kSequenceAppMetadata(
+    "\x08\xe2\x91\xf3\xcb\x9c\xfe\xe1\xf7\x18\x12\x11\x6e\x69\x73\x73\x61\x6e\x5f\x6c\x65\x61\x66\x5f"
+    "\x64\x72\x69\x76\x65\x1a\xc6\x02\x0a\x2c\x6e\x69\x73\x73\x61\x6e\x5f\x6c\x65\x61\x66\x5f\x64\x72"
+    "\x69\x76\x65\x3a\x30\x31\x4d\x39\x43\x59\x32\x31\x39\x4a\x31\x34\x35\x47\x51\x56\x46\x56\x43\x44"
+    "\x58\x53\x5a\x45\x4d\x52\x10\xda\xfa\xbe\xcc\x9c\xfe\xe1\xf7\x18\x18\xe0\xc6\xcc\xbe\xb6\xfe\xe1"
+    "\xf7\x18\x22\x26\x6e\x69\x73\x73\x61\x6e\x5f\x6c\x65\x61\x66\x5f\x64\x72\x69\x76\x65\x2f\x6e\x69"
+    "\x73\x73\x61\x6e\x2f\x76\x65\x68\x69\x63\x6c\x65\x5f\x73\x70\x65\x65\x64\x22\x29\x6e\x69\x73\x73"
+    "\x61\x6e\x5f\x6c\x65\x61\x66\x5f\x64\x72\x69\x76\x65\x2f\x6e\x69\x73\x73\x61\x6e\x2f\x76\x65\x68"
+    "\x69\x63\x6c\x65\x5f\x73\x74\x65\x65\x72\x69\x6e\x67\x22\x25\x6e\x69\x73\x73\x61\x6e\x5f\x6c\x65"
+    "\x61\x66\x5f\x64\x72\x69\x76\x65\x2f\x6e\x69\x73\x73\x61\x6e\x2f\x67\x70\x73\x2f\x64\x75\x72\x6f"
+    "\x2f\x69\x6d\x75\x22\x2e\x6e\x69\x73\x73\x61\x6e\x5f\x6c\x65\x61\x66\x5f\x64\x72\x69\x76\x65\x2f"
+    "\x6e\x69\x73\x73\x61\x6e\x2f\x67\x70\x73\x2f\x64\x75\x72\x6f\x2f\x63\x75\x72\x72\x65\x6e\x74\x5f"
+    "\x70\x6f\x73\x65\x22\x2f\x6e\x69\x73\x73\x61\x6e\x5f\x6c\x65\x61\x66\x5f\x64\x72\x69\x76\x65\x2f"
+    "\x6e\x69\x73\x73\x61\x6e\x2f\x67\x70\x73\x2f\x64\x75\x72\x6f\x2f\x73\x74\x61\x74\x75\x73\x5f\x73"
+    "\x74\x72\x69\x6e\x67\x22\x25\x6e\x69\x73\x73\x61\x6e\x5f\x6c\x65\x61\x66\x5f\x64\x72\x69\x76\x65"
+    "\x2f\x6e\x69\x73\x73\x61\x6e\x2f\x67\x70\x73\x2f\x64\x75\x72\x6f\x2f\x6d\x61\x67\x28\x01\x22\x19"
+    "\x7b\x22\x76\x65\x68\x69\x63\x6c\x65\x22\x3a\x22\x6e\x69\x73\x73\x61\x6e\x5f\x6c\x65\x61\x66\x22"
+    "\x7d",
+    385);
+const std::string kTopicAppMetadata(
+    "\x08\xee\xef\xbe\xec\x9c\xfe\xe1\xf7\x18\x10\xe1\x94\x83\xe9\xb5\xfe\xe1\xf7\x18\x18\x01\x22\x26"
+    "\x6e\x69\x73\x73\x61\x6e\x5f\x6c\x65\x61\x66\x5f\x64\x72\x69\x76\x65\x2f\x6e\x69\x73\x73\x61\x6e"
+    "\x2f\x76\x65\x68\x69\x63\x6c\x65\x5f\x73\x70\x65\x65\x64\x2a\x0a\x46\x6c\x6f\x61\x74\x69\x6e\x67"
+    "\x33\x32\x30\x01\x3a\x78\x7b\x22\x5f\x72\x6f\x73\x5f\x22\x3a\x7b\x22\x65\x6e\x75\x6d\x73\x22\x3a"
+    "\x7b\x7d\x2c\x22\x6d\x73\x67\x64\x65\x66\x22\x3a\x22\x66\x6c\x6f\x61\x74\x33\x32\x20\x64\x61\x74"
+    "\x61\x5c\x6e\x22\x2c\x22\x6d\x73\x67\x74\x79\x70\x65\x22\x3a\x22\x73\x74\x64\x5f\x6d\x73\x67\x73"
+    "\x2f\x6d\x73\x67\x2f\x46\x6c\x6f\x61\x74\x33\x32\x22\x2c\x22\x73\x6f\x75\x72\x63\x65\x5f\x66\x69"
+    "\x6c\x65\x22\x3a\x22\x6e\x69\x73\x73\x61\x6e\x5f\x6c\x65\x61\x66\x5f\x64\x72\x69\x76\x65\x2e\x6d"
+    "\x63\x61\x70\x22\x7d\x7d\x42\x1f\x0a\x14\x08\xbd\x8f\xe8\x85\xc2\xa2\xdd\xc5\x17\x10\xee\x86\xef"
+    "\xba\xa0\xa9\xdd\xc5\x17\x10\xa4\x36\x18\xe9\xe9\x04\x20\x01\x52\x2c\x6e\x69\x73\x73\x61\x6e\x5f"
+    "\x6c\x65\x61\x66\x5f\x64\x72\x69\x76\x65\x3a\x30\x31\x4d\x39\x43\x59\x32\x31\x39\x4a\x31\x34\x35"
+    "\x47\x51\x56\x46\x56\x43\x44\x58\x53\x5a\x45\x4d\x52",
+    277);
+
+TEST(WireProtoTest, DecodesServerInfo) {
+  ServerVersion v;
+  ASSERT_TRUE(wire::decodeServerInfo(kServerInfo, v));
+  EXPECT_EQ(v.version, "0.9.0");
+  EXPECT_EQ(v.major, 0u);
+  EXPECT_EQ(v.minor, 9u);
+  EXPECT_EQ(v.patch, 0u);
+  EXPECT_EQ(v.pre, "");
+}
+
+TEST(WireProtoTest, DecodesSequenceAppMetadata) {
+  SequenceInfo seq;
+  ASSERT_TRUE(wire::decodeSequenceAppMetadata(kSequenceAppMetadata, seq));
+  EXPECT_EQ(seq.created_at_ns, 1796804248881383650);
+  EXPECT_EQ(seq.resource_locator, "nissan_leaf_drive");
+  ASSERT_EQ(seq.sessions.size(), 1u);
+  EXPECT_EQ(seq.sessions[0].locator, "nissan_leaf_drive:01M9CY219J145GQVFVCDXSZEMR");
+  EXPECT_EQ(seq.sessions[0].created_at_ns, 1796804248882625882);
+  EXPECT_EQ(seq.sessions[0].completed_at_ns, 1796804255832810336);
+  EXPECT_EQ(seq.sessions[0].topics.size(), 6u);
+  EXPECT_TRUE(seq.sessions[0].locked);
+  ASSERT_EQ(seq.user_metadata.size(), 1u);
+  EXPECT_EQ(seq.user_metadata.at("vehicle"), "nissan_leaf");
+}
+
+TEST(WireProtoTest, DecodesTopicAppMetadata) {
+  TopicInfo topic;
+  ASSERT_TRUE(wire::decodeTopicAppMetadata(kTopicAppMetadata, topic));
+  EXPECT_EQ(topic.created_at_ns, 1796804248949733358);
+  EXPECT_EQ(topic.completed_at_ns, 1796804255653349985);
+  EXPECT_TRUE(topic.locked);
+  EXPECT_EQ(topic.resource_locator, "nissan_leaf_drive/nissan/vehicle_speed");
+  EXPECT_EQ(topic.ontology_tag, "Floating32");
+  EXPECT_EQ(topic.min_ts_ns, 1696578413943982013);
+  EXPECT_EQ(topic.max_ts_ns, 1696578645446607726);
+  EXPECT_EQ(topic.total_size_bytes, 79081);
+  EXPECT_EQ(topic.chunks_number, 1);
+  EXPECT_EQ(topic.user_metadata.count("_ros_"), 1u);
+}
+
+TEST(WireProtoTest, RejectsTruncatedMessages) {
+  TopicInfo topic;
+  EXPECT_FALSE(wire::decodeTopicAppMetadata(kTopicAppMetadata.substr(0, kTopicAppMetadata.size() - 3), topic));
+  SequenceInfo seq;
+  EXPECT_FALSE(wire::decodeSequenceAppMetadata(kSequenceAppMetadata.substr(0, 40), seq));
+  ServerVersion v;
+  EXPECT_FALSE(wire::decodeServerInfo(std::string("\x0a\x05\x30", 3), v));
+}
+
+// Expected bytes: SerializeToString() of the mosaicolabs 0.9.0 generated classes.
+TEST(WireProtoTest, EncodesRequests) {
+  EXPECT_EQ(
+      wire::encodeGetFlightInfoCmd("a/b"), std::string(
+                                               "\x0a\x03"
+                                               "a/b"));
+  EXPECT_EQ(
+      wire::encodeGetFlightInfoCmd("a/b", TimeRange{5, 1700000000000000000}),
+      std::string(
+          "\x0a\x03"
+          "a/b"
+          "\x12\x0c\x08\x05\x10\x80\x80\xa8\xb1\xe3\x9f\xe7\xcb\x17",
+          19));
+  EXPECT_EQ(
+      wire::encodeGetFlightInfoCmd("a/b", TimeRange{std::nullopt, 0}), std::string(
+                                                                           "\x0a\x03"
+                                                                           "a/b"
+                                                                           "\x12\x02\x10\x00",
+                                                                           9));
+  EXPECT_EQ(wire::encodeListAllSequencesCmd(), std::string("\x10\x01"));
+  EXPECT_EQ(
+      wire::encodeNotificationCreate("s/t", "error", "m"), std::string(
+                                                               "\x0a\x03"
+                                                               "s/t"
+                                                               "\x12\x05"
+                                                               "error"
+                                                               "\x1a\x01"
+                                                               "m"));
+}
+
+}  // namespace

@@ -50,10 +50,11 @@ include(${CMAKE_CURRENT_LIST_DIR}/../cmake/EmbedManifest.cmake)
 # because the cancellation patch below is tied to that snapshot and must fail loudly if its context stops matching,
 # rather than silently building without active stream cancellation.
 include(${CMAKE_CURRENT_LIST_DIR}/../cmake/CPM.cmake)
-set(MOSAICO_SDK_VERSION v0.1.0)
+# TODO: replace with the release tag (v0.2.0) once PlotJuggler/mosaico-cpp-sdk tags it.
+set(MOSAICO_SDK_VERSION 1fc68e43f700c46f99319675422e88c3f8a8558c)
 CPMAddPackage(
   NAME mosaico_sdk
-  URL https://github.com/PlotJuggler/mosaico-cpp-sdk/archive/refs/tags/${MOSAICO_SDK_VERSION}.zip
+  URL https://github.com/PlotJuggler/mosaico-cpp-sdk/archive/${MOSAICO_SDK_VERSION}.zip
   PATCHES ${CMAKE_CURRENT_LIST_DIR}/patches/mosaico_sdk_active_pull_cancel.patch
 )
 
@@ -248,6 +249,22 @@ if(BUILD_TESTING)
     ${mosaico_sdk_SOURCE_DIR}/src
   )
   add_test(NAME ToolboxMosaicoOntologyRoutingTest COMMAND toolbox_mosaico_ontology_routing_test)
+
+  # mosaicod >= 0.8 protobuf wire codec (header-only in the SDK); metadata.cpp
+  # supplies the user-metadata JSON helper it calls.
+  add_executable(toolbox_mosaico_wire_proto_test
+    tests/wire_proto_test.cpp
+    ${mosaico_sdk_SOURCE_DIR}/src/flight/metadata.cpp
+  )
+  target_link_libraries(toolbox_mosaico_wire_proto_test PRIVATE
+    ${_test_arrow_target}
+    nlohmann_json::nlohmann_json
+    GTest::gtest_main
+  )
+  target_include_directories(toolbox_mosaico_wire_proto_test PRIVATE
+    ${mosaico_sdk_SOURCE_DIR}/src
+  )
+  add_test(NAME ToolboxMosaicoWireProtoTest COMMAND toolbox_mosaico_wire_proto_test)
 
   # Fetch-completion policy (close/import/error-dedup). Header-only, std only.
   add_executable(toolbox_mosaico_fetch_summary_test
