@@ -107,3 +107,34 @@ jobs:
       - name: Test widget_basic
         shell: bash
         run: ctest --test-dir build/widget_basic/Release --output-on-failure -V
+
+  # Publish the widget_basic status badge to the shared `badges` branch (only this workflow builds
+  # the plugin). Shares the `badges-branch` concurrency group with CI Linux and CI ROS2 so their
+  # pushes serialize.
+  update-badge:
+    name: update status badge
+    needs: [widgets]
+    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    concurrency:
+      group: badges-branch
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Write status badge JSON
+        shell: bash
+        run: |
+          python3 scripts/write_badge_json.py \
+            --plugin widget_basic \
+            --status "${{ needs.widgets.result }}" \
+            --out-dir badge-out
+
+      - name: Publish badge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: scripts/publish_badges.sh badge-out
