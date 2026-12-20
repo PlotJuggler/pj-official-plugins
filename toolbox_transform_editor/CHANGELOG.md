@@ -3,7 +3,7 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `toolbox_transform_editor/`.
 
-## Upcoming
+## [1.4.0] - 2026-12-20
 
 ### Added
 - **Hold other inputs**: with two series or more, a check under the inputs runs the function at every sample of

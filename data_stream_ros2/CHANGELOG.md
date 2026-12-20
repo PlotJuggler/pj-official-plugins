@@ -3,7 +3,7 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `data_stream_ros2/`.
 
-## Upcoming
+## [1.3.1] - 2026-12-20
 
 ### Fixed
 - Messages with a bounded sequence (`float64[<=3]`), such as `shape_msgs/msg/SolidPrimitive` and `rcl_interfaces/msg/ParameterDescriptor`, are decoded. Their fields were missing or wrong.
