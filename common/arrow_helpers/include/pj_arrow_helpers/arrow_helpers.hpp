@@ -1,5 +1,5 @@
-// Arrow → PJ SDK conversion helpers shared by data_load_parquet and data_load_lerobot: scalar
-// type predicates, Arrow→PJ primitive mapping and a single-cell ValueRef extractor.
+// Arrow → PJ SDK conversion helpers shared by data_load_parquet, data_load_lerobot and
+// data_load_rerun: scalar type predicates, Arrow→PJ primitive mapping and a single-cell ValueRef extractor.
 #pragma once
 
 #include <arrow/api.h>

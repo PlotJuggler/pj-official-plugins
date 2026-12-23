@@ -17,6 +17,7 @@
 | [![data_load_csv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_csv.json)](data_load_csv/) | DataSource | CSV file loading |
 | [![data_load_mcap](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_mcap.json)](data_load_mcap/) | DataSource | MCAP file loading |
 | [![data_load_parquet](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_parquet.json)](data_load_parquet/) | DataSource | Parquet file loading |
+| [![data_load_rerun](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_rerun.json)](data_load_rerun/) | DataSource | Rerun recording (`.rrd`) loading |
 | [![data_load_ulog](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_ulog.json)](data_load_ulog/) | DataSource | ULog file loading |
 | [![data_load_lerobot](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_lerobot.json)](data_load_lerobot/) | DataSource | LeRobot v2.1 dataset loading |
 | [![data_load_mp4](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_mp4.json)](data_load_mp4/) | DataSource | MP4 video loading |
@@ -209,7 +210,7 @@ available (`scripts/ensure_core.sh`).
 |---------|---------|---------|
 | **plotjuggler_sdk** (cloudsmith) | pinned via `SDK_VERSION` (exact) | **SDK + host loaders** (`plotjuggler_sdk::plugin_sdk`, `::plugin_host`) |
 | nlohmann_json | 3.12.0 | Most plugins |
-| arrow + parquet | 26.0.1 | data_load_parquet, data_load_lerobot, parser_arrow, toolbox_data_exporter, toolbox_mosaico |
+| arrow + parquet | 26.0.1 | data_load_parquet, data_load_lerobot, data_load_rerun, parser_arrow, toolbox_data_exporter, toolbox_mosaico |
 | nanoarrow | 0.9.0 (fetched by `cmake/Nanoarrow.cmake` until ConanCenter has it) | parser_arrow (C Data column shaping) |
 | paho-mqtt-cpp | 1.6.0 | data_stream_mqtt |
 | cppzmq | 4.11.0 | data_stream_zmq |

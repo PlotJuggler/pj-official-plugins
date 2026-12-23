@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: MIT
+// Drives the built plugin end to end on recordings written by test_data/generate.py.
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <pj_base/builtin/frame_transforms_codec.hpp>
+#include <pj_base/builtin/image_codec.hpp>
+#include <pj_base/builtin/log_codec.hpp>
+#include <pj_base/builtin/point_cloud_codec.hpp>
+#include <pj_base/builtin/video_frame_codec.hpp>
+#include <set>
+
+#include "recording_host.hpp"
+
+namespace {
+
+constexpr int64_t kStart = 1'700'000'000'000'000'000;
+constexpr int64_t kStep = 100'000'000;
+constexpr int kRows = 10;
+
+std::string dataFile(const std::string& name) {
+  return std::string(RERUN_TEST_DATA_DIR) + "/" + name;
+}
+
+std::string config(const std::string& file, const std::string& timeline = {}) {
+  return nlohmann::json{{"filepath", file}, {"timeline", timeline}}.dump();
+}
+
+RecordingHost::Samples ramp(double slope, double offset = 0) {
+  RecordingHost::Samples out;
+  for (int i = 0; i < kRows; ++i) {
+    out.emplace_back(kStart + i * kStep, slope * i + offset);
+  }
+  return out;
+}
+
+class RerunSceneTest : public ::testing::TestWithParam<const char*> {
+ protected:
+  void SetUp() override {
+    const auto error = host.import(config(dataFile(std::string("scene_") + GetParam() + ".rrd")));
+    ASSERT_EQ(error, "");
+  }
+
+  [[nodiscard]] const std::vector<RecordingHost::Entry>& entries(const std::string& topic, const std::string& type) {
+    const auto& found = host.object_topics[topic];
+    EXPECT_NE(found.type.find(type), std::string::npos) << topic << " is '" << found.type << "'";
+    return found.entries;
+  }
+
+  RecordingHost host;
+};
+
+TEST_P(RerunSceneTest, ScalarsKeepValuesAndTimes) {
+  EXPECT_EQ(host.series["/robot/speed|scalars"], ramp(0.5));
+  // Named by the SeriesLines logged with them.
+  EXPECT_EQ(host.series["/robot/wheels|left"], ramp(1));
+  EXPECT_EQ(host.series["/robot/wheels|right"], ramp(2));
+  // Static: one sample at the start.
+  EXPECT_EQ(host.series["/robot/mass|scalars"], (RecordingHost::Samples{{kStart, 12.5}}));
+  EXPECT_EQ(host.series["/custom|count"], ramp(1));
+  EXPECT_EQ(host.series["/custom|label"].size(), static_cast<size_t>(kRows));
+}
+
+TEST_P(RerunSceneTest, ComponentsOfOtherArchetypesArePlotted) {
+  EXPECT_EQ(host.series["/robot|Transform3D/translation/x"], ramp(1));
+  EXPECT_EQ(host.series["/robot|Transform3D/translation/z"], ramp(0, 1));
+  EXPECT_EQ(host.series["/robot/arm|Transform3D/scale/x"], ramp(0, 2));
+  EXPECT_EQ(host.series["/robot/boxes|Boxes2D/centers/y"], ramp(1, 2));
+  for (const auto& [name, samples] : host.series) {
+    EXPECT_EQ(name.find("Image"), std::string::npos) << name;
+    EXPECT_EQ(name.find("Points3D"), std::string::npos) << name;
+    EXPECT_EQ(name.find("SeriesLines"), std::string::npos) << name;
+  }
+}
+
+TEST_P(RerunSceneTest, TransformsLinkTheEntityTree) {
+  const auto& robot = entries("/robot/tf", "kFrameTransforms");
+  ASSERT_EQ(robot.size(), static_cast<size_t>(kRows));
+  const auto bytes = robot[4].fetch();
+  const auto moved = PJ::deserializeFrameTransforms(bytes.data(), bytes.size());
+  ASSERT_TRUE(moved);
+  ASSERT_EQ(moved->transforms.size(), 1U);
+  EXPECT_EQ(moved->transforms[0].timestamp_ns, kStart + 4 * kStep);
+  EXPECT_EQ(moved->transforms[0].parent_frame_id, "/");
+  EXPECT_EQ(moved->transforms[0].child_frame_id, "/robot");
+  EXPECT_EQ(moved->transforms[0].translation.x, 4);
+  EXPECT_NEAR(moved->transforms[0].rotation.z, std::sqrt(0.5), 1e-6);
+
+  const auto& lidar = entries("/robot/lidar/tf", "kFrameTransforms");
+  ASSERT_EQ(lidar.size(), 1U);
+  const auto mount_bytes = lidar[0].fetch();
+  const auto mount = PJ::deserializeFrameTransforms(mount_bytes.data(), mount_bytes.size());
+  ASSERT_TRUE(mount);
+  EXPECT_EQ(mount->transforms[0].timestamp_ns, kStart);
+  EXPECT_EQ(mount->transforms[0].parent_frame_id, "/robot");
+  EXPECT_EQ(mount->transforms[0].translation.z, 0.5);
+
+  // Entities without a transform sit on their parent, and none gets a second parent.
+  const auto& tree = entries("/_entity_tree", "kFrameTransforms");
+  ASSERT_EQ(tree.size(), 1U);
+  const auto tree_bytes = tree[0].fetch();
+  const auto links = PJ::deserializeFrameTransforms(tree_bytes.data(), tree_bytes.size());
+  ASSERT_TRUE(links);
+  std::set<std::pair<std::string, std::string>> edges;
+  for (const auto& link : links->transforms) {
+    EXPECT_EQ(link.timestamp_ns, kStart);
+    edges.emplace(link.parent_frame_id, link.child_frame_id);
+  }
+  EXPECT_EQ(edges.count({"/robot/lidar", "/robot/lidar/points"}), 1U);
+  EXPECT_EQ(edges.count({"/robot/cam", "/robot/cam/depth"}), 1U);
+  EXPECT_EQ(edges.count({"/", "/robot"}), 0U);
+  EXPECT_EQ(edges.count({"/robot", "/robot/lidar"}), 0U);
+
+  EXPECT_TRUE(host.reported("/robot/arm also scale"));
+  // Its static transform hides the ones logged over time.
+  EXPECT_EQ(entries("/robot/fixed/tf", "kFrameTransforms").size(), 1U);
+}
+
+TEST_P(RerunSceneTest, PointClouds) {
+  const auto& clouds = entries("/robot/lidar/points", "kPointCloud");
+  ASSERT_EQ(clouds.size(), static_cast<size_t>(kRows));
+  const auto bytes = clouds[7].fetch();
+  const auto cloud = PJ::deserializePointCloud(bytes.data(), bytes.size());
+  ASSERT_TRUE(cloud);
+  EXPECT_EQ(cloud->timestamp_ns, kStart + 7 * kStep);
+  EXPECT_EQ(cloud->frame_id, "/robot/lidar/points");
+  EXPECT_EQ(cloud->width, 3U);
+  ASSERT_EQ(cloud->data.size(), 3U * 16U);
+  float y = 0;
+  std::memcpy(&y, cloud->data.data() + 16 + 4, sizeof(y));
+  EXPECT_EQ(y, 7.0F);
+  // The third point repeats the second color.
+  for (const size_t point : {1U, 2U}) {
+    const uint8_t* rgba = cloud->data.data() + point * 16 + 12;
+    EXPECT_EQ(std::vector<uint8_t>(rgba, rgba + 4), (std::vector<uint8_t>{0, 255, 0, 128}));
+  }
+}
+
+TEST_P(RerunSceneTest, Images) {
+  // PlotJuggler reads the topic as PJ.Image, rather than bare JPEG files, only with this key.
+  EXPECT_NE(host.object_topics["/robot/cam/rgb"].type.find(R"("image_codec":"pj_image_v1")"), std::string::npos)
+      << host.object_topics["/robot/cam/rgb"].type;
+  const auto& raw = entries("/robot/cam/rgb", "kImage");
+  ASSERT_EQ(raw.size(), static_cast<size_t>(kRows));
+  const auto raw_bytes = raw[9].fetch();
+  const auto image = PJ::deserializeImage(raw_bytes.data(), raw_bytes.size());
+  ASSERT_TRUE(image);
+  EXPECT_EQ(image->encoding, "rgb8");
+  EXPECT_EQ(image->width, 6U);
+  EXPECT_EQ(image->height, 4U);
+  ASSERT_EQ(image->data.size(), 72U);
+  EXPECT_EQ(image->data.data()[69], 9);
+  EXPECT_EQ(image->data.data()[70], 100);
+
+  const auto& encoded = entries("/robot/cam/jpg", "kImage");
+  ASSERT_EQ(encoded.size(), static_cast<size_t>(kRows));
+  const auto encoded_bytes = encoded[0].fetch();
+  const auto jpeg = PJ::deserializeImage(encoded_bytes.data(), encoded_bytes.size());
+  ASSERT_TRUE(jpeg);
+  EXPECT_EQ(jpeg->encoding, "jpeg");
+  EXPECT_EQ(jpeg->data.data()[0], 0xFF);
+}
+
+TEST_P(RerunSceneTest, DepthImagesAreImagesWithADepthEncoding) {
+  const auto& millimeters = entries("/robot/cam/depth", "kImage");
+  ASSERT_EQ(millimeters.size(), static_cast<size_t>(kRows));
+  const auto bytes = millimeters[5].fetch();
+  const auto depth = PJ::deserializeImage(bytes.data(), bytes.size());
+  ASSERT_TRUE(depth);
+  EXPECT_EQ(depth->encoding, "16UC1");
+  uint16_t value = 0;
+  std::memcpy(&value, depth->data.data(), sizeof(value));
+  EXPECT_EQ(value, 1005);
+
+  const auto converted_bytes = entries("/robot/cam/depth_f64", "kImage").at(5).fetch();
+  const auto converted = PJ::deserializeImage(converted_bytes.data(), converted_bytes.size());
+  ASSERT_TRUE(converted);
+  EXPECT_EQ(converted->encoding, "32FC1");
+  float meters = 0;
+  std::memcpy(&meters, converted->data.data(), sizeof(meters));
+  EXPECT_EQ(meters, 5.0F);
+}
+
+TEST_P(RerunSceneTest, Logs) {
+  const auto& logs = entries("/events", "kLog");
+  ASSERT_EQ(logs.size(), static_cast<size_t>(kRows));
+  const auto bytes = logs[2].fetch();
+  const auto log = PJ::deserializeLog(bytes.data(), bytes.size());
+  ASSERT_TRUE(log);
+  EXPECT_EQ(log->message, "message 2");
+  EXPECT_EQ(log->level, PJ::sdk::Log::Level::kWarning);
+  EXPECT_EQ(log->timestamp_ns, kStart + 2 * kStep);
+}
+
+TEST_P(RerunSceneTest, Video) {
+  if (std::string(GetParam()) == "0.23.4") {
+    GTEST_SKIP() << "Rerun 0.23 has no VideoStream";
+  }
+  const auto& frames = entries("/robot/video", "VideoFrame");
+  ASSERT_EQ(frames.size(), static_cast<size_t>(kRows));
+  const auto bytes = frames[3].fetch();
+  const auto frame = PJ::deserializeVideoFrame(bytes.data(), bytes.size());
+  ASSERT_TRUE(frame);
+  EXPECT_EQ(frame->format, "h264");
+  EXPECT_EQ(
+      std::vector<uint8_t>(frame->data.data(), frame->data.data() + frame->data.size()),
+      (std::vector<uint8_t>{0, 0, 0, 1, 0x65, 3}));
+}
+
+TEST_P(RerunSceneTest, NamedFrames) {
+  if (std::string(GetParam()) == "0.23.4") {
+    GTEST_SKIP() << "Rerun 0.23 has no named frames";
+  }
+  const auto tf_bytes = entries("/named/tf/tf", "kFrameTransforms").at(0).fetch();
+  const auto tf = PJ::deserializeFrameTransforms(tf_bytes.data(), tf_bytes.size());
+  ASSERT_TRUE(tf);
+  EXPECT_EQ(tf->transforms[0].parent_frame_id, "map");
+  EXPECT_EQ(tf->transforms[0].child_frame_id, "odom");
+  const auto cloud_bytes = entries("/named/points", "kPointCloud").at(0).fetch();
+  const auto cloud = PJ::deserializePointCloud(cloud_bytes.data(), cloud_bytes.size());
+  ASSERT_TRUE(cloud);
+  EXPECT_EQ(cloud->frame_id, "odom");
+}
+
+TEST_P(RerunSceneTest, DataOfOtherTimelinesIsReported) {
+  EXPECT_EQ(host.series.count("/only_frame|scalars"), 0U);
+  EXPECT_TRUE(host.reported("not logged on timeline 'stamp'"));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SdkVersions, RerunSceneTest, ::testing::Values("0.23.4", "0.28.2", "0.47.0"), [](const auto& test) {
+      std::string name = test.param;
+      std::replace(name.begin(), name.end(), '.', '_');
+      return name;
+    });
+
+// A sequence has no time unit: one step is shown as one second.
+TEST(RerunSourceTest, SequenceTimelineReadsAsSeconds) {
+  RecordingHost host;
+  ASSERT_EQ(host.import(config(dataFile("scene_0.47.0.rrd"), "frame")), "");
+  EXPECT_EQ(host.series["/only_frame|scalars"], (RecordingHost::Samples{{3'000'000'000, 7}}));
+  EXPECT_EQ(host.series["/robot/speed|scalars"].at(9), (std::pair<int64_t, double>(9'000'000'000, 4.5)));
+}
+
+TEST(RerunSourceTest, UnknownTimelineFallsBackToTheDefault) {
+  RecordingHost host;
+  ASSERT_EQ(host.import(config(dataFile("scene_0.47.0.rrd"), "from another file")), "");
+  EXPECT_EQ(host.series["/robot/speed|scalars"], ramp(0.5));
+}
+
+TEST(RerunSourceTest, SeveralRecordingsAreKeptApart) {
+  const auto path = std::filesystem::temp_directory_path() / "rerun_source_test_two_recordings.rrd";
+  {
+    std::ofstream out(path, std::ios::binary);
+    for (const char* name : {"scene_0.47.0.rrd", "second_0.47.0.rrd"}) {
+      out << std::ifstream(dataFile(name), std::ios::binary).rdbuf();
+    }
+  }
+  RecordingHost host;
+  const auto error = host.import(config(path.generic_string()));
+  EXPECT_EQ(error, "");
+  EXPECT_EQ(host.series["scene/robot/speed|scalars"], ramp(0.5));
+  EXPECT_EQ(host.series["second/robot/speed|scalars"].at(0), (std::pair<int64_t, double>(kStart, 100)));
+}
+
+TEST(RerunSourceTest, ComponentsOverTheLimitAreReported) {
+  RecordingHost host;
+  auto limited = nlohmann::json::parse(config(dataFile("scene_0.47.0.rrd")));
+  limited["max_array_size"] = 1;
+  ASSERT_EQ(host.import(limited.dump()), "");
+  EXPECT_EQ(host.series.count("/robot/wheels|left"), 0U);
+  EXPECT_EQ(host.series.count("/robot/speed|scalars"), 1U);
+  EXPECT_TRUE(host.reported("Scalars:scalars of /robot/wheels has 2 values"));
+}
+
+TEST(RerunSourceTest, HostWithoutObjectStoreStillGetsScalars) {
+  RecordingHost host(false);
+  ASSERT_EQ(host.import(config(dataFile("scene_0.23.4.rrd"))), "");
+  EXPECT_EQ(host.series["/robot/speed|scalars"], ramp(0.5));
+  EXPECT_TRUE(host.reported("no object store"));
+}
+
+// "Stop and Keep" in PlotJuggler: what was read stays, and it is not an error.
+TEST(RerunSourceTest, StoppingKeepsWhatWasRead) {
+  RecordingHost host;
+  host.stop_after_updates = 1;
+  EXPECT_EQ(host.import(config(dataFile("scene_0.47.0.rrd"))), "");
+  EXPECT_LE(host.object_topics.size() + host.series.size(), 4U);
+}
+
+TEST(RerunSourceTest, ErrorsNameTheCause) {
+  RecordingHost host;
+  EXPECT_NE(host.import(config(dataFile("generate.py"))).find("not a Rerun"), std::string::npos);
+  EXPECT_NE(host.import(config("/nonexistent.rrd")).find("cannot open"), std::string::npos);
+  EXPECT_NE(host.import("{}").find("no filepath"), std::string::npos);
+}
+
+}  // namespace

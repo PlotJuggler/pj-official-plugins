@@ -1,0 +1,11 @@
+# Changelog — data_load_rerun
+
+One entry per released version (newest first).
+
+## Upcoming
+
+### Added
+- Open Rerun recordings (`.rrd`) written by Rerun 0.23 or later: scalars, transforms and custom components as
+  series; images, depth images, point clouds, transforms, H.264/H.265/AV1 video and text logs as objects.
+- The dialog picks which Rerun timeline becomes the time axis.
+- Requires PlotJuggler 4.2.0 or newer.
