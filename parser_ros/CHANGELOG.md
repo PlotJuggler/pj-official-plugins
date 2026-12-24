@@ -3,6 +3,15 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `parser_ros/`.
 
+## Upcoming
+
+### Changed
+- Messages decode faster, most of all those with many numeric fields; the decoded fields and values are the same.
+
+### Fixed
+- A message cut off in the padding before a value is reported as a parse error instead of being read past its end.
+- A `bool` stored as a byte other than 0 or 1 reads as true.
+
 ## [1.5.1] - 2026-12-08
 
 ### Fixed
