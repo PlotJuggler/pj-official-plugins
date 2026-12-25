@@ -47,7 +47,8 @@ timeline the file lacks gets the default.
 
 Rerun places every entity relative to its parent; the loader reproduces that tree. The frame of an entity is its path
 (`/robot/lidar`), or the one named by `CoordinateFrame`. Entities without a `Transform3D` are linked to their parent with
-an identity, in the topic `/_entity_tree`.
+an identity, in the topic `/_entity_tree`. A named frame that no transform places under another is put at the root `/`
+in the same way: Rerun shows such a frame only in a view set to it.
 
 With several recordings in one file, each has its own tree: frames start with the recording id, as `run1/robot/lidar` or,
 for a named frame, `run1:map`.

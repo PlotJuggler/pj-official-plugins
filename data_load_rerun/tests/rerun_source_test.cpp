@@ -230,6 +230,21 @@ TEST_P(RerunSceneTest, NamedFrames) {
   const auto cloud = PJ::deserializePointCloud(cloud_bytes.data(), cloud_bytes.size());
   ASSERT_TRUE(cloud);
   EXPECT_EQ(cloud->frame_id, "odom");
+
+  // "map" has no parent: it is placed at the root, and "odom", which has one, is not.
+  const auto tree_bytes = entries("/_entity_tree", "kFrameTransforms").at(0).fetch();
+  const auto tree = PJ::deserializeFrameTransforms(tree_bytes.data(), tree_bytes.size());
+  ASSERT_TRUE(tree);
+  const auto parentOf = [&](const std::string& child) {
+    for (const auto& edge : tree->transforms) {
+      if (edge.child_frame_id == child) {
+        return edge.parent_frame_id;
+      }
+    }
+    return std::string("none");
+  };
+  EXPECT_EQ(parentOf("map"), "/");
+  EXPECT_EQ(parentOf("odom"), "none");
 }
 
 TEST_P(RerunSceneTest, DataOfOtherTimelinesIsReported) {

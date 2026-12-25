@@ -183,6 +183,7 @@ class RerunSource : public PJ::FileSourceBase {
       // Entity paths repeat across the recordings of one file.
       prefix_ = index_->recordings.size() > 1 ? recording.id : std::string{};
       frames_with_transform_.clear();
+      named_frames_.clear();
       static_time_ = startOf(recording);
       relations_ = Relations(recording, *index_->reader, timeline_, static_time_);
       nameImageTopics(recording);
@@ -539,11 +540,15 @@ class RerunSource : public PJ::FileSourceBase {
   /// frame id goes through here: the recordings of one file must not share a transform tree.
   [[nodiscard]] std::string frameId(const std::string& name) const {
     std::string frame = frameName(name);
-    if (prefix_.empty()) {
-      return frame;
-    }
     // The named frame "map" is not the entity "/map".
-    return prefix_ + (startsWith(frame, "/") ? "" : ":") + frame;
+    const bool named = !startsWith(frame, "/");
+    if (!prefix_.empty()) {
+      frame = prefix_ + (named ? ":" : "") + frame;
+    }
+    if (named) {
+      named_frames_.insert(frame);
+    }
+    return frame;
   }
 
   /// The frame an entity's data is in: its own path unless a CoordinateFrame names another.
@@ -1059,6 +1064,19 @@ class RerunSource : public PJ::FileSourceBase {
         }
       }
     }
+    // Rerun leaves a named frame that no transform places unrelated to the entities, and shows it only in a view set
+    // to it. PlotJuggler views start at the root, so such a frame is put there. Not after a stop: an entity that was
+    // not read may place it.
+    const bool complete = last_imported == recording.entities.rbegin()->first;
+    for (const std::string& frame : named_frames_) {
+      if (complete && frames_with_transform_.count(frame) == 0) {
+        PJ::sdk::FrameTransform edge;
+        edge.timestamp_ns = static_time_;
+        edge.parent_frame_id = frameId("/");
+        edge.child_frame_id = frame;
+        tree.transforms.push_back(std::move(edge));
+      }
+    }
     if (tree.empty()) {
       return PJ::okStatus();
     }
@@ -1076,7 +1094,8 @@ class RerunSource : public PJ::FileSourceBase {
   PJ::Timestamp static_time_ = 0;
   std::string prefix_;
   std::set<std::string> frames_with_transform_;
-  Relations relations_;                             ///< Of the current recording, as the two below.
+  mutable std::set<std::string> named_frames_;  ///< Of the current recording: the frame ids that are not entity paths.
+  Relations relations_;                         ///< Of the current recording, as the two below.
   std::map<std::string, ImageTopic> image_topics_;  ///< By entity path.
   std::set<std::string> cameras_;                   ///< The entities with a Pinhole.
   std::set<std::string> object_topic_names_;
