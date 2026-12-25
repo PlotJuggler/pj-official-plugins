@@ -101,11 +101,11 @@ Relations::Relations(
   }
   for (const auto& [path, entity] : shared) {
     Latest context;
-    (void)walkEntity(entity, reader, timeline, static_time, [&, path = path](const RowView& view) {
+    (void)walkEntity(entity, reader, timeline, static_time, [&, &entity_path = path](const RowView& view) {
       context.update(view, kContext);
       const auto recursive = readNumber(view.chunk->component(kClear), view.row);
       if (recursive) {
-        (view.is_static ? static_clears_ : clears_)[path].push_back({view.time, idOf(view), *recursive != 0});
+        (view.is_static ? static_clears_ : clears_)[entity_path].push_back({view.time, idOf(view), *recursive != 0});
       }
       return true;
     });
@@ -121,12 +121,12 @@ Relations::Relations(
     LatestComponents logged;  // of the current pinhole
     Latest frame;
     std::vector<PinholeChange> changes;
-    const auto addChange = [&, path = path](PJ::Timestamp time, const RowId& id) {
+    const auto addChange = [&, &entity_path = path](PJ::Timestamp time, const RowId& id) {
       PinholeChange now{
           .time = time,
           .id = id,
           .pinhole = readPinhole(rowsOf(logged)),
-          .entity = path,
+          .entity = entity_path,
           .frame = readString(frame.column(kFrame), frame.index())};
       if (changes.empty() ? !logged.empty()
                           : now.pinhole != changes.back().pinhole || now.frame != changes.back().frame) {
