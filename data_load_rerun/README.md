@@ -75,6 +75,8 @@ at the time cursor.
 - NV12 and YUY2 are converted with BT.601.
 - Boxes are wireframes unless their fill mode is solid, as in Rerun; the other solids are always filled. Their
   labels are not shown, nor are mesh textures and normals. Vertex colors replace the albedo factor of a mesh.
+- `ViewCoordinates` is not applied: PlotJuggler views are Z up, so a recording that declares Y up lies on its side. A
+  mesh has no shading, because scene triangles carry no normals.
 - An `InstancePoses3D` that shears a solid or an asset loses the shear.
 - `Asset3D` is shown when it is glTF, GLB, STL or OBJ; other types give a warning.
 - The shapes of an entity beyond 512 MB, copies made by its instance poses included, are left out; PlotJuggler does not
