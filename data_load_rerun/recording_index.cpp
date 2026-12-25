@@ -50,6 +50,14 @@ void addComponents(const Chunk& chunk, EntityInfo& entity) {
   }
 }
 
+bool isShared(const Chunk& chunk) {
+  return std::any_of(chunk.components.begin(), chunk.components.end(), [](const auto& component) {
+    const std::string archetype = component.name.substr(0, component.name.find(':'));
+    return archetype == "AnnotationContext" || archetype == "Clear" || archetype == "CoordinateFrame" ||
+           archetype == "Pinhole";
+  });
+}
+
 }  // namespace
 
 int64_t TimelineInfo::scale() const {
@@ -104,6 +112,7 @@ PJ::Expected<std::shared_ptr<const RecordingIndex>> buildIndex(const std::string
         .ref = message.ref,
         .rows = static_cast<uint64_t>((*chunk)->rows),
         .is_static = (*chunk)->timelines.empty(),
+        .is_shared = isShared(**chunk),
         .time_ranges = {}};
     for (const auto& column : (*chunk)->timelines) {
       const auto [low, high] = std::minmax_element(column.values.begin(), column.values.end());

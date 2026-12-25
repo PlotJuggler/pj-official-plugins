@@ -6,13 +6,13 @@
 #include <pj_base/builtin/frame_transforms.hpp>
 #include <pj_base/builtin/image.hpp>
 #include <pj_base/builtin/log.hpp>
-#include <pj_base/builtin/point_cloud.hpp>
 #include <pj_base/span.hpp>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "chunk.hpp"
+#include "class_colors.hpp"
 
 /// Conversions from the components of one chunk row to PlotJuggler's builtin objects. A function that returns nullopt
 /// found the component absent, cleared or in a form PlotJuggler cannot show.
@@ -32,10 +32,13 @@ struct ImageFormat {
 [[nodiscard]] std::optional<PJ::Span<const uint8_t>> readBlob(const ComponentColumn* column, int64_t row);
 [[nodiscard]] std::optional<std::string> readString(const ComponentColumn* column, int64_t row);
 [[nodiscard]] std::optional<double> readNumber(const ComponentColumn* column, int64_t row);
-/// PlotJuggler's encoding of an uncompressed image, or nullopt when it has none.
+/// PlotJuggler's encoding of what makeImage() makes of an uncompressed image, or nullopt when it cannot show it.
 [[nodiscard]] std::optional<std::string> imageEncoding(const ImageFormat& format);
-/// An image over borrowed pixels; nullopt when the format is unsupported or the buffer too small for it.
-[[nodiscard]] std::optional<PJ::sdk::Image> makeImage(const ImageFormat& format, PJ::Span<const uint8_t> pixels);
+/// Whether makeImage() accepts a buffer of `size` bytes in this format.
+[[nodiscard]] bool isImageSupported(const ImageFormat& format, size_t size);
+/// An image over `pixels`, or over `storage` when they need converting to RGB.
+[[nodiscard]] std::optional<PJ::sdk::Image> makeImage(
+    const ImageFormat& format, PJ::Span<const uint8_t> pixels, std::vector<uint8_t>& storage);
 /// "jpeg" or "png" from the magic bytes: the logged media type is optional.
 [[nodiscard]] std::optional<std::string> sniffImageEncoding(PJ::Span<const uint8_t> bytes);
 
@@ -47,9 +50,16 @@ struct ImageFormat {
     const ImageFormat& format, std::optional<double> meter, PJ::Span<const uint8_t> pixels,
     std::vector<uint8_t>& storage);
 
-/// A cloud with x, y, z and, when `colors` is given, rgba. `storage` receives the points.
-[[nodiscard]] std::optional<PJ::sdk::PointCloud> makePointCloud(
-    const ComponentColumn* positions, int64_t row, const ComponentColumn* colors, int64_t colors_row,
+/// A depth image in a file format, passed through as it is. nullopt unless it is a 16-bit gray PNG in millimeters, the
+/// only one PlotJuggler reads. `meter` as above.
+[[nodiscard]] std::optional<PJ::sdk::Image> makeEncodedDepthImage(
+    std::optional<double> meter, PJ::Span<const uint8_t> bytes);
+
+/// Whether makeSegmentationImage() accepts a buffer of `size` bytes in this format.
+[[nodiscard]] bool isSegmentationSupported(const ImageFormat& format, size_t size);
+/// The class ids in `pixels` (8 or 16 bits) as colors, in `storage`. Class 0 is transparent unless it has a color.
+[[nodiscard]] std::optional<PJ::sdk::Image> makeSegmentationImage(
+    const ImageFormat& format, const ClassTable& classes, PJ::Span<const uint8_t> pixels,
     std::vector<uint8_t>& storage);
 
 struct RowTransform {

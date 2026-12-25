@@ -3,12 +3,14 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <pj_base/builtin/frame_transforms_codec.hpp>
+#include <pj_base/builtin/image_annotations_codec.hpp>
 #include <pj_base/builtin/image_codec.hpp>
 #include <pj_base/builtin/log_codec.hpp>
 #include <pj_base/builtin/point_cloud_codec.hpp>
@@ -71,10 +73,10 @@ TEST_P(RerunSceneTest, ComponentsOfOtherArchetypesArePlotted) {
   EXPECT_EQ(host.series["/robot|Transform3D/translation/x"], ramp(1));
   EXPECT_EQ(host.series["/robot|Transform3D/translation/z"], ramp(0, 1));
   EXPECT_EQ(host.series["/robot/arm|Transform3D/scale/x"], ramp(0, 2));
-  EXPECT_EQ(host.series["/robot/boxes|Boxes2D/centers/y"], ramp(1, 2));
   for (const auto& [name, samples] : host.series) {
     EXPECT_EQ(name.find("Image"), std::string::npos) << name;
     EXPECT_EQ(name.find("Points3D"), std::string::npos) << name;
+    EXPECT_EQ(name.find("Boxes2D"), std::string::npos) << name;
     EXPECT_EQ(name.find("SeriesLines"), std::string::npos) << name;
   }
 }
@@ -353,6 +355,151 @@ TEST_P(RerunShapesTest, ShapesAreLinkedAndNotPlotted) {
 
 INSTANTIATE_TEST_SUITE_P(
     SdkVersions, RerunShapesTest, ::testing::Values("0.23.4", "0.28.2", "0.47.0"), [](const auto& test) {
+      std::string name = test.param;
+      std::replace(name.begin(), name.end(), '.', '_');
+      return name;
+    });
+
+class RerunOverlaysTest : public ::testing::TestWithParam<const char*> {
+ protected:
+  void SetUp() override {
+    ASSERT_EQ(host.import(config(dataFile(std::string("overlays_") + GetParam() + ".rrd"))), "");
+  }
+
+  /// The steps at which an entity changed, without repetitions.
+  std::vector<int64_t> steps(const std::string& topic) {
+    std::set<int64_t> out;
+    for (const auto& entry : host.object_topics[topic].entries) {
+      out.insert((entry.time - kStart) / kStep);
+    }
+    return {out.begin(), out.end()};
+  }
+  /// What PlotJuggler shows at a step: the last object until then.
+  template <typename Deserialize>
+  auto shown(const std::string& topic, int64_t step, Deserialize&& deserialize) {
+    std::vector<uint8_t> bytes;
+    for (const auto& entry : host.object_topics[topic].entries) {
+      if (entry.time <= kStart + step * kStep) {
+        bytes = entry.fetch();
+      }
+    }
+    EXPECT_FALSE(bytes.empty()) << topic;
+    auto object = deserialize(bytes.data(), bytes.size());
+    EXPECT_TRUE(object) << topic;
+    return *object;
+  }
+  auto annotations(const std::string& topic, int64_t step = 0) {
+    EXPECT_NE(host.object_topics[topic].type.find("kImageAnnotations"), std::string::npos) << topic;
+    return shown(topic, step, PJ::deserializeImageAnnotations);
+  }
+  static std::array<float, 3> point(const PJ::sdk::PointCloud& cloud, size_t index) {
+    std::array<float, 3> out{};
+    EXPECT_LE((index + 1) * cloud.point_step, cloud.data.size());
+    std::memcpy(out.data(), cloud.data.data() + index * cloud.point_step, sizeof(out));
+    return out;
+  }
+
+  RecordingHost host;
+};
+
+TEST_P(RerunOverlaysTest, ShapesLieOnTheirImage) {
+  const auto boxes = annotations("/cam/boxes");
+  EXPECT_EQ(boxes.image_topic, "/cam");
+  ASSERT_EQ(boxes.points.size(), 2U);
+  EXPECT_EQ(boxes.points[0].points[2], (PJ::sdk::Point2{3, 2}));
+  EXPECT_EQ(boxes.points[0].color, (PJ::sdk::ColorRGBA{10, 20, 30, 255}));
+  ASSERT_EQ(boxes.texts.size(), 2U);
+  EXPECT_EQ(boxes.texts[0].text, "mine");
+  EXPECT_EQ(annotations("/cam/discs").circles.size(), 2U);
+  const auto pose = annotations("/cam/pose");
+  EXPECT_EQ(pose.points.at(0).colors.at(0), (PJ::sdk::ColorRGBA{9, 8, 7, 255}));
+  EXPECT_EQ(pose.texts.at(1).text, "eye");
+  EXPECT_EQ(annotations("/cam/lines").points.size(), 2U);
+  EXPECT_EQ(annotations("/cam/arrows").points.size(), 1U);
+  // Beside the only image below the camera.
+  EXPECT_EQ(annotations("/rig/camera/marks").image_topic, "/rig/camera/depth");
+  EXPECT_EQ(annotations("/cleared/below/marks").image_topic, "");
+  for (const auto& [name, samples] : host.series) {
+    EXPECT_TRUE(name.find("|Pinhole") != std::string::npos || name.find("|GeoPoints") != std::string::npos) << name;
+  }
+}
+
+TEST_P(RerunOverlaysTest, ConvertedImages) {
+  const auto mask = shown("/mask", 0, PJ::deserializeImage);
+  EXPECT_EQ(mask.encoding, "rgba8");
+  ASSERT_EQ(mask.data.size(), 24U);
+  const std::vector<uint8_t> pixels(mask.data.begin(), mask.data.end());
+  EXPECT_EQ(
+      std::vector<uint8_t>(pixels.begin(), pixels.begin() + 8), (std::vector<uint8_t>{0, 0, 0, 0, 10, 20, 30, 255}));
+  EXPECT_EQ(std::vector<uint8_t>(pixels.begin() + 12, pixels.begin() + 16), (std::vector<uint8_t>{1, 2, 3, 255}));
+  for (const char* topic : {"/red/nv12", "/red/yuy2"}) {
+    const auto image = shown(topic, 0, PJ::deserializeImage);
+    EXPECT_EQ(image.encoding, "rgb8");
+    ASSERT_EQ(image.data.size(), 24U) << topic;
+    for (size_t i = 0; i < 24; ++i) {
+      EXPECT_EQ(image.data[i], i % 3 == 0 ? 254 : 0) << topic;
+    }
+  }
+  if (std::string(GetParam()) != "0.23.4") {  // Rerun 0.23 has no EncodedDepthImage
+    EXPECT_EQ(shown("/png/gray16", 0, PJ::deserializeImage).encoding, "compressedDepth");
+    EXPECT_EQ(host.object_topics.count("/png/gray8"), 0U);
+    EXPECT_TRUE(host.reported("EncodedDepthImage of /png/gray8 is not shown"));
+  }
+}
+
+TEST_P(RerunOverlaysTest, DepthIsACloudInFrontOfTheCamera) {
+  const std::string topic = "/rig/camera/depth/cloud";
+  EXPECT_NE(host.object_topics[topic].type.find("kPointCloud"), std::string::npos);
+  const auto cloud = shown(topic, 0, PJ::deserializePointCloud);
+  EXPECT_EQ(cloud.frame_id, "/rig/camera");
+  EXPECT_EQ(cloud.timestamp_ns, 0);
+  ASSERT_EQ(cloud.width, 23U);
+  EXPECT_EQ(point(cloud, 14), (std::array<float, 3>{0, 0, 1}));
+  EXPECT_EQ(point(cloud, 15), (std::array<float, 3>{0.01F, 0, 1}));
+  // The camera changes, then the depth, then both are cleared.
+  EXPECT_EQ(steps(topic), (std::vector<int64_t>{0, 1, 2, 3}));
+  EXPECT_EQ(point(shown(topic, 1, PJ::deserializePointCloud), 15), (std::array<float, 3>{1, -0.01F, 0}));
+  EXPECT_EQ(point(shown(topic, 2, PJ::deserializePointCloud), 15), (std::array<float, 3>{2, -0.02F, 0}));
+  EXPECT_EQ(shown(topic, 3, PJ::deserializePointCloud).width, 0U);
+}
+
+TEST_P(RerunOverlaysTest, CloudHasClassColorsAndAPose) {
+  const auto cloud = shown("/cloud", 0, PJ::deserializePointCloud);
+  ASSERT_EQ(cloud.fields.size(), 6U);
+  EXPECT_EQ(point(cloud, 1), (std::array<float, 3>{14, 5, 6}));
+  EXPECT_EQ(cloud.data[12], 10);
+}
+
+TEST_P(RerunOverlaysTest, ClearRemovesWhatWasLogged) {
+  const auto boxes = [&](const std::string& topic, int64_t step) {
+    return shown(topic, step, PJ::deserializeSceneEntities).entities.at(0).lines.size();
+  };
+  // A clear of the parent that is not recursive does nothing to them; their own does.
+  EXPECT_EQ(steps("/cleared/own"), (std::vector<int64_t>{0, 1}));
+  EXPECT_EQ(boxes("/cleared/own", 0), 1U);
+  EXPECT_EQ(boxes("/cleared/own", 1), 0U);
+  EXPECT_EQ(steps("/cleared/below"), (std::vector<int64_t>{0, 2, 3}));
+  EXPECT_EQ(boxes("/cleared/below", 2), 0U);
+  EXPECT_EQ(boxes("/cleared/below", 3), 1U);
+  EXPECT_EQ(steps("/cleared/below/points"), (std::vector<int64_t>{0, 2}));
+  EXPECT_EQ(shown("/cleared/below/points", 0, PJ::deserializePointCloud).width, 1U);
+  EXPECT_EQ(shown("/cleared/below/points", 2, PJ::deserializePointCloud).width, 0U);
+  EXPECT_TRUE(annotations("/cleared/below/marks", 2).empty());
+  // Static positions stay; the color logged later goes.
+  EXPECT_EQ(shown("/cleared/kept", 0, PJ::deserializePointCloud).fields.size(), 4U);
+  const auto kept = shown("/cleared/kept", 2, PJ::deserializePointCloud);
+  EXPECT_EQ(kept.width, 1U);
+  EXPECT_EQ(kept.fields.size(), 3U);
+  // A static clear holds at all times.
+  EXPECT_EQ(host.object_topics.count("/gone/points"), 0U);
+}
+
+TEST_P(RerunOverlaysTest, ArchetypesNotShownAreCounted) {
+  EXPECT_TRUE(host.reported("GeoPoints is not shown (2 entities)"));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SdkVersions, RerunOverlaysTest, ::testing::Values("0.23.4", "0.28.2", "0.47.0"), [](const auto& test) {
       std::string name = test.param;
       std::replace(name.begin(), name.end(), '.', '_');
       return name;

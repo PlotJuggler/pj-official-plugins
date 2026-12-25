@@ -8,9 +8,14 @@ include(${CMAKE_CURRENT_LIST_DIR}/../cmake/EmbedManifest.cmake)
 
 # Everything but the plugin entry point, shared with the unit tests.
 add_library(rerun_loader_core STATIC
+  annotation_convert.cpp
   chunk.cpp
+  class_colors.cpp
+  cloud_convert.cpp
+  component_values.cpp
   object_convert.cpp
   recording_index.cpp
+  relations.cpp
   rrd_file.cpp
   scalar_fields.cpp
   scene_convert.cpp
@@ -44,7 +49,15 @@ pj_emit_plugin_manifest(rerun_source_plugin
   MANIFEST_FILE ${CMAKE_CURRENT_SOURCE_DIR}/manifest.json
 )
 
-add_executable(rerun_loader_test tests/recording_host.cpp tests/rrd_file_test.cpp tests/object_convert_test.cpp tests/scene_convert_test.cpp tests/rerun_source_test.cpp)
+add_executable(rerun_loader_test
+  tests/annotation_convert_test.cpp
+  tests/cloud_convert_test.cpp
+  tests/object_convert_test.cpp
+  tests/recording_host.cpp
+  tests/rerun_source_test.cpp
+  tests/rrd_file_test.cpp
+  tests/scene_convert_test.cpp
+)
 target_compile_options(rerun_loader_test PRIVATE ${PJ_WARNING_FLAGS})
 target_compile_definitions(rerun_loader_test PRIVATE
   RERUN_SOURCE_PLUGIN_PATH="$<TARGET_FILE:rerun_source_plugin>"

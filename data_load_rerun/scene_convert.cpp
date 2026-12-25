@@ -2,7 +2,6 @@
 #include "scene_convert.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstring>
 #include <utility>
@@ -17,7 +16,6 @@ using PJ::sdk::ColorRGBA;
 using PJ::sdk::Point3;
 using PJ::sdk::Vector3;
 
-constexpr ColorRGBA kDefaultColor{200, 200, 200, 255};
 /// rerun.components.FillMode
 constexpr uint8_t kSolid = 3;
 /// Rerun's default line width, in screen pixels.
@@ -26,278 +24,55 @@ constexpr double kDefaultLineWidth = 1.5;
 /// PlotJuggler accepts at most in one object.
 constexpr size_t kMaxBytes = size_t{512} << 20U;
 
-enum class ValueType { kFloat, kVec3, kVec4, kMat3, kIndices, kStrip, kAxisAngle, kU8, kU16, kU32, kBlob, kText };
-
-struct SceneComponent {
-  std::string_view name;
-  ValueType type;
-  SceneRole role = SceneRole::kSecondary;
-};
-
-constexpr SceneComponent kComponents[] = {
-    {"Boxes3D:half_sizes", ValueType::kVec3, SceneRole::kPrimary},
+constexpr ComponentSpec kComponents[] = {
+    {"Boxes3D:half_sizes", ValueType::kVec3, ComponentRole::kPrimary},
     {"Boxes3D:centers", ValueType::kVec3},
     {"Boxes3D:quaternions", ValueType::kVec4},
     {"Boxes3D:rotation_axis_angles", ValueType::kAxisAngle},
     {"Boxes3D:colors", ValueType::kU32},
     {"Boxes3D:fill_mode", ValueType::kU8},
     {"Boxes3D:class_ids", ValueType::kU16},
-    {"Ellipsoids3D:half_sizes", ValueType::kVec3, SceneRole::kPrimary},
+    {"Ellipsoids3D:half_sizes", ValueType::kVec3, ComponentRole::kPrimary},
     {"Ellipsoids3D:centers", ValueType::kVec3},
     {"Ellipsoids3D:quaternions", ValueType::kVec4},
     {"Ellipsoids3D:rotation_axis_angles", ValueType::kAxisAngle},
     {"Ellipsoids3D:colors", ValueType::kU32},
     {"Ellipsoids3D:class_ids", ValueType::kU16},
-    {"Cylinders3D:lengths", ValueType::kFloat, SceneRole::kPrimary},
+    {"Cylinders3D:lengths", ValueType::kFloat, ComponentRole::kPrimary},
     {"Cylinders3D:radii", ValueType::kFloat},
     {"Cylinders3D:centers", ValueType::kVec3},
     {"Cylinders3D:quaternions", ValueType::kVec4},
     {"Cylinders3D:rotation_axis_angles", ValueType::kAxisAngle},
     {"Cylinders3D:colors", ValueType::kU32},
     {"Cylinders3D:class_ids", ValueType::kU16},
-    {"Capsules3D:lengths", ValueType::kFloat, SceneRole::kPrimary},
+    {"Capsules3D:lengths", ValueType::kFloat, ComponentRole::kPrimary},
     {"Capsules3D:radii", ValueType::kFloat},
     {"Capsules3D:translations", ValueType::kVec3},
     {"Capsules3D:quaternions", ValueType::kVec4},
     {"Capsules3D:rotation_axis_angles", ValueType::kAxisAngle},
     {"Capsules3D:colors", ValueType::kU32},
     {"Capsules3D:class_ids", ValueType::kU16},
-    {"Arrows3D:vectors", ValueType::kVec3, SceneRole::kPrimary},
+    {"Arrows3D:vectors", ValueType::kVec3, ComponentRole::kPrimary},
     {"Arrows3D:origins", ValueType::kVec3},
     {"Arrows3D:radii", ValueType::kFloat},
     {"Arrows3D:colors", ValueType::kU32},
     {"Arrows3D:class_ids", ValueType::kU16},
-    {"LineStrips3D:strips", ValueType::kStrip, SceneRole::kPrimary},
+    {"LineStrips3D:strips", ValueType::kStrip3, ComponentRole::kPrimary},
     {"LineStrips3D:radii", ValueType::kFloat},
     {"LineStrips3D:colors", ValueType::kU32},
     {"LineStrips3D:class_ids", ValueType::kU16},
-    {"Mesh3D:vertex_positions", ValueType::kVec3, SceneRole::kPrimary},
+    {"Mesh3D:vertex_positions", ValueType::kVec3, ComponentRole::kPrimary},
     {"Mesh3D:triangle_indices", ValueType::kIndices},
     {"Mesh3D:vertex_colors", ValueType::kU32},
     {"Mesh3D:albedo_factor", ValueType::kU32},
-    {"Asset3D:blob", ValueType::kBlob, SceneRole::kPrimary},
+    {"Asset3D:blob", ValueType::kBlob, ComponentRole::kPrimary},
     {"Asset3D:media_type", ValueType::kText},
     {"Asset3D:albedo_factor", ValueType::kU32},
-    {"InstancePoses3D:translations", ValueType::kVec3, SceneRole::kPose},
-    {"InstancePoses3D:quaternions", ValueType::kVec4, SceneRole::kPose},
-    {"InstancePoses3D:rotation_axis_angles", ValueType::kAxisAngle, SceneRole::kPose},
-    {"InstancePoses3D:scales", ValueType::kVec3, SceneRole::kPose},
-    {"InstancePoses3D:mat3x3", ValueType::kMat3, SceneRole::kPose},
-};
-
-const SceneComponent* findComponent(std::string_view name) {
-  const auto* it =
-      std::find_if(std::begin(kComponents), std::end(kComponents), [&](const auto& c) { return c.name == name; });
-  return it == std::end(kComponents) ? nullptr : it;
-}
-
-bool isArrayOf(const arrow::DataType& type, int32_t size, arrow::Type::type item) {
-  if (type.id() != arrow::Type::FIXED_SIZE_LIST) {
-    return false;
-  }
-  const auto& list = static_cast<const arrow::FixedSizeListType&>(type);
-  return list.list_size() == size && list.value_type()->id() == item;
-}
-
-bool matches(ValueType expected, const arrow::DataType& type) {
-  switch (expected) {
-    case ValueType::kFloat:
-      return type.id() == arrow::Type::FLOAT;
-    case ValueType::kVec3:
-      return isArrayOf(type, 3, arrow::Type::FLOAT);
-    case ValueType::kVec4:
-      return isArrayOf(type, 4, arrow::Type::FLOAT);
-    case ValueType::kMat3:
-      return isArrayOf(type, 9, arrow::Type::FLOAT);
-    case ValueType::kIndices:
-      return isArrayOf(type, 3, arrow::Type::UINT32);
-    case ValueType::kStrip:
-      return type.id() == arrow::Type::LIST &&
-             isArrayOf(*static_cast<const arrow::ListType&>(type).value_type(), 3, arrow::Type::FLOAT);
-    case ValueType::kAxisAngle: {
-      if (type.id() != arrow::Type::STRUCT) {
-        return false;
-      }
-      const auto& record = static_cast<const arrow::StructType&>(type);
-      const auto axis = record.GetFieldByName("axis");
-      const auto angle = record.GetFieldByName("angle");
-      return axis && angle && isArrayOf(*axis->type(), 3, arrow::Type::FLOAT) &&
-             angle->type()->id() == arrow::Type::FLOAT;
-    }
-    case ValueType::kU8:
-      return type.id() == arrow::Type::UINT8;
-    case ValueType::kU16:
-      return type.id() == arrow::Type::UINT16;
-    case ValueType::kU32:
-      return type.id() == arrow::Type::UINT32;
-    case ValueType::kBlob:
-      return type.id() == arrow::Type::LIST || type.id() == arrow::Type::LARGE_LIST ||
-             type.id() == arrow::Type::BINARY || type.id() == arrow::Type::LARGE_BINARY;
-    case ValueType::kText:
-      return type.id() == arrow::Type::STRING;
-  }
-  return false;
-}
-
-/// `count` values of N numbers each, inside an Arrow array.
-template <typename ArrowType, size_t N>
-struct Values {
-  using Number = typename ArrowType::c_type;
-  const Number* data = nullptr;
-  int64_t count = 0;
-
-  /// The value of an instance. Past the end the last one repeats, as in Rerun; nullptr when there is none.
-  [[nodiscard]] const Number* at(int64_t instance) const {
-    return count == 0 ? nullptr : data + std::min(instance, count - 1) * static_cast<int64_t>(N);
-  }
-  [[nodiscard]] std::optional<std::array<double, N>> numbers(int64_t instance) const {
-    const Number* value = at(instance);
-    if (value == nullptr) {
-      return std::nullopt;
-    }
-    std::array<double, N> out{};
-    std::copy_n(value, N, out.begin());
-    return out;
-  }
-  [[nodiscard]] std::optional<Vector3> vector(int64_t instance) const {
-    const Number* v = at(instance);
-    return v == nullptr ? std::nullopt : std::optional(Vector3{v[0], v[1], v[2]});
-  }
-};
-
-/// `count` values from position `first` of an array; none when its type is another.
-template <typename ArrowType, size_t N>
-Values<ArrowType, N> valuesOf(const arrow::Array* array, int64_t first, int64_t count) {
-  if (array == nullptr || count <= 0) {
-    return {};
-  }
-  if constexpr (N > 1) {
-    if (!isArrayOf(*array->type(), static_cast<int32_t>(N), ArrowType::type_id)) {
-      return {};
-    }
-    const auto& lists = static_cast<const arrow::FixedSizeListArray&>(*array);
-    first = (first + lists.offset()) * static_cast<int64_t>(N);
-    array = lists.values().get();
-  }
-  if (array->type_id() != ArrowType::type_id) {
-    return {};
-  }
-  return {static_cast<const arrow::NumericArray<ArrowType>&>(*array).raw_values() + first, count};
-}
-
-using Floats = Values<arrow::FloatType, 1>;
-using Vec3s = Values<arrow::FloatType, 3>;
-using Vec4s = Values<arrow::FloatType, 4>;
-
-/// The instances of one component in one row of the file.
-struct Instances {
-  const arrow::Array* array = nullptr;
-  int64_t first = 0;
-  int64_t count = 0;
-};
-
-Instances instancesOf(const ComponentRow& at) {
-  const int64_t count = at.column == nullptr ? 0 : at.column->count(at.row);
-  return count == 0 ? Instances{}
-                    : Instances{at.column->data->values().get(), at.column->data->value_offset(at.row), count};
-}
-
-/// The components of one archetype.
-class Archetype {
- public:
-  Archetype(const ComponentRows& rows, std::string_view name) : rows_(rows), prefix_(std::string(name) + ":") {}
-
-  [[nodiscard]] ComponentRow row(std::string_view field) const {
-    const auto it = rows_.find(prefix_ + std::string(field));
-    return it == rows_.end() ? ComponentRow{} : it->second;
-  }
-  [[nodiscard]] Instances instances(std::string_view field) const {
-    return instancesOf(row(field));
-  }
-  template <typename ArrowType, size_t N = 1>
-  [[nodiscard]] Values<ArrowType, N> values(std::string_view field) const {
-    const Instances found = instances(field);
-    return valuesOf<ArrowType, N>(found.array, found.first, found.count);
-  }
-
- private:
-  const ComponentRows& rows_;
-  std::string prefix_;
-};
-
-/// The transforms given by the components of an archetype, one per instance.
-class Transforms {
- public:
-  Transforms(const Archetype& from, std::string_view translations)
-      : translations_(from.values<arrow::FloatType, 3>(translations)),
-        quaternions_(from.values<arrow::FloatType, 4>("quaternions")),
-        scales_(from.values<arrow::FloatType, 3>("scales")),
-        matrices_(from.values<arrow::FloatType, 9>("mat3x3")) {
-    const Instances rotations = from.instances("rotation_axis_angles");
-    if (rotations.array != nullptr && matches(ValueType::kAxisAngle, *rotations.array->type())) {
-      const auto& record = static_cast<const arrow::StructArray&>(*rotations.array);
-      axes_ = valuesOf<arrow::FloatType, 3>(record.GetFieldByName("axis").get(), rotations.first, rotations.count);
-      angles_ = valuesOf<arrow::FloatType, 1>(record.GetFieldByName("angle").get(), rotations.first, rotations.count);
-    }
-  }
-
-  [[nodiscard]] int64_t count() const {
-    return std::max({translations_.count, quaternions_.count, axes_.count, scales_.count, matrices_.count});
-  }
-
-  /// nullopt when its rotation is invalid.
-  [[nodiscard]] std::optional<Affine> at(int64_t instance) const {
-    std::optional<std::array<double, 4>> axis_angle;
-    if (const float* axis = axes_.at(instance)) {
-      axis_angle = {axis[0], axis[1], axis[2], *angles_.at(instance)};
-    }
-    const auto linear = composeLinear(
-        axis_angle, quaternions_.numbers(instance), scales_.numbers(instance), matrices_.numbers(instance));
-    if (!linear) {
-      return std::nullopt;
-    }
-    return Affine{*linear, translations_.vector(instance).value_or(Vector3{})};
-  }
-
- private:
-  Vec3s translations_;
-  Vec4s quaternions_;
-  Vec3s axes_;
-  Floats angles_;
-  Vec3s scales_;
-  Values<arrow::FloatType, 9> matrices_;
-};
-
-/// Rerun stores 0xRRGGBBAA.
-ColorRGBA toColor(uint32_t rgba) {
-  return {
-      static_cast<uint8_t>(rgba >> 24U), static_cast<uint8_t>(rgba >> 16U), static_cast<uint8_t>(rgba >> 8U),
-      static_cast<uint8_t>(rgba)};
-}
-
-class Colors {
- public:
-  Colors(const Archetype& from, const ClassTable& classes)
-      : colors_(from.values<arrow::UInt32Type>("colors")),
-        class_ids_(from.values<arrow::UInt16Type>("class_ids")),
-        classes_(classes) {}
-
-  [[nodiscard]] ColorRGBA at(int64_t instance) const {
-    if (const uint32_t* color = colors_.at(instance)) {
-      return toColor(*color);
-    }
-    if (const uint16_t* id = class_ids_.at(instance)) {
-      if (const auto it = classes_.find(*id); it != classes_.end() && it->second.color) {
-        return *it->second.color;
-      }
-    }
-    return kDefaultColor;
-  }
-
- private:
-  Values<arrow::UInt32Type, 1> colors_;
-  Values<arrow::UInt16Type, 1> class_ids_;
-  const ClassTable& classes_;
+    {"InstancePoses3D:translations", ValueType::kVec3, ComponentRole::kPose},
+    {"InstancePoses3D:quaternions", ValueType::kVec4, ComponentRole::kPose},
+    {"InstancePoses3D:rotation_axis_angles", ValueType::kAxisAngle, ComponentRole::kPose},
+    {"InstancePoses3D:scales", ValueType::kVec3, ComponentRole::kPose},
+    {"InstancePoses3D:mat3x3", ValueType::kMat3, ComponentRole::kPose},
 };
 
 Point3 toPoint(const Vector3& v) {
@@ -386,13 +161,13 @@ class SceneBuilder {
       return;
     }
     const Transforms own(from, centers);
-    const Colors colors(from, classes_);
+    const InstanceStyle style(from, classes_);
     for (int64_t i = 0; i < std::max(shapes, poseCount()); ++i) {
       const int64_t shape = std::min(i, shapes - 1);
       const auto pose = poses_.at(i);
       const auto local = own.at(shape);
       if (pose && local) {
-        draw(shape, multiply(*pose, *local), colors.at(i));
+        draw(shape, multiply(*pose, *local), style.color(i));
       }
     }
   }
@@ -497,7 +272,7 @@ class SceneBuilder {
     const auto vectors = arrows.values<arrow::FloatType, 3>("vectors");
     const auto origins = arrows.values<arrow::FloatType, 3>("origins");
     const auto radii = arrows.values<arrow::FloatType>("radii");
-    const Colors colors(arrows, classes_);
+    const InstanceStyle style(arrows, classes_);
     const auto pose = poses_.at(0);
     for (int64_t i = 0; pose && i < vectors.count; ++i) {
       const Vector3 logged = *vectors.vector(i);
@@ -516,35 +291,30 @@ class SceneBuilder {
       arrow.head_diameter = 2 * arrow.shaft_diameter;
       arrow.head_length = std::min(2 * arrow.head_diameter, length / 2);
       arrow.shaft_length = length - arrow.head_length;
-      arrow.color = colors.at(i);
+      arrow.color = style.color(i);
       out_.arrows.push_back(arrow);
     }
   }
 
   void addLineStrips() {
     const Archetype lines(rows_, "LineStrips3D");
-    const Instances strips = lines.instances("strips");
-    if (strips.array == nullptr || !matches(ValueType::kStrip, *strips.array->type())) {
+    const auto radii = lines.values<arrow::FloatType>("radii");
+    const InstanceStyle style(lines, classes_);
+    const auto pose = poses_.at(0);
+    if (!pose) {
       return;
     }
-    const auto& lists = static_cast<const arrow::ListArray&>(*strips.array);
-    const auto radii = lines.values<arrow::FloatType>("radii");
-    const Colors colors(lines, classes_);
-    const auto pose = poses_.at(0);
-    for (int64_t i = 0; pose && i < strips.count; ++i) {
-      const int64_t at = strips.first + i;
-      const auto points =
-          valuesOf<arrow::FloatType, 3>(lists.values().get(), lists.value_offset(at), lists.value_length(at));
+    lines.instances("strips").forEachStrip<3>([&](int64_t i, const auto& points) {
       PJ::sdk::LinePrimitive line;
       line.type = PJ::sdk::LineType::kLineStrip;
       setThickness(line, radii.at(i));
-      line.color = colors.at(i);
+      line.color = style.color(i);
       line.points = transformed(points, *pose);
       out_.lines.push_back(std::move(line));
-    }
+    });
   }
 
-  static std::vector<Point3> transformed(const Vec3s& points, const Affine& by) {
+  static std::vector<Point3> transformed(const Values<arrow::FloatType, 3>& points, const Affine& by) {
     std::vector<Point3> out;
     out.reserve(static_cast<size_t>(points.count));
     for (int64_t i = 0; i < points.count; ++i) {
@@ -629,58 +399,9 @@ class SceneBuilder {
 
 }  // namespace
 
-ClassTable readAnnotationContext(const ComponentColumn* column, int64_t row) {
-  const Instances context = instancesOf({column, row});
-  if (context.array == nullptr || context.array->type_id() != arrow::Type::LIST ||
-      context.array->IsNull(context.first)) {
-    return {};
-  }
-  const auto& lists = static_cast<const arrow::ListArray&>(*context.array);
-  // list<struct<class_id, class_description: struct<info: struct<id, label, color>, ...>>>
-  const auto field = [](const arrow::Array* array, const char* name, arrow::Type::type type) {
-    std::shared_ptr<arrow::Array> found;
-    if (array != nullptr && array->type_id() == arrow::Type::STRUCT) {
-      found = static_cast<const arrow::StructArray&>(*array).GetFieldByName(name);
-    }
-    return found != nullptr && found->type_id() == type ? found : nullptr;
-  };
-  const auto ids = field(lists.values().get(), "class_id", arrow::Type::UINT16);
-  const auto description = field(lists.values().get(), "class_description", arrow::Type::STRUCT);
-  const auto info = field(description.get(), "info", arrow::Type::STRUCT);
-  const auto labels = field(info.get(), "label", arrow::Type::STRING);
-  const auto colors = field(info.get(), "color", arrow::Type::UINT32);
-  if (ids == nullptr) {
-    return {};
-  }
-  ClassTable classes;
-  const int64_t first = lists.value_offset(context.first);
-  for (int64_t i = first; i < first + lists.value_length(context.first); ++i) {
-    ClassInfo& entry = classes[static_cast<const arrow::UInt16Array&>(*ids).Value(i)];
-    if (labels != nullptr && !labels->IsNull(i)) {
-      entry.label = static_cast<const arrow::StringArray&>(*labels).GetString(i);
-    }
-    if (colors != nullptr && !colors->IsNull(i)) {
-      entry.color = toColor(static_cast<const arrow::UInt32Array&>(*colors).Value(i));
-    }
-  }
-  return classes;
-}
-
-bool isSceneArchetype(std::string_view component) {
-  const std::string_view prefix = component.substr(0, component.find(':') + 1);
-  return !prefix.empty() && std::any_of(std::begin(kComponents), std::end(kComponents), [&](const auto& c) {
-    return c.name.substr(0, prefix.size()) == prefix;
-  });
-}
-
-SceneRole sceneRole(std::string_view component) {
-  const SceneComponent* known = findComponent(component);
-  return known == nullptr ? SceneRole::kNone : known->role;
-}
-
-bool isReadable(const ComponentColumn& column) {
-  const SceneComponent* known = findComponent(column.name);
-  return known != nullptr && matches(known->type, *column.data->value_type());
+const ComponentTable& sceneComponents() {
+  static constexpr ComponentTable kTable{kComponents};
+  return kTable;
 }
 
 PJ::sdk::SceneEntities makeSceneEntities(

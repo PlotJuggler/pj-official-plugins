@@ -30,6 +30,7 @@ struct ChunkInfo {
   ChunkRef ref;
   uint64_t rows = 0;
   bool is_static = false;
+  bool is_shared = false;  ///< Holds components that other entities depend on: see Relations.
   std::map<std::string, std::pair<int64_t, int64_t>> time_ranges;  ///< Per timeline, raw values.
 };
 

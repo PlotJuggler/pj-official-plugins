@@ -10,18 +10,26 @@ Each entity is a topic named after its path. With several recordings in one file
 |---|---|
 | `Scalars` | Series `scalars`, or `scalars[0]`, `scalars[1]`, ...; the names given by a static `SeriesLines` / `SeriesPoints` replace them |
 | `Transform3D` | Series such as `Transform3D/translation/x`, and a transform for the 3D scene |
-| `Points3D` | Point cloud with colors |
-| `Image`, `EncodedImage` | Image: 8-bit L/RGB/RGBA/BGR/BGRA, 16-bit L, 8-bit Bayer, JPEG, PNG |
-| `DepthImage` | Depth image, in meters or millimeters |
+| `Points3D` | Point cloud with colors, and the fields `radius` and `class_id` when logged; placed by the first of its `InstancePoses3D` |
+| `Image`, `EncodedImage` | Image: 8-bit L/RGB/RGBA/BGR/BGRA, 16-bit L, 8-bit Bayer, NV12 and YUY2 (as RGB), JPEG, PNG |
+| `SegmentationImage` | Image with the color of each class; class 0 is transparent unless it has a color |
+| `DepthImage` | Depth image, in meters or millimeters. With a `Pinhole` on its entity or above it, also a point cloud, in the topic of the depth image followed by `/cloud` |
+| `EncodedDepthImage` | Depth image: 16-bit gray PNG in millimeters |
+| `Boxes2D`, `Points2D`, `LineStrips2D`, `Arrows2D` | Annotations to lay over an image, all those of an entity in one topic, with their labels |
 | `Boxes3D`, `Ellipsoids3D`, `Cylinders3D`, `Capsules3D`, `Arrows3D`, `LineStrips3D`, `Mesh3D`, `Asset3D` | Shapes in the 3D scene, all those of an entity in one topic, placed by its `InstancePoses3D` |
 | `VideoStream` | Video: H.264, H.265, AV1 |
 | `TextLog` | Log |
+| `Clear` | An object with nothing in it, for the clouds, shapes and annotations it applies to |
 | Other archetypes and custom components | Series for the numbers, booleans and strings they contain, one per instance |
 
-Images, depth images, clouds, shapes and video samples are read from the file when shown, so the file must stay in place.
+Images, clouds, shapes, annotations and video samples are read from the file when shown, so the file must stay in place.
 
-A shape without a color has that of its class in the nearest `AnnotationContext`, on its entity or above it, or light gray
-when the context gives none. A context that changes over time is used with its last value.
+A shape or point without a color has that of its keypoint or class in the nearest `AnnotationContext`, on its entity or
+above it. When the context gives none, the color is derived from the id; it is not the one Rerun picks. A context that
+changes over time is used with its last value. 2D shapes also take their labels from it.
+
+Annotations name the image they belong to: that of their entity or of the nearest one above, or the only image below the
+nearest `Pinhole`. When that is not clear they name none; they can be laid over any image by hand either way.
 
 A component with more values per row than the limit set in the dialog (100) is not plotted.
 
@@ -44,29 +52,36 @@ an identity, in the topic `/_entity_tree`.
 With several recordings in one file, each has its own tree: frames start with the recording id, as `run1/robot/lidar` or,
 for a named frame, `run1:map`.
 
+The cloud of a depth image is in the frame of the entity with the `Pinhole`, along the axes of its `camera_xyz`.
+
 Clouds and shapes carry no timestamp of their own, so that PlotJuggler places them, as Rerun does, with the transforms
 at the time cursor.
 
 ## Limits
 
 - Rerun versions before 0.23 used an incompatible format: such files are refused.
-- Not shown in the scenes, with a warning: the 2D shapes (`Points2D`, `Boxes2D`, `Ellipses2D`, `LineStrips2D`,
-  `Arrows2D`), `SegmentationImage`, `EncodedDepthImage`, `Tensor`, `TextDocument`, `BarChart`, graphs, geographic points
-  and lines, `GridMap`, `VoxelGridMap`, `Volume3D`, `GaussianSplats3D`, `AssetVideo`, `AssetAudio`, chroma-subsampled
-  images (NV12, YUY2, ...), VP8/VP9 video.
-- Boxes are wireframes unless their fill mode is solid, as in Rerun; the other solids are always filled. Labels, mesh
-  textures and normals are not shown, nor is an automatic color per class. Vertex colors replace the albedo factor of a
-  mesh.
-- `InstancePoses3D` applies to the shapes above, not to clouds. One that shears a solid or an asset loses the shear.
+- Not shown, with a warning: `Ellipses2D`, `Tensor`, `TextDocument`, `BarChart`, graphs, geographic points and lines,
+  `GridMap`, `VoxelGridMap`, `Volume3D`, `GaussianSplats3D`, `AssetVideo`, `AssetAudio`, other chroma-subsampled images
+  (I420, ...), encoded depth images that are not PNGs in millimeters, VP8/VP9 video.
+- Annotations are measured in image pixels: a radius that Rerun takes in screen points is used as pixels. The lines that
+  an `AnnotationContext` draws between keypoints are not shown, nor is the draw order.
+- PlotJuggler shows one image at a time: a segmentation image takes the place of the image below it. Its `opacity` is
+  ignored.
+- NV12 and YUY2 are converted with BT.601.
+- Boxes are wireframes unless their fill mode is solid, as in Rerun; the other solids are always filled. Their
+  labels are not shown, nor are mesh textures and normals. Vertex colors replace the albedo factor of a mesh.
+- An `InstancePoses3D` that shears a solid or an asset loses the shear.
 - An entity whose instance poses repeat a mesh or asset beyond 512 MB is cut there; PlotJuggler does not draw objects of
   that size.
 - PlotJuggler's transforms have no scale: a `Transform3D` that scales keeps its rotation and translation.
-- Depth images show in the 2D view, not as clouds in the 3D one. `Pinhole` is only plotted.
-- `Clear` is ignored.
+- `Pinhole` is plotted and places the clouds of depth images; the camera itself is not drawn. These clouds have no color,
+  and those of an `EncodedDepthImage` are not made. The frames that a `Pinhole` names are not used, with a warning.
+- `Clear` has no effect on images, video and transforms: the last one stays, as PlotJuggler has no empty form for them.
 - Chunks of an entity that overlap in time are held in memory together up to 256 MB; larger groups are decoded
   repeatedly, and the import is slower when more than four of them interleave.
 
 ## Test data
 
 `test_data/generate.py` writes the recordings used by the tests. To cover another Rerun version, run it with that SDK and
-add the file to `RerunSceneTest`; the shapes have their own recording, for `RerunShapesTest`.
+add the file to `RerunSceneTest`; the 3D shapes have their own recording, for `RerunShapesTest`, and so do
+2D shapes, segmentation, depth clouds and `Clear`, for `RerunOverlaysTest`.

@@ -4,13 +4,13 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
-#include <deque>
 #include <map>
-#include <memory>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "logged.hpp"
 
 namespace pj_rerun {
 namespace {
@@ -21,71 +21,13 @@ using PJ::sdk::SceneEntity;
 
 const float kHalf = std::sqrt(0.5F);
 
-/// The components of an entity, each in a row of its own.
-class Logged {
+class LoggedScene : public Logged<LoggedScene> {
  public:
-  /// Instances of `size` numbers each; plain numbers when it is 1.
-  template <typename Builder = arrow::FloatBuilder>
-  Logged& add(const std::string& name, int32_t size, const std::vector<typename Builder::value_type>& numbers) {
-    auto items = std::make_shared<Builder>();
-    std::shared_ptr<arrow::ArrayBuilder> instances = items;
-    if (size > 1) {
-      instances = std::make_shared<arrow::FixedSizeListBuilder>(arrow::default_memory_pool(), items, size);
-    }
-    arrow::ListBuilder rows(arrow::default_memory_pool(), instances);
-    EXPECT_TRUE(rows.Append().ok());
-    for (size_t i = 0; i < numbers.size(); ++i) {
-      if (size > 1 && i % static_cast<size_t>(size) == 0) {
-        EXPECT_TRUE(static_cast<arrow::FixedSizeListBuilder&>(*instances).Append().ok());
-      }
-      EXPECT_TRUE(items->Append(numbers[i]).ok());
-    }
-    return add(name, rows);
-  }
-
-  Logged& addStrips(const std::string& name, const std::vector<std::vector<float>>& strips) {
-    auto items = std::make_shared<arrow::FloatBuilder>();
-    auto points = std::make_shared<arrow::FixedSizeListBuilder>(arrow::default_memory_pool(), items, 3);
-    auto instances = std::make_shared<arrow::ListBuilder>(arrow::default_memory_pool(), points);
-    arrow::ListBuilder rows(arrow::default_memory_pool(), instances);
-    EXPECT_TRUE(rows.Append().ok());
-    for (const auto& strip : strips) {
-      EXPECT_TRUE(instances->Append().ok());
-      for (size_t i = 0; i < strip.size(); ++i) {
-        EXPECT_TRUE(i % 3 != 0 || points->Append().ok());
-        EXPECT_TRUE(items->Append(strip[i]).ok());
-      }
-    }
-    return add(name, rows);
-  }
-
-  Logged& addBlob(const std::string& name, const std::string& bytes) {
-    auto items = std::make_shared<arrow::UInt8Builder>();
-    auto instances = std::make_shared<arrow::ListBuilder>(arrow::default_memory_pool(), items);
-    arrow::ListBuilder rows(arrow::default_memory_pool(), instances);
-    EXPECT_TRUE(rows.Append().ok());
-    EXPECT_TRUE(instances->Append().ok());
-    for (const char byte : bytes) {
-      EXPECT_TRUE(items->Append(static_cast<uint8_t>(byte)).ok());
-    }
-    return add(name, rows);
-  }
-
   [[nodiscard]] SceneEntity scene(const ClassTable& classes = {}) const {
-    auto out = makeSceneEntities(rows_, classes, "/id", "frame");
+    auto out = makeSceneEntities(rows(), classes, "/id", "frame");
     EXPECT_EQ(out.entities.size(), 1U);
     return out.entities.at(0);
   }
-
- private:
-  Logged& add(const std::string& name, arrow::ListBuilder& rows) {
-    columns_.push_back({name, "", std::static_pointer_cast<arrow::ListArray>(rows.Finish().ValueOrDie())});
-    rows_[name] = {&columns_.back(), 0};
-    return *this;
-  }
-
-  std::deque<ComponentColumn> columns_;
-  ComponentRows rows_;
 };
 
 template <typename T>
@@ -101,7 +43,7 @@ PJ::sdk::Vector3 xAxis(const PJ::sdk::Quaternion& q) {
 }
 
 TEST(SceneConvertTest, EntityFollowsItsFrame) {
-  const auto entity = Logged().scene();
+  const auto entity = LoggedScene().scene();
   EXPECT_EQ(entity.id, "/id");
   EXPECT_EQ(entity.frame_id, "frame");
   EXPECT_TRUE(entity.frame_locked);
@@ -109,7 +51,7 @@ TEST(SceneConvertTest, EntityFollowsItsFrame) {
 }
 
 TEST(SceneConvertTest, BoxesAreWireframesByDefault) {
-  const auto entity = Logged()
+  const auto entity = LoggedScene()
                           .add("Boxes3D:half_sizes", 3, {1, 2, 3, 1, 1, 1})
                           .add("Boxes3D:centers", 3, {10, 0, 0})
                           .add("Boxes3D:quaternions", 4, {0, 0, kHalf, kHalf})
@@ -138,7 +80,7 @@ TEST(SceneConvertTest, BoxesAreWireframesByDefault) {
 }
 
 TEST(SceneConvertTest, SolidBoxesAreCubes) {
-  const auto entity = Logged()
+  const auto entity = LoggedScene()
                           .add("Boxes3D:half_sizes", 3, {1, 2, 3, 4, 5, 6})
                           .add("Boxes3D:centers", 3, {1, 1, 1})
                           .add<arrow::UInt32Builder>("Boxes3D:colors", 1, {0x01020304, 0x05060708, 0x09090909})
@@ -152,7 +94,7 @@ TEST(SceneConvertTest, SolidBoxesAreCubes) {
 }
 
 TEST(SceneConvertTest, RoundShapes) {
-  const auto entity = Logged()
+  const auto entity = LoggedScene()
                           .add("Ellipsoids3D:half_sizes", 3, {1, 2, 3})
                           .add("Cylinders3D:lengths", 1, {4})
                           .add("Cylinders3D:radii", 1, {0.5})
@@ -175,7 +117,7 @@ TEST(SceneConvertTest, RoundShapes) {
 }
 
 TEST(SceneConvertTest, ArrowsPointAlongTheirVector) {
-  const auto entity = Logged()
+  const auto entity = LoggedScene()
                           .add("Arrows3D:vectors", 3, {2, 0, 0, -2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, -1})
                           .add("Arrows3D:origins", 3, {0, 0, 0, 1, 1, 1})
                           .add("Arrows3D:radii", 1, {0.05F, -2})
@@ -192,7 +134,7 @@ TEST(SceneConvertTest, ArrowsPointAlongTheirVector) {
 }
 
 TEST(SceneConvertTest, LineStrips) {
-  const auto entity = Logged()
+  const auto entity = LoggedScene()
                           .addStrips("LineStrips3D:strips", {{0, 0, 0, 1, 0, 0, 1, 1, 0}, {}, {5, 5, 5, 6, 6, 6}})
                           .add("LineStrips3D:radii", 1, {0.1F, -2})
                           .scene();
@@ -206,7 +148,7 @@ TEST(SceneConvertTest, LineStrips) {
 }
 
 TEST(SceneConvertTest, MeshDropsTrianglesWithoutTheirVertices) {
-  Logged logged;
+  LoggedScene logged;
   logged.add("Mesh3D:vertex_positions", 3, {0, 0, 0, 1, 0, 0, 0, 1, 0})
       .add<arrow::UInt32Builder>("Mesh3D:triangle_indices", 3, {0, 1, 2, 0, 1, 3, 0xFFFFFFFF, 0, 1})
       .add<arrow::UInt32Builder>("Mesh3D:albedo_factor", 1, {0x01020304});
@@ -228,7 +170,7 @@ TEST(SceneConvertTest, MeshDropsTrianglesWithoutTheirVertices) {
 
 TEST(SceneConvertTest, AssetTypeIsReadFromTheBytes) {
   const auto typeOf = [](const std::string& bytes) {
-    const auto entity = Logged().addBlob("Asset3D:blob", bytes).scene();
+    const auto entity = LoggedScene().addBlob("Asset3D:blob", bytes).scene();
     return entity.models.size() == 1 ? entity.models[0].media_type : "none";
   };
   EXPECT_EQ(typeOf("glTF\x02"), "model/gltf-binary");
@@ -240,7 +182,7 @@ TEST(SceneConvertTest, AssetTypeIsReadFromTheBytes) {
 }
 
 TEST(SceneConvertTest, EachInstancePoseDrawsTheMeshOrAsset) {
-  const auto entity = Logged()
+  const auto entity = LoggedScene()
                           .add("Mesh3D:vertex_positions", 3, {1, 0, 0, 0, 1, 0, 0, 0, 1})
                           .addBlob("Asset3D:blob", "glTF")
                           .add("InstancePoses3D:translations", 3, {0, 0, 1, 0, 0, 2})
@@ -259,7 +201,7 @@ TEST(SceneConvertTest, EachInstancePoseDrawsTheMeshOrAsset) {
 }
 
 TEST(SceneConvertTest, SolidsPairWithInstancePoses) {
-  Logged logged;
+  LoggedScene logged;
   logged.add("Ellipsoids3D:half_sizes", 3, {1, 1, 1, 2, 2, 2})
       .add("Ellipsoids3D:centers", 3, {1, 0, 0})
       .add("InstancePoses3D:translations", 3, {0, 0, 1, 0, 0, 2, 0, 0, 3})
@@ -277,20 +219,20 @@ TEST(SceneConvertTest, SolidsPairWithInstancePoses) {
 
 TEST(SceneConvertTest, ClassColorsApplyWithoutAnOwnColor) {
   const ClassTable classes = {{7, {ColorRGBA{10, 20, 30, 255}, "car"}}, {8, {std::nullopt, "unknown"}}};
-  Logged logged;
+  LoggedScene logged;
   logged.add("Ellipsoids3D:half_sizes", 3, {1, 1, 1, 1, 1, 1, 1, 1, 1})
       .add<arrow::UInt16Builder>("Ellipsoids3D:class_ids", 1, {7, 8, 9});
   const auto entity = logged.scene(classes);
   ASSERT_EQ(entity.spheres.size(), 3U);
   EXPECT_EQ(entity.spheres[0].color, (ColorRGBA{10, 20, 30, 255}));
-  EXPECT_NE(entity.spheres[1].color, entity.spheres[0].color);
-  EXPECT_EQ(entity.spheres[1].color, entity.spheres[2].color);
+  EXPECT_EQ(entity.spheres[1].color, automaticColor(8));
+  EXPECT_EQ(entity.spheres[2].color, automaticColor(9));
   logged.add<arrow::UInt32Builder>("Ellipsoids3D:colors", 1, {0x01020304});
   EXPECT_EQ(logged.scene(classes).spheres[0].color, (ColorRGBA{1, 2, 3, 4}));
 }
 
 TEST(SceneConvertTest, OtherTypesAreIgnored) {
-  Logged logged;
+  LoggedScene logged;
   logged.add("Boxes3D:half_sizes", 2, {1, 2})
       .add("Ellipsoids3D:half_sizes", 1, {1, 2, 3})
       .add("LineStrips3D:strips", 3, {1, 2, 3})

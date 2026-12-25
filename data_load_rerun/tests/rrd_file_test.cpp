@@ -9,6 +9,8 @@
 #include <iterator>
 #include <memory>
 #include <numeric>
+#include <pj_base/builtin/image_annotations_codec.hpp>
+#include <pj_base/builtin/point_cloud_codec.hpp>
 #include <pj_base/builtin/scene_entities_codec.hpp>
 #include <random>
 #include <string>
@@ -16,8 +18,11 @@
 #include <tuple>
 #include <vector>
 
+#include "annotation_convert.hpp"
+#include "cloud_convert.hpp"
 #include "object_convert.hpp"
 #include "recording_index.hpp"
+#include "relations.hpp"
 #include "scene_convert.hpp"
 
 namespace pj_rerun {
@@ -111,7 +116,7 @@ size_t convertRow(const RowView& view) {
   const auto pixels = readBlob(chunk.component("Image:buffer"), view.row);
   const auto format = readImageFormat(chunk.component("Image:format"), view.row);
   if (pixels && format) {
-    converted += makeImage(*format, *pixels) ? 1 : 0;
+    converted += makeImage(*format, *pixels, storage) ? 1 : 0;
   }
   const auto depth = readBlob(chunk.component("DepthImage:buffer"), view.row);
   const auto depth_format = readImageFormat(chunk.component("DepthImage:format"), view.row);
@@ -119,16 +124,34 @@ size_t convertRow(const RowView& view) {
     const auto meter = readNumber(chunk.component("DepthImage:meter"), view.row);
     converted += makeDepthImage(*depth_format, meter, *depth, storage) ? 1 : 0;
   }
-  const auto cloud = makePointCloud(
-      chunk.component("Points3D:positions"), view.row, chunk.component("Points3D:colors"), view.row, storage);
   ComponentRows rows;
   for (const auto& component : chunk.components) {
     rows[component.name] = {&component, view.row};
   }
   const auto classes = readAnnotationContext(chunk.component("AnnotationContext:context"), view.row);
   const auto shapes = makeSceneEntities(rows, classes, "id", "frame");
-  converted += classes.size() + (PJ::serializeSceneEntities(shapes).empty() ? 0 : 1);
-  return converted + (cloud ? 1 : 0);
+  const auto annotations = makeImageAnnotations(rows, classes, "image", view.time);
+  converted += classes.size() + (PJ::serializeSceneEntities(shapes).empty() ? 0 : 1) +
+               (PJ::serializeImageAnnotations(annotations).empty() ? 0 : 1);
+  if (const auto cloud = makePointCloud(rows, classes, storage)) {
+    converted += PJ::serializePointCloud(*cloud).empty() ? 0 : 1;
+  }
+  const auto pinhole = readPinhole(chunk, view.row);
+  converted += pinhole ? 1 : 0;
+  if (depth && depth_format) {
+    // Cameras are logged on other entities.
+    const Pinhole camera = pinhole.value_or(Pinhole{.focal_length = {100, 110}, .principal_point = {3, 2}});
+    converted += makeDepthCloud(*depth_format, std::nullopt, *depth, camera, storage) ? 1 : 0;
+  }
+  const auto ids = readBlob(chunk.component("SegmentationImage:buffer"), view.row);
+  const auto ids_format = readImageFormat(chunk.component("SegmentationImage:format"), view.row);
+  if (ids && ids_format) {
+    converted += makeSegmentationImage(*ids_format, classes, *ids, storage) ? 1 : 0;
+  }
+  if (const auto png = readBlob(chunk.component("EncodedDepthImage:blob"), view.row)) {
+    converted += makeEncodedDepthImage(std::nullopt, *png) ? 1 : 0;
+  }
+  return converted;
 }
 
 TEST(RrdFileTest, IntactFileHasNoDamage) {
@@ -293,7 +316,7 @@ TEST(RrdFileTest, CorruptedFilesDoNotCrash) {
   std::mt19937 random(1);
   size_t temporal_rows = 0;
   size_t converted = 0;
-  for (const char* name : {"scene_0.23.4.rrd", "scene_0.47.0.rrd", "shapes_0.47.0.rrd"}) {
+  for (const char* name : {"scene_0.23.4.rrd", "scene_0.47.0.rrd", "shapes_0.47.0.rrd", "overlays_0.47.0.rrd"}) {
     const std::string intact = readAll(name);
     for (int round = 0; round < 60; ++round) {
       std::string content = intact;
@@ -307,7 +330,9 @@ TEST(RrdFileTest, CorruptedFilesDoNotCrash) {
       }
       const TimelineInfo timeline = (*index)->timelines.empty() ? TimelineInfo{} : (*index)->timelines[0];
       for (const auto& recording : (*index)->recordings) {
+        const Relations relations(recording, *(*index)->reader, timeline, 0);
         for (const auto& [path, entity] : recording.entities) {
+          converted += relations.eventsOf(path, relations.pinholesOf(path)).size();
           (void)walkEntity(entity, *(*index)->reader, timeline, 0, [&](const RowView& view) {
             temporal_rows += view.is_static ? 0 : 1;
             converted += convertRow(view);

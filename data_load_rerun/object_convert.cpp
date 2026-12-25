@@ -31,8 +31,10 @@ enum ChannelDatatype : uint8_t {
   kF32 = 34,
   kF64 = 35
 };
-// rerun.datatypes.PixelFormat (the ones PlotJuggler can show)
+// rerun.datatypes.PixelFormat (the ones PlotJuggler can show, or that are converted)
 enum PixelFormat : uint8_t {
+  kNv12 = 26,
+  kYuy2 = 27,
   kY8FullRange = 30,
   kBayerRggb8 = 128,
   kBayerBggr8 = 129,
@@ -156,6 +158,49 @@ double loadChannel(uint8_t datatype, const uint8_t* bytes) {
   }
 }
 
+uint64_t pixelSize(std::string_view encoding) {
+  if (encoding == "mono16") {
+    return 2;
+  }
+  if (encoding == "rgb8" || encoding == "bgr8") {
+    return 3;
+  }
+  return encoding == "rgba8" || encoding == "bgra8" ? 4 : 1;
+}
+
+/// BT.601, limited range, in units of 1/65536. The size of `in` was checked by isImageSupported().
+void yuvToRgb(const ImageFormat& format, const uint8_t* in, std::vector<uint8_t>& out) {
+  const size_t width = format.width;
+  const size_t height = format.height;
+  out.resize(width * height * 3);
+  uint8_t* rgb = out.data();
+  const auto channel = [](int scaled) { return static_cast<uint8_t>(std::clamp((scaled + 32768) / 65536, 0, 255)); };
+  for (size_t row = 0; row < height; ++row) {
+    for (size_t column = 0; column < width; ++column) {
+      const size_t pair = column / 2 * 2;
+      const uint8_t* luma = nullptr;
+      const uint8_t* u = nullptr;
+      const uint8_t* v = nullptr;
+      if (format.pixel_format == kNv12) {  // all of Y, then rows of U V at half the resolution
+        luma = in + row * width + column;
+        u = in + (height + row / 2) * width + pair;
+        v = u + 1;
+      } else {  // Y0 U Y1 V
+        const uint8_t* block = in + (row * width + pair) * 2;
+        luma = block + (column - pair) * 2;
+        u = block + 1;
+        v = block + 3;
+      }
+      const int c = 76309 * (*luma - 16);
+      const int d = *u - 128;
+      const int e = *v - 128;
+      *rgb++ = channel(c + 104597 * e);
+      *rgb++ = channel(c - 25675 * d - 53279 * e);
+      *rgb++ = channel(c + 132201 * d);
+    }
+  }
+}
+
 }  // namespace
 
 std::optional<ImageFormat> readImageFormat(const ComponentColumn* column, int64_t row) {
@@ -226,6 +271,9 @@ std::optional<std::string> imageEncoding(const ImageFormat& format) {
   switch (format.pixel_format) {
     case 0:
       break;
+    case kNv12:
+    case kYuy2:
+      return "rgb8";
     case kY8FullRange:
       return "mono8";
     case kBayerRggb8:
@@ -261,29 +309,37 @@ std::optional<std::string> imageEncoding(const ImageFormat& format) {
   }
 }
 
-std::optional<PJ::sdk::Image> makeImage(const ImageFormat& format, PJ::Span<const uint8_t> pixels) {
-  auto encoding = imageEncoding(format);
-  if (!encoding || format.width == 0 || format.height == 0) {
-    return std::nullopt;
+bool isImageSupported(const ImageFormat& format, size_t size) {
+  const auto encoding = imageEncoding(format);
+  if (!encoding || format.width == 0 || format.height == 0 ||
+      pixelSize(*encoding) * format.width > std::numeric_limits<uint32_t>::max()) {
+    return false;
   }
-  uint64_t pixel_size = 1;
-  if (*encoding == "mono16") {
-    pixel_size = 2;
-  } else if (*encoding == "rgb8" || *encoding == "bgr8") {
-    pixel_size = 3;
-  } else if (*encoding == "rgba8" || *encoding == "bgra8") {
-    pixel_size = 4;
+  if (format.pixel_format == kNv12) {
+    return format.width % 2 == 0 && format.height % 2 == 0 &&
+           size / format.width >= static_cast<uint64_t>(format.height) + format.height / 2;
   }
-  const uint64_t row_step = pixel_size * format.width;
-  if (row_step > std::numeric_limits<uint32_t>::max() || pixels.size() / row_step < format.height) {
+  if (format.pixel_format == kYuy2) {
+    return format.width % 2 == 0 && size / format.width / 2 >= format.height;
+  }
+  return size / (pixelSize(*encoding) * format.width) >= format.height;
+}
+
+std::optional<PJ::sdk::Image> makeImage(
+    const ImageFormat& format, PJ::Span<const uint8_t> pixels, std::vector<uint8_t>& storage) {
+  if (!isImageSupported(format, pixels.size())) {
     return std::nullopt;
   }
   PJ::sdk::Image image;
   image.width = format.width;
   image.height = format.height;
-  image.encoding = std::move(*encoding);
-  image.row_step = static_cast<uint32_t>(row_step);
+  image.encoding = *imageEncoding(format);
+  image.row_step = static_cast<uint32_t>(pixelSize(image.encoding) * format.width);
   image.data = pixels;
+  if (format.pixel_format == kNv12 || format.pixel_format == kYuy2) {
+    yuvToRgb(format, pixels.data(), storage);
+    image.data = PJ::Span<const uint8_t>(storage.data(), storage.size());
+  }
   return image;
 }
 
@@ -337,54 +393,71 @@ std::optional<PJ::sdk::Image> makeDepthImage(
   return depth;
 }
 
-std::optional<PJ::sdk::PointCloud> makePointCloud(
-    const ComponentColumn* positions, int64_t row, const ComponentColumn* colors, int64_t colors_row,
+std::optional<PJ::sdk::Image> makeEncodedDepthImage(std::optional<double> meter, PJ::Span<const uint8_t> bytes) {
+  // The signature, then the header chunk: length, "IHDR", width, height, bits per sample, color type.
+  constexpr size_t kHeaderEnd = 26;
+  constexpr uint8_t kGray = 0;
+  if (sniffImageEncoding(bytes) != "png" || bytes.size() < kHeaderEnd || bytes[24] != 16 || bytes[25] != kGray ||
+      (meter && *meter != 1000.0)) {
+    return std::nullopt;
+  }
+  const auto bigEndian = [&](size_t at) {
+    return static_cast<uint32_t>(bytes[at]) << 24U | static_cast<uint32_t>(bytes[at + 1]) << 16U |
+           static_cast<uint32_t>(bytes[at + 2]) << 8U | static_cast<uint32_t>(bytes[at + 3]);
+  };
+  PJ::sdk::Image image;
+  image.width = bigEndian(16);
+  image.height = bigEndian(20);
+  // What PlotJuggler takes for a PNG of millimeters.
+  image.encoding = "compressedDepth";
+  image.data = bytes;
+  return image;
+}
+
+bool isSegmentationSupported(const ImageFormat& format, size_t size) {
+  const uint64_t count = static_cast<uint64_t>(format.width) * format.height;
+  const size_t id_size = channelSize(format.channel_datatype);
+  return format.pixel_format == 0 && (format.channel_datatype == kU8 || format.channel_datatype == kU16) &&
+         count != 0 && size / id_size >= count && format.width <= std::numeric_limits<uint32_t>::max() / 4;
+}
+
+std::optional<PJ::sdk::Image> makeSegmentationImage(
+    const ImageFormat& format, const ClassTable& classes, PJ::Span<const uint8_t> pixels,
     std::vector<uint8_t>& storage) {
-  if (positions == nullptr || positions->data->IsNull(row) ||
-      positions->data->value_type()->id() != arrow::Type::FIXED_SIZE_LIST) {
+  if (!isSegmentationSupported(format, pixels.size())) {
     return std::nullopt;
   }
-  const auto& points = static_cast<const arrow::FixedSizeListArray&>(*positions->data->values());
-  if (points.list_type()->list_size() != 3 || points.value_type()->id() != arrow::Type::FLOAT) {
-    return std::nullopt;
+  const bool wide = format.channel_datatype == kU16;
+  std::vector<PJ::sdk::ColorRGBA> colors(wide ? 65536 : 256);
+  for (size_t id = 1; id < colors.size(); ++id) {
+    colors[id] = automaticColor(static_cast<uint16_t>(id));
   }
-  const float* xyz = static_cast<const arrow::FloatArray&>(*points.values()).raw_values();
-
-  const uint32_t* rgba = nullptr;
-  int64_t color_count = 0;
-  if (colors != nullptr && colors->data->value_type()->id() == arrow::Type::UINT32) {
-    color_count = colors->count(colors_row);
-    rgba = static_cast<const arrow::UInt32Array&>(*colors->data->values()).raw_values() +
-           (color_count > 0 ? colors->data->value_offset(colors_row) : 0);
-  }
-
-  using Datatype = PJ::sdk::PointField::Datatype;
-  PJ::sdk::PointCloud cloud;
-  cloud.fields = {{"x", 0, Datatype::kFloat32, 1}, {"y", 4, Datatype::kFloat32, 1}, {"z", 8, Datatype::kFloat32, 1}};
-  cloud.point_step = 12;
-  if (color_count > 0) {
-    cloud.fields.push_back({"rgba", 12, Datatype::kUint32, 1});
-    cloud.point_step = 16;
-  }
-  const int64_t count = positions->count(row);
-  const int64_t first = positions->data->value_offset(row);
-  storage.resize(static_cast<size_t>(count) * cloud.point_step);
-  uint8_t* out = storage.data();
-  for (int64_t i = 0; i < count; ++i, out += cloud.point_step) {
-    std::memcpy(out, xyz + (first + i + points.offset()) * 3, 12);
-    if (color_count > 0) {
-      // Rerun stores 0xRRGGBBAA, PlotJuggler reads r, g, b, a bytes. A short color list repeats its last entry.
-      const uint32_t color = rgba[std::min(i, color_count - 1)];
-      for (unsigned channel = 0; channel < 4; ++channel) {
-        out[12 + channel] = static_cast<uint8_t>(color >> (24U - 8U * channel));
-      }
+  colors[0] = {0, 0, 0, 0};  // the background, as in Rerun
+  for (const auto& [id, info] : classes) {
+    if (id < colors.size() && info.color) {
+      colors[id] = *info.color;
     }
   }
-  cloud.width = static_cast<uint32_t>(count);
-  cloud.height = 1;
-  cloud.row_step = static_cast<uint32_t>(storage.size());
-  cloud.data = PJ::Span<const uint8_t>(storage.data(), storage.size());
-  return cloud;
+  const size_t count = static_cast<size_t>(format.width) * format.height;
+  storage.resize(count * 4);
+  for (size_t i = 0; i < count; ++i) {
+    uint16_t id = 0;
+    if (wide) {
+      std::memcpy(&id, pixels.data() + i * 2, sizeof(id));
+    } else {
+      id = pixels[i];
+    }
+    const auto& color = colors[id];
+    const std::array<uint8_t, 4> rgba = {color.r, color.g, color.b, color.a};
+    std::memcpy(storage.data() + i * 4, rgba.data(), sizeof(rgba));
+  }
+  PJ::sdk::Image image;
+  image.width = format.width;
+  image.height = format.height;
+  image.encoding = "rgba8";
+  image.row_step = format.width * 4;
+  image.data = PJ::Span<const uint8_t>(storage.data(), storage.size());
+  return image;
 }
 
 std::optional<RowTransform> readTransform(const Chunk& chunk, int64_t row) {

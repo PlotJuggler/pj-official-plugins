@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <pj_base/builtin/frame_transforms_codec.hpp>
+#include <pj_base/builtin/image_annotations_codec.hpp>
 #include <pj_base/builtin/image_codec.hpp>
 #include <pj_base/builtin/log_codec.hpp>
 #include <pj_base/builtin/point_cloud_codec.hpp>
@@ -17,8 +18,11 @@
 #include <utility>
 #include <vector>
 
+#include "annotation_convert.hpp"
+#include "cloud_convert.hpp"
 #include "object_convert.hpp"
 #include "recording_index.hpp"
+#include "relations.hpp"
 #include "rerun_dialog.hpp"
 #include "scalar_fields.hpp"
 #include "scene_convert.hpp"
@@ -35,23 +39,25 @@ struct ObjectKind {
 };
 constexpr ObjectKind kImages{ObjectType::kImage, "/image"};
 constexpr ObjectKind kDepthImages{ObjectType::kImage, "/depth"};
+constexpr ObjectKind kSegmentations{ObjectType::kImage, "/segmentation"};
+constexpr ObjectKind kVideos{ObjectType::kVideoFrame, "/video"};
 constexpr ObjectKind kPointClouds{ObjectType::kPointCloud, "/points"};
+constexpr ObjectKind kDepthClouds{ObjectType::kPointCloud, "/cloud"};
+constexpr ObjectKind kAnnotations{ObjectType::kImageAnnotations, "/annotations"};
 constexpr ObjectKind kShapes{ObjectType::kSceneEntities, "/shapes"};
 constexpr ObjectKind kTransforms{ObjectType::kFrameTransforms, "/tf"};
 constexpr ObjectKind kLogs{ObjectType::kLog, "/log"};
 
-/// Archetypes imported as objects, with those of isSceneArchetype(): their components are pixels, points and text, not
-/// series.
+/// Archetypes imported as objects, with those of the component tables: their components are pixels, points and text,
+/// not series.
 constexpr std::string_view kObjectArchetypes[] = {
-    "Image:", "EncodedImage:", "DepthImage:", "Points3D:", "VideoStream:", "TextLog:"};
+    "Image:", "EncodedImage:", "DepthImage:", "EncodedDepthImage:", "VideoStream:", "SegmentationImage:", "TextLog:"};
 /// Archetypes that only style the Rerun viewer, or clear what it shows.
 constexpr std::string_view kStyleArchetypes[] = {"SeriesLines:", "SeriesPoints:", "Clear:", "CoordinateFrame:"};
 /// Archetypes that Rerun draws and PlotJuggler does not. The README lists them.
-constexpr std::string_view kNotShown[] = {"Arrows2D",       "AssetAudio",   "AssetVideo",        "BarChart",
-                                          "Boxes2D",        "Ellipses2D",   "EncodedDepthImage", "GaussianSplats3D",
-                                          "GeoLineStrings", "GeoPoints",    "GraphEdges",        "GraphNodes",
-                                          "GridMap",        "LineStrips2D", "Points2D",          "SegmentationImage",
-                                          "Tensor",         "TextDocument", "Volume3D",          "VoxelGridMap"};
+constexpr std::string_view kNotShown[] = {
+    "AssetAudio", "AssetVideo", "BarChart", "Ellipses2D", "GaussianSplats3D", "GeoLineStrings", "GeoPoints",
+    "GraphEdges", "GraphNodes", "GridMap",  "Tensor",     "TextDocument",     "Volume3D",       "VoxelGridMap"};
 
 bool startsWith(std::string_view text, std::string_view prefix) {
   return text.substr(0, prefix.size()) == prefix;
@@ -60,13 +66,23 @@ bool startsWith(std::string_view text, std::string_view prefix) {
 bool isPlottable(const std::string& name, const ComponentInfo& info) {
   const auto matches = [&](std::string_view prefix) { return startsWith(name, prefix); };
   return !info.leaves.empty() && info.max_instances > 0 && info.component_type != "rerun.components.Color" &&
-         !isSceneArchetype(name) && std::none_of(std::begin(kObjectArchetypes), std::end(kObjectArchetypes), matches) &&
+         !sceneComponents().hasArchetypeOf(name) && !annotationComponents().hasArchetypeOf(name) &&
+         !cloudComponents().hasArchetypeOf(name) &&
+         std::none_of(std::begin(kObjectArchetypes), std::end(kObjectArchetypes), matches) &&
          std::none_of(std::begin(kStyleArchetypes), std::end(kStyleArchetypes), matches);
 }
 
-std::string parentPath(const std::string& path) {
-  const size_t slash = path.rfind('/');
-  return slash == 0 || slash == std::string::npos ? "/" : path.substr(0, slash);
+/// The kind of image that a component is the content of; nullptr when it is none.
+const ObjectKind* imageKindOf(std::string_view component) {
+  static const std::map<std::string_view, const ObjectKind*> kKinds = {
+      {"Image:buffer", &kImages},
+      {"EncodedImage:blob", &kImages},
+      {"DepthImage:buffer", &kDepthImages},
+      {"EncodedDepthImage:blob", &kDepthImages},
+      {"SegmentationImage:buffer", &kSegmentations},
+      {"VideoStream:sample", &kVideos}};
+  const auto it = kKinds.find(component);
+  return it == kKinds.end() ? nullptr : it->second;
 }
 
 /// Rerun names the implicit frame of entity /a/b "tf#/a/b"; here the entity path itself is the frame.
@@ -78,27 +94,6 @@ std::string frameName(const std::string& name) {
   std::string path = name.substr(kImplicit.size());
   return path.empty() || path.front() != '/' ? "/" + path : path;
 }
-
-/// A component value that later rows keep using until it is logged again. As in Rerun, a static value always wins.
-struct Latest {
-  std::optional<RowView> row;
-
-  void update(const RowView& view, std::string_view component) {
-    if (row && row->is_static && !view.is_static) {
-      return;
-    }
-    const ComponentColumn* column = view.chunk->component(component);
-    if (column != nullptr && !column->data->IsNull(view.row)) {
-      row = view;
-    }
-  }
-  [[nodiscard]] const ComponentColumn* column(std::string_view component) const {
-    return row ? row->chunk->component(component) : nullptr;
-  }
-  [[nodiscard]] int64_t index() const {
-    return row ? row->row : 0;
-  }
-};
 
 /// Where a component value lies in the file: what a lazy object keeps instead of the decoded chunk.
 struct Location {
@@ -112,8 +107,24 @@ struct Location {
 
 /// The latest value of each component of an object that several of them make up.
 struct Snapshot {
-  std::map<std::string, Latest> latest;
-  std::string frame;  ///< Of the last object pushed.
+  const ComponentTable& components;
+  const ObjectKind& kind;
+  bool is_logged = false;  ///< Whether the entity ever logs such an object.
+  std::map<std::string, Latest> latest = {};
+  std::string frame = {};  ///< Of the last object pushed.
+};
+
+/// A depth image as its cloud needs it.
+struct DepthSource {
+  Location at;
+  ImageFormat format;
+  std::optional<double> meter;
+};
+
+/// The topic of an entity that holds one kind of image. Without a name when it holds several.
+struct ImageTopic {
+  const ObjectKind* kind = nullptr;
+  std::string name;
 };
 
 class RerunSource : public PJ::FileSourceBase {
@@ -140,6 +151,7 @@ class RerunSource : public PJ::FileSourceBase {
 
   PJ::Status importData() override {
     warnings_.clear();
+    not_shown_.clear();
     object_topic_names_.clear();
     stopped_ = false;
     if (dialog_.filepath().empty()) {
@@ -172,7 +184,8 @@ class RerunSource : public PJ::FileSourceBase {
       prefix_ = index_->recordings.size() > 1 ? recording.id : std::string{};
       frames_with_transform_.clear();
       static_time_ = startOf(recording);
-      readClasses(recording);
+      relations_ = Relations(recording, *index_->reader, timeline_, static_time_);
+      nameImageTopics(recording);
       for (const auto& [path, entity] : recording.entities) {
         if (auto status = importEntity(path, entity); !status) {
           return status;
@@ -214,6 +227,14 @@ class RerunSource : public PJ::FileSourceBase {
     ++warnings_[cause];
   }
   void report() {
+    for (const auto& [archetype, entities] : not_shown_) {
+      const auto& [count, topic] = entities;
+      runtimeHost().reportMessage(
+          PJ::DataSourceMessageLevel::kWarning,
+          "Rerun: " + std::string(archetype) +
+              (count == 1 ? " of " + topic + " is not shown"
+                          : " is not shown (" + std::to_string(count) + " entities)"));
+    }
     for (const auto& [cause, count] : warnings_) {
       runtimeHost().reportMessage(
           PJ::DataSourceMessageLevel::kWarning,
@@ -229,14 +250,21 @@ class RerunSource : public PJ::FileSourceBase {
     Latest frame;
     Latest image, image_format, encoded_image;
     Latest depth, depth_format, depth_meter;
-    Snapshot cloud;
-    Snapshot shapes;
-    bool has_shapes = false;
-    std::shared_ptr<const ClassTable> classes;
+    Latest encoded_depth, encoded_depth_meter;
+    Latest segmentation, segmentation_format;
     Latest video_codec;
+    Snapshot cloud{cloudComponents(), kPointClouds};
+    Snapshot shapes{sceneComponents(), kShapes};
+    Snapshot annotations{annotationComponents(), kAnnotations};
+    std::shared_ptr<const ClassTable> classes;
+    std::string image_topic;  ///< The one its 2D shapes lie on.
+    const PinholeChange* camera = nullptr;
+    std::optional<DepthSource> depth_source;  ///< Of the last depth image pushed.
+    bool has_depth_cloud = false;             ///< The last cloud pushed has points.
     bool has_static_transform = false;
     std::optional<PJ::ParserBindingHandle> video_binding;
     std::map<std::string_view, PJ::sdk::ObjectTopicHandle> object_topics;  ///< By suffix of the kind.
+    std::map<std::string_view, std::string> topic_names;                   ///< Likewise.
   };
 
   /// A column of the scalar topic: one component, `count` instances, all of its leaves.
@@ -249,16 +277,26 @@ class RerunSource : public PJ::FileSourceBase {
     EntityState state;
     state.path = path;
     state.topic = prefix_ + path;
-    state.classes = classesOf(path);
+    state.classes = relations_.classesOf(path);
+    state.image_topic = imageTopicFor(path);
+    if (const auto it = image_topics_.find(path); it != image_topics_.end() && !it->second.name.empty()) {
+      state.topic_names[it->second.kind->suffix] = it->second.name;
+    }
     std::set<std::string_view> archetypes;
     for (const auto& [name, info] : entity.components) {
-      state.has_shapes = state.has_shapes || sceneRole(name) == SceneRole::kPrimary;
+      for (Snapshot* object : {&state.cloud, &state.shapes, &state.annotations}) {
+        object->is_logged = object->is_logged || object->components.role(name) == ComponentRole::kPrimary;
+      }
       archetypes.insert(std::string_view(name).substr(0, name.find(':')));
     }
     for (const auto archetype : kNotShown) {
       if (archetypes.count(archetype) > 0) {
-        warn(std::string(archetype) + " of " + state.topic + " is not shown");
+        ++not_shown_.try_emplace(archetype, 0, state.topic).first->second.first;
       }
+    }
+    if (entity.components.count("Pinhole:parent_frame") > 0 || entity.components.count("Pinhole:child_frame") > 0) {
+      warn(
+          "the Pinhole of " + state.topic + " names its frames: a depth cloud is placed in that of the entity instead");
     }
 
     std::map<std::string, ScalarColumn> columns;
@@ -274,7 +312,10 @@ class RerunSource : public PJ::FileSourceBase {
     std::vector<PJ::sdk::BoundFieldValue> values;
     uint64_t visited = 0;
 
-    const auto result = walkEntity(entity, *index_->reader, timeline_, static_time_, [&](const RowView& view) {
+    const bool has_depth = entity.components.count("DepthImage:buffer") > 0;
+    const auto events = relations_.eventsOf(path, has_depth ? relations_.pinholesOf(path) : nullptr);
+    const auto hidden = relations_.hiddenRowsOf(path);
+    const auto visit = [&](const RowView& view) {
       if (++visited % 1024 == 0 && runtimeHost().isStopRequested()) {
         stopped_ = true;
         return false;
@@ -315,16 +356,25 @@ class RerunSource : public PJ::FileSourceBase {
             topic, view.time, PJ::Span<const PJ::sdk::BoundFieldValue>(values.data(), values.size()));
       }
       if (status) {
-        status = importObjects(state, view);
+        status = importObjects(state, view, hidden(view));
       }
       return static_cast<bool>(status);
-    });
+    };
+    const auto result =
+        walkWithEvents(entity, *index_->reader, timeline_, static_time_, events, visit, [&](const Event& event) {
+          status = event.pinhole == nullptr ? clearObjects(state, event.time)
+                                            : changeCamera(state, *event.pinhole, event.time);
+          return static_cast<bool>(status);
+        });
     if (objectWriteHost() != nullptr) {
       if (state.image.row && !state.image_format.row) {
         warn("images of " + state.topic + " have no format: skipped");
       }
       if (state.depth.row && !state.depth_format.row) {
         warn("depth images of " + state.topic + " have no format: skipped");
+      }
+      if (state.segmentation.row && !state.segmentation_format.row) {
+        warn("segmentation images of " + state.topic + " have no format: skipped");
       }
     }
     if (result.rows_without_timeline > 0) {
@@ -418,27 +468,59 @@ class RerunSource : public PJ::FileSourceBase {
 
   // ---- objects ----
 
-  PJ::Status importObjects(EntityState& state, const RowView& view) {
+  /// `hidden` rows are those that a static Clear removes. Logs and video remain: Rerun shows their history.
+  PJ::Status importObjects(EntityState& state, const RowView& view, bool hidden) {
+    if (objectWriteHost() == nullptr) {
+      return importVideo(state, view);
+    }
+    if (auto status = importLog(state, view); !status || hidden) {
+      return status ? importVideo(state, view) : status;
+    }
     state.frame.update(view, "CoordinateFrame:frame");
-    if (auto status = importTransform(state, view); !status) {
-      return status;
+    using Import = PJ::Status (RerunSource::*)(EntityState&, const RowView&);
+    for (const Import import :
+         {&RerunSource::importTransform, &RerunSource::importImage, &RerunSource::importSegmentation,
+          &RerunSource::importDepth, &RerunSource::importEncodedDepth, &RerunSource::importSnapshots,
+          &RerunSource::importVideo}) {
+      if (auto status = (this->*import)(state, view); !status) {
+        return status;
+      }
     }
-    if (auto status = importLog(state, view); !status) {
-      return status;
+    return PJ::okStatus();
+  }
+
+  /// Applies a Clear: static values stay, the others are forgotten. Images and transforms have no empty form, so the
+  /// last one stays visible.
+  PJ::Status clearObjects(EntityState& state, PJ::Timestamp time) {
+    if (objectWriteHost() == nullptr) {
+      return PJ::okStatus();
     }
-    if (auto status = importImage(state, view); !status) {
-      return status;
+    for (Latest* latest :
+         {&state.frame, &state.image, &state.image_format, &state.encoded_image, &state.depth_format,
+          &state.depth_meter, &state.encoded_depth, &state.encoded_depth_meter, &state.segmentation,
+          &state.segmentation_format}) {
+      latest->clear();
     }
-    if (auto status = importDepth(state, view); !status) {
-      return status;
+    if (state.depth.clear()) {
+      state.depth_source.reset();
+      if (auto status = pushDepthCloud(state, time); !status) {
+        return status;
+      }
     }
-    if (auto status = importPoints(state, view); !status) {
-      return status;
+    for (Snapshot* object : {&state.cloud, &state.shapes, &state.annotations}) {
+      const auto cleared = std::erase_if(object->latest, [](auto& entry) { return entry.second.clear(); });
+      if (cleared > 0 && state.object_topics.count(object->kind.suffix) > 0) {
+        if (auto status = pushSnapshot(state, *object, time); !status) {
+          return status;
+        }
+      }
     }
-    if (auto status = importShapes(state, view); !status) {
-      return status;
-    }
-    return importVideo(state, view);
+    return PJ::okStatus();
+  }
+
+  PJ::Status changeCamera(EntityState& state, const PinholeChange& camera, PJ::Timestamp time) {
+    state.camera = &camera;
+    return objectWriteHost() == nullptr ? PJ::okStatus() : pushDepthCloud(state, time);
   }
 
   /// True when `latest` was just set by `view`, i.e. the row logs that component and it is not shadowed.
@@ -471,8 +553,7 @@ class RerunSource : public PJ::FileSourceBase {
 
   /// Names the object topic of an entity: its path, with a suffix for transforms (which often accompany something else)
   /// and for a second type of object. No two topics may share a name.
-  std::string objectTopicName(const EntityState& state, std::string_view suffix, bool always) {
-    std::string name = state.topic;
+  std::string uniqueTopicName(std::string name, std::string_view suffix, bool always) {
     if (always || object_topic_names_.count(name) > 0) {
       name += suffix;
     }
@@ -480,6 +561,65 @@ class RerunSource : public PJ::FileSourceBase {
       name += "_";
     }
     return name;
+  }
+
+  const std::string& topicName(EntityState& state, const ObjectKind& kind) {
+    if (const auto it = state.topic_names.find(kind.suffix); it != state.topic_names.end()) {
+      return it->second;
+    }
+    const bool is_depth_cloud = kind.suffix == kDepthClouds.suffix;
+    const std::string base = is_depth_cloud ? topicName(state, kDepthImages) : state.topic;
+    const bool always = is_depth_cloud || kind.type == ObjectType::kFrameTransforms;
+    return state.topic_names[kind.suffix] = uniqueTopicName(base, kind.suffix, always);
+  }
+
+  /// Names the image topics of a recording ahead of its other topics: 2D shapes name the image they lie on, which can
+  /// be imported after them.
+  void nameImageTopics(const RecordingInfo& recording) {
+    image_topics_.clear();
+    cameras_.clear();
+    for (const auto& [path, entity] : recording.entities) {
+      std::set<const ObjectKind*> kinds;
+      for (const auto& [name, info] : entity.components) {
+        if (const ObjectKind* kind = imageKindOf(name)) {
+          kinds.insert(kind);
+        }
+        if (startsWith(name, "Pinhole:")) {
+          cameras_.insert(path);
+        }
+      }
+      if (kinds.size() == 1) {
+        const ObjectKind* kind = *kinds.begin();
+        image_topics_[path] = {kind, uniqueTopicName(prefix_ + path, kind->suffix, false)};
+      } else if (!kinds.empty()) {
+        image_topics_[path] = {};
+      }
+    }
+  }
+
+  /// The image that the 2D shapes of an entity lie on: that of the entity or of its nearest ancestor with one, or the
+  /// only one below the nearest camera. Empty when it is not clear which.
+  [[nodiscard]] std::string imageTopicFor(std::string path) const {
+    for (;; path = parentPath(path)) {
+      if (const auto it = image_topics_.find(path); it != image_topics_.end()) {
+        return it->second.name;
+      }
+      if (cameras_.count(path) > 0) {
+        const std::string below = path == "/" ? path : path + "/";
+        const ImageTopic* found = nullptr;
+        for (auto it = image_topics_.lower_bound(below); it != image_topics_.end() && startsWith(it->first, below);
+             ++it) {
+          if (found != nullptr) {
+            return {};
+          }
+          found = &it->second;
+        }
+        return found == nullptr ? std::string{} : found->name;
+      }
+      if (path == "/") {
+        return {};
+      }
+    }
   }
 
   PJ::Expected<PJ::sdk::ObjectTopicHandle> objectTopic(EntityState& state, const ObjectKind& kind) {
@@ -491,8 +631,7 @@ class RerunSource : public PJ::FileSourceBase {
       // Without it PlotJuggler takes the entries for bare JPEG files.
       metadata.string("image_codec", "pj_image_v1");
     }
-    const auto name = objectTopicName(state, kind.suffix, kind.type == ObjectType::kFrameTransforms);
-    auto handle = objectWriteHost()->registerTopic(name, kind.type, std::move(metadata));
+    auto handle = objectWriteHost()->registerTopic(topicName(state, kind), kind.type, std::move(metadata));
     if (handle) {
       state.object_topics.emplace(kind.suffix, *handle);
     }
@@ -518,9 +657,6 @@ class RerunSource : public PJ::FileSourceBase {
   }
 
   PJ::Status importTransform(EntityState& state, const RowView& view) {
-    if (objectWriteHost() == nullptr) {
-      return PJ::okStatus();
-    }
     const auto transform = readTransform(*view.chunk, view.row);
     if (!transform) {
       return PJ::okStatus();
@@ -546,9 +682,6 @@ class RerunSource : public PJ::FileSourceBase {
   }
 
   PJ::Status importLog(EntityState& state, const RowView& view) {
-    if (objectWriteHost() == nullptr) {
-      return PJ::okStatus();
-    }
     auto text = readString(view.chunk->component("TextLog:text"), view.row);
     if (!text) {
       return PJ::okStatus();
@@ -565,22 +698,20 @@ class RerunSource : public PJ::FileSourceBase {
     state.image_format.update(view, "Image:format");
     state.image.update(view, "Image:buffer");
     state.encoded_image.update(view, "EncodedImage:blob");
-    if (objectWriteHost() == nullptr) {
-      return PJ::okStatus();
-    }
 
     // The buffer and its format can come in separate rows, in either order.
     if (state.image.row && state.image_format.row && (isNew(state.image, view) || isNew(state.image_format, view))) {
       const auto pixels = readBlob(state.image.column("Image:buffer"), state.image.index());
       const auto format = readImageFormat(state.image_format.column("Image:format"), state.image_format.index());
-      if (pixels && format && makeImage(*format, *pixels)) {
+      if (pixels && format && isImageSupported(*format, pixels->size())) {
         return pushLater(
             state, kImages, view.time,
             [reader = index_->reader, at = Location::of(state.image), format = *format, time = view.time,
              frame = frameOf(state)]() -> std::vector<uint8_t> {
               const auto chunk = reader->read(at.ref);
               const auto bytes = chunk ? readBlob((*chunk)->component("Image:buffer"), at.row) : std::nullopt;
-              auto image = bytes ? makeImage(format, *bytes) : std::nullopt;
+              std::vector<uint8_t> converted;
+              auto image = bytes ? makeImage(format, *bytes, converted) : std::nullopt;
               if (!image) {
                 return {};
               }
@@ -622,11 +753,48 @@ class RerunSource : public PJ::FileSourceBase {
     return PJ::okStatus();
   }
 
+  PJ::Status importSegmentation(EntityState& state, const RowView& view) {
+    static constexpr const char* kBuffer = "SegmentationImage:buffer";
+    static constexpr const char* kFormat = "SegmentationImage:format";
+    state.segmentation.update(view, kBuffer);
+    state.segmentation_format.update(view, kFormat);
+    if (!state.segmentation.row || !state.segmentation_format.row ||
+        (!isNew(state.segmentation, view) && !isNew(state.segmentation_format, view))) {
+      return PJ::okStatus();
+    }
+    const auto pixels = readBlob(state.segmentation.column(kBuffer), state.segmentation.index());
+    const auto format = readImageFormat(state.segmentation_format.column(kFormat), state.segmentation_format.index());
+    if (!pixels) {
+      return PJ::okStatus();
+    }
+    if (!format || !isSegmentationSupported(*format, pixels->size())) {
+      if (warnsOfMisfit(state, state.segmentation, kSegmentations, view)) {
+        warn("segmentation images of " + state.topic + " have a format that is not supported: skipped");
+      }
+      return PJ::okStatus();
+    }
+    return pushLater(
+        state, kSegmentations, view.time,
+        [reader = index_->reader, at = Location::of(state.segmentation), format = *format, classes = state.classes,
+         time = view.time, frame = frameOf(state)]() -> std::vector<uint8_t> {
+          const auto chunk = reader->read(at.ref);
+          const auto ids = chunk ? readBlob((*chunk)->component(kBuffer), at.row) : std::nullopt;
+          std::vector<uint8_t> colored;
+          auto image = ids ? makeSegmentationImage(format, *classes, *ids, colored) : std::nullopt;
+          if (!image) {
+            return {};
+          }
+          image->timestamp_ns = time;
+          image->frame_id = frame;
+          return PJ::serializeImage(*image);
+        });
+  }
+
   PJ::Status importDepth(EntityState& state, const RowView& view) {
     state.depth_format.update(view, "DepthImage:format");
     state.depth_meter.update(view, "DepthImage:meter");
     state.depth.update(view, "DepthImage:buffer");
-    if (objectWriteHost() == nullptr || !state.depth.row || !state.depth_format.row ||
+    if (!state.depth.row || !state.depth_format.row ||
         (!isNew(state.depth, view) && !isNew(state.depth_format, view) && !isNew(state.depth_meter, view))) {
       return PJ::okStatus();
     }
@@ -641,6 +809,10 @@ class RerunSource : public PJ::FileSourceBase {
         warn("depth images of " + state.topic + " have a format that is not supported: skipped");
       }
       return PJ::okStatus();
+    }
+    state.depth_source = DepthSource{Location::of(state.depth), *format, meter};
+    if (auto status = pushDepthCloud(state, view.time); !status) {
+      return status;
     }
     return pushLater(
         state, kDepthImages, view.time,
@@ -659,31 +831,126 @@ class RerunSource : public PJ::FileSourceBase {
         });
   }
 
-  /// Pushes the complete object that `snapshot` describes, if `view` changed a component of it or moved it to another
-  /// frame. `convert` makes the payload out of the components and the frame.
-  template <typename Convert>
-  PJ::Status pushSnapshot(
-      EntityState& state, Snapshot& snapshot, const ObjectKind& kind, const RowView& view, Convert&& convert) {
-    const bool changed = std::any_of(
-        snapshot.latest.begin(), snapshot.latest.end(), [&](const auto& entry) { return isNew(entry.second, view); });
-    if (!changed && !isNew(state.frame, view)) {
+  /// Pushes the current depth image as the points that the camera sees, if it has a camera; without one, or without a
+  /// depth image, nothing takes the place of the cloud before.
+  PJ::Status pushDepthCloud(EntityState& state, PJ::Timestamp time) {
+    const bool visible = state.depth_source && state.camera != nullptr && state.camera->pinhole;
+    if (!visible && !state.has_depth_cloud) {
       return PJ::okStatus();
     }
-    const std::string frame = frameOf(state);
-    if (!changed && frame == snapshot.frame) {
-      return PJ::okStatus();
-    }
-    snapshot.frame = frame;
-    std::vector<std::pair<std::string, Location>> locations;
-    for (const auto& [component, latest] : snapshot.latest) {
-      if (latest.row) {
-        locations.emplace_back(component, Location::of(latest));
-      }
+    state.has_depth_cloud = visible;
+    const std::string frame = state.camera == nullptr ? frameOf(state) : frameId(state.camera->frame);
+    if (!visible) {
+      return pushLater(state, kDepthClouds, time, [frame] {
+        std::vector<uint8_t> storage;
+        return serializeCloud(makePointCloud({}, {}, storage), frame);
+      });
     }
     return pushLater(
-        state, kind, view.time,
-        [reader = index_->reader, locations = std::move(locations), frame,
-         convert = std::forward<Convert>(convert)]() -> std::vector<uint8_t> {
+        state, kDepthClouds, time,
+        [reader = index_->reader, depth = *state.depth_source, pinhole = *state.camera->pinhole,
+         frame]() -> std::vector<uint8_t> {
+          const auto chunk = reader->read(depth.at.ref);
+          const auto pixels = chunk ? readBlob((*chunk)->component("DepthImage:buffer"), depth.at.row) : std::nullopt;
+          std::vector<uint8_t> storage;
+          return serializeCloud(
+              pixels ? makeDepthCloud(depth.format, depth.meter, *pixels, pinhole, storage) : std::nullopt, frame);
+        });
+  }
+
+  PJ::Status importEncodedDepth(EntityState& state, const RowView& view) {
+    static constexpr const char* kBlob = "EncodedDepthImage:blob";
+    static constexpr const char* kMeter = "EncodedDepthImage:meter";
+    state.encoded_depth.update(view, kBlob);
+    state.encoded_depth_meter.update(view, kMeter);
+    if (!state.encoded_depth.row || (!isNew(state.encoded_depth, view) && !isNew(state.encoded_depth_meter, view))) {
+      return PJ::okStatus();
+    }
+    const auto bytes = readBlob(state.encoded_depth.column(kBlob), state.encoded_depth.index());
+    const auto meter = readNumber(state.encoded_depth_meter.column(kMeter), state.encoded_depth_meter.index());
+    if (!bytes) {
+      return PJ::okStatus();
+    }
+    if (!makeEncodedDepthImage(meter, *bytes)) {
+      if (warnsOfMisfit(state, state.encoded_depth, kDepthImages, view)) {
+        warn("EncodedDepthImage of " + state.topic + " is not shown: it is not a 16-bit PNG in millimeters");
+      }
+      return PJ::okStatus();
+    }
+    return pushLater(
+        state, kDepthImages, view.time,
+        [reader = index_->reader, at = Location::of(state.encoded_depth), meter, time = view.time,
+         frame = frameOf(state)]() -> std::vector<uint8_t> {
+          const auto chunk = reader->read(at.ref);
+          const auto blob = chunk ? readBlob((*chunk)->component(kBlob), at.row) : std::nullopt;
+          auto depth = blob ? makeEncodedDepthImage(meter, *blob) : std::nullopt;
+          if (!depth) {
+            return {};
+          }
+          depth->timestamp_ns = time;
+          depth->frame_id = frame;
+          return PJ::serializeImage(*depth);
+        });
+  }
+
+  PJ::Status importSnapshots(EntityState& state, const RowView& view) {
+    for (Snapshot* object : {&state.cloud, &state.shapes, &state.annotations}) {
+      if (object->is_logged && update(state, *object, view)) {
+        if (auto status = pushSnapshot(state, *object, view.time); !status) {
+          return status;
+        }
+      }
+    }
+    return PJ::okStatus();
+  }
+
+  /// Takes the components of a row into `object`. Returns whether there is now another object to push.
+  bool update(const EntityState& state, Snapshot& object, const RowView& view) {
+    auto& latest = object.latest;
+    const auto roleOf = [&](const auto& entry) { return object.components.role(entry.first); };
+    const auto isPose = [&](const auto& entry) { return roleOf(entry) == ComponentRole::kPose; };
+    const auto& components = view.chunk->components;
+    const bool poses_are_fixed = !view.is_static && std::any_of(latest.begin(), latest.end(), [&](const auto& entry) {
+      return isPose(entry) && entry.second.row->is_static;
+    });
+    // Instance poses are replaced as a whole: a row with only a rotation resets the translation.
+    if (!poses_are_fixed && std::any_of(components.begin(), components.end(), [&](const auto& component) {
+          return object.components.role(component.name) == ComponentRole::kPose && !component.data->IsNull(view.row);
+        })) {
+      std::erase_if(latest, isPose);
+    }
+    for (const auto& component : components) {
+      const ComponentRole role = object.components.role(component.name);
+      if (role == ComponentRole::kNone || component.data->IsNull(view.row) ||
+          (role == ComponentRole::kPose && poses_are_fixed)) {
+        continue;
+      }
+      if (!object.components.isReadable(component)) {
+        warn("component " + component.name + " of " + state.topic + " has an unexpected type: ignored");
+        continue;
+      }
+      latest[component.name].update(view, component.name);
+    }
+    if (std::none_of(latest.begin(), latest.end(), [&](const auto& entry) {
+          return roleOf(entry) == ComponentRole::kPrimary;
+        })) {
+      return false;
+    }
+    return std::any_of(latest.begin(), latest.end(), [&](const auto& entry) { return isNew(entry.second, view); }) ||
+           (isNew(state.frame, view) && frameOf(state) != object.frame);
+  }
+
+  /// Pushes the complete object that `object` describes.
+  PJ::Status pushSnapshot(EntityState& state, Snapshot& object, PJ::Timestamp time) {
+    object.frame = frameOf(state);
+    std::vector<std::pair<std::string, Location>> locations;
+    for (const auto& [component, latest] : object.latest) {
+      locations.emplace_back(component, Location::of(latest));
+    }
+    return pushLater(
+        state, object.kind, time,
+        [reader = index_->reader, locations = std::move(locations), type = object.kind.type, classes = state.classes,
+         id = state.path, frame = object.frame, image_topic = state.image_topic, time]() -> std::vector<uint8_t> {
           std::vector<std::shared_ptr<const Chunk>> chunks;  // the rows borrow them
           ComponentRows rows;
           for (const auto& [component, at] : locations) {
@@ -692,72 +959,25 @@ class RerunSource : public PJ::FileSourceBase {
               chunks.push_back(std::move(*chunk));
             }
           }
-          return convert(rows, frame);
+          if (type == ObjectType::kImageAnnotations) {
+            return PJ::serializeImageAnnotations(makeImageAnnotations(rows, *classes, image_topic, time));
+          }
+          if (type == ObjectType::kSceneEntities) {
+            return PJ::serializeSceneEntities(makeSceneEntities(rows, *classes, id, frame));
+          }
+          std::vector<uint8_t> storage;
+          return serializeCloud(makePointCloud(rows, *classes, storage), frame);
         });
   }
 
-  PJ::Status importPoints(EntityState& state, const RowView& view) {
-    static const std::string kPositions = "Points3D:positions";
-    static const std::string kColors = "Points3D:colors";
-    state.cloud.latest[kPositions].update(view, kPositions);
-    state.cloud.latest[kColors].update(view, kColors);
-    if (objectWriteHost() == nullptr || !state.cloud.latest[kPositions].row) {
-      return PJ::okStatus();
+  static std::vector<uint8_t> serializeCloud(std::optional<PJ::sdk::PointCloud> cloud, const std::string& frame) {
+    if (!cloud) {
+      return {};
     }
-    return pushSnapshot(state, state.cloud, kPointClouds, view, [](ComponentRows& rows, const std::string& frame) {
-      const ComponentRow positions = rows[kPositions];
-      const ComponentRow colors = rows[kColors];
-      std::vector<uint8_t> storage;
-      auto cloud = makePointCloud(positions.column, positions.row, colors.column, colors.row, storage);
-      if (!cloud) {
-        return std::vector<uint8_t>{};
-      }
-      // Unstamped: PlotJuggler places a stamped cloud where its frame was at the stamp, Rerun where it is at the
-      // cursor.
-      cloud->timestamp_ns = 0;
-      cloud->frame_id = frame;
-      return PJ::serializePointCloud(*cloud);
-    });
-  }
-
-  PJ::Status importShapes(EntityState& state, const RowView& view) {
-    if (objectWriteHost() == nullptr || !state.has_shapes) {
-      return PJ::okStatus();
-    }
-    auto& latest = state.shapes.latest;
-    const auto isPose = [](const auto& entry) { return sceneRole(entry.first) == SceneRole::kPose; };
-    const auto& components = view.chunk->components;
-    const bool poses_are_fixed = !view.is_static && std::any_of(latest.begin(), latest.end(), [&](const auto& entry) {
-      return isPose(entry) && entry.second.row->is_static;
-    });
-    // Instance poses are replaced as a whole: a row with only a rotation resets the translation.
-    if (!poses_are_fixed && std::any_of(components.begin(), components.end(), [&](const auto& component) {
-          return sceneRole(component.name) == SceneRole::kPose && !component.data->IsNull(view.row);
-        })) {
-      std::erase_if(latest, isPose);
-    }
-    for (const auto& component : components) {
-      const SceneRole role = sceneRole(component.name);
-      if (role == SceneRole::kNone || component.data->IsNull(view.row) ||
-          (role == SceneRole::kPose && poses_are_fixed)) {
-        continue;
-      }
-      if (!isReadable(component)) {
-        warn("component " + component.name + " of " + state.topic + " has an unexpected type: ignored");
-        continue;
-      }
-      latest[component.name].update(view, component.name);
-    }
-    if (std::none_of(latest.begin(), latest.end(), [](const auto& entry) {
-          return sceneRole(entry.first) == SceneRole::kPrimary;
-        })) {
-      return PJ::okStatus();
-    }
-    return pushSnapshot(
-        state, state.shapes, kShapes, view,
-        [classes = state.classes, id = state.path](const ComponentRows& rows, const std::string& frame) {
-          return PJ::serializeSceneEntities(makeSceneEntities(rows, *classes, id, frame));
-        });
+    // Unstamped: PlotJuggler places a stamped cloud where its frame was at the stamp, Rerun where it is at the cursor.
+    cloud->timestamp_ns = 0;
+    cloud->frame_id = frame;
+    return PJ::serializePointCloud(*cloud);
   }
 
   PJ::Status importVideo(EntityState& state, const RowView& view) {
@@ -775,9 +995,8 @@ class RerunSource : public PJ::FileSourceBase {
       return PJ::okStatus();
     }
     if (!state.video_binding) {
-      const std::string video_topic = objectTopicName(state, "/video", false);
       auto binding = runtimeHost().ensureParserBinding(
-          {.topic_name = video_topic,
+          {.topic_name = topicName(state, kVideos),
            .parser_encoding = "protobuf",
            .type_name = PJ::kSchemaVideoFrame,
            .schema = {},
@@ -809,38 +1028,6 @@ class RerunSource : public PJ::FileSourceBase {
 
   // ---- relations between entities ----
 
-  /// Collects the annotation contexts of a recording. One that changes over time counts with its last value.
-  void readClasses(const RecordingInfo& recording) {
-    constexpr const char* kContext = "AnnotationContext:context";
-    classes_.clear();
-    for (const auto& [path, entity] : recording.entities) {
-      if (entity.components.count(kContext) == 0) {
-        continue;
-      }
-      Latest context;
-      (void)walkEntity(entity, *index_->reader, timeline_, static_time_, [&](const RowView& view) {
-        context.update(view, kContext);
-        return true;
-      });
-      if (context.row) {
-        classes_[path] =
-            std::make_shared<const ClassTable>(readAnnotationContext(context.column(kContext), context.index()));
-      }
-    }
-  }
-
-  /// The classes that apply to an entity: those logged on it or on its nearest ancestor. Never null.
-  [[nodiscard]] std::shared_ptr<const ClassTable> classesOf(std::string path) const {
-    for (;; path = parentPath(path)) {
-      if (const auto it = classes_.find(path); it != classes_.end()) {
-        return it->second;
-      }
-      if (path == "/") {
-        return std::make_shared<const ClassTable>();
-      }
-    }
-  }
-
   /// Rerun relates every entity to its parent; PlotJuggler only knows the transforms it is given. Links with an
   /// identity each entity that logs none, so that a cloud at /robot/lidar/points is found from /. Entities after
   /// `last_imported` are left out: whether they log a transform is not known yet.
@@ -857,7 +1044,7 @@ class RerunSource : public PJ::FileSourceBase {
       const bool spatial = std::any_of(entity.components.begin(), entity.components.end(), [](const auto& component) {
         return startsWith(component.first, "Points3D:") || startsWith(component.first, "Transform3D:") ||
                startsWith(component.first, "DepthImage:") || startsWith(component.first, "Pinhole:") ||
-               sceneRole(component.first) == SceneRole::kPrimary;
+               sceneComponents().role(component.first) == ComponentRole::kPrimary;
       });
       if (!spatial) {
         continue;
@@ -889,9 +1076,12 @@ class RerunSource : public PJ::FileSourceBase {
   PJ::Timestamp static_time_ = 0;
   std::string prefix_;
   std::set<std::string> frames_with_transform_;
-  std::map<std::string, std::shared_ptr<const ClassTable>> classes_;  ///< By entity path, of the current recording.
+  Relations relations_;                             ///< Of the current recording, as the two below.
+  std::map<std::string, ImageTopic> image_topics_;  ///< By entity path.
+  std::set<std::string> cameras_;                   ///< The entities with a Pinhole.
   std::set<std::string> object_topic_names_;
   std::map<std::string, uint64_t> warnings_;
+  std::map<std::string_view, std::pair<uint64_t, std::string>> not_shown_;  ///< Per archetype: entities, first topic.
   bool stopped_ = false;
 };
 

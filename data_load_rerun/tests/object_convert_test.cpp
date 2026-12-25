@@ -79,12 +79,75 @@ TEST(ReadTransformTest, InvalidRotationIsNoTransform) {
 
 TEST(ImageTest, BufferSmallerThanTheFormatIsRejected) {
   const std::vector<uint8_t> pixels(6 * 4 * 3);
+  std::vector<uint8_t> storage;
   ImageFormat format{.width = 6, .height = 4, .color_model = 2, .channel_datatype = 6};
-  EXPECT_TRUE(makeImage(format, PJ::Span<const uint8_t>(pixels.data(), pixels.size())));
-  EXPECT_FALSE(makeImage(format, PJ::Span<const uint8_t>(pixels.data(), pixels.size() - 1)));
+  EXPECT_TRUE(makeImage(format, PJ::Span<const uint8_t>(pixels.data(), pixels.size()), storage));
+  EXPECT_FALSE(makeImage(format, PJ::Span<const uint8_t>(pixels.data(), pixels.size() - 1), storage));
   format.width = 0xFFFFFFFF;
   format.height = 0xFFFFFFFF;
-  EXPECT_FALSE(makeImage(format, PJ::Span<const uint8_t>(pixels.data(), pixels.size())));
+  EXPECT_FALSE(makeImage(format, PJ::Span<const uint8_t>(pixels.data(), pixels.size()), storage));
+}
+
+std::vector<uint8_t> bytesOf(const PJ::sdk::Image& image) {
+  return {image.data.begin(), image.data.end()};
+}
+
+TEST(ImageTest, YuvBecomesRgb) {
+  // Limited range BT.601: gray 126, then white and black; red is (81, 90, 240).
+  std::vector<uint8_t> storage;
+  const std::vector<uint8_t> nv12 = {81, 81, 235, 16, 81, 81, 126, 126, 90, 240, 128, 128};
+  const ImageFormat format{.width = 4, .height = 2, .pixel_format = 26};
+  const auto image = makeImage(format, nv12, storage);
+  ASSERT_TRUE(image);
+  EXPECT_EQ(image->encoding, "rgb8");
+  EXPECT_EQ(image->row_step, 12U);
+  EXPECT_EQ(bytesOf(*image), (std::vector<uint8_t>{254, 0, 0, 254, 0, 0, 255, 255, 255, 0,   0,   0,
+                                                   254, 0, 0, 254, 0, 0, 128, 128, 128, 128, 128, 128}));
+  EXPECT_FALSE(isImageSupported(format, nv12.size() - 1));
+  EXPECT_FALSE(isImageSupported({.width = 4, .height = 1, .pixel_format = 26}, 100));
+
+  const std::vector<uint8_t> yuy2 = {81, 90, 126, 240};
+  const ImageFormat packed{.width = 2, .height = 1, .pixel_format = 27};
+  const auto pair = makeImage(packed, yuy2, storage);
+  ASSERT_TRUE(pair);
+  EXPECT_EQ(bytesOf(*pair), (std::vector<uint8_t>{254, 0, 0, 255, 52, 51}));
+  EXPECT_FALSE(isImageSupported(packed, 3));
+  EXPECT_FALSE(isImageSupported({.width = 3, .height = 1, .pixel_format = 27}, 100));
+}
+
+TEST(SegmentationTest, IdsTakeTheColorOfTheirClass) {
+  const ClassTable classes = {{1, {PJ::sdk::ColorRGBA{1, 2, 3, 4}, ""}}, {300, {PJ::sdk::ColorRGBA{5, 6, 7, 8}, ""}}};
+  const std::vector<uint16_t> ids = {0, 1, 300, 301};
+  const PJ::Span<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(ids.data()), 8);
+  std::vector<uint8_t> storage;
+  const ImageFormat format{.width = 2, .height = 2, .channel_datatype = 8};
+  const auto image = makeSegmentationImage(format, classes, bytes, storage);
+  ASSERT_TRUE(image);
+  EXPECT_EQ(image->encoding, "rgba8");
+  EXPECT_EQ(image->row_step, 8U);
+  const auto other = automaticColor(301);
+  EXPECT_EQ(
+      bytesOf(*image), (std::vector<uint8_t>{0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, other.r, other.g, other.b, 255}));
+  EXPECT_FALSE(makeSegmentationImage(format, classes, bytes.first(7), storage));
+  EXPECT_FALSE(isSegmentationSupported({.width = 2, .height = 2, .channel_datatype = 33}, 100));
+}
+
+TEST(EncodedDepthTest, OnlyMillimetersInGray16Png) {
+  // The header of a 2 x 1 image.
+  std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 13, 'I',
+                              'H',  'D', 'R', 0,   0,  0,  2,  0,  0, 0, 1, 16, 0};
+  const auto depth = makeEncodedDepthImage(1000.0, png);
+  ASSERT_TRUE(depth);
+  EXPECT_EQ(depth->encoding, "compressedDepth");
+  EXPECT_EQ(depth->width, 2U);
+  EXPECT_EQ(depth->height, 1U);
+  EXPECT_EQ(depth->data.size(), png.size());
+  EXPECT_TRUE(makeEncodedDepthImage(std::nullopt, png));
+  EXPECT_FALSE(makeEncodedDepthImage(1.0, png));
+  png[24] = 8;
+  EXPECT_FALSE(makeEncodedDepthImage(1000.0, png));
+  png.resize(24);
+  EXPECT_FALSE(makeEncodedDepthImage(1000.0, png));
 }
 
 TEST(DepthImageTest, SupportIsKnownWithoutConverting) {

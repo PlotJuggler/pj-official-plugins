@@ -4,15 +4,18 @@
     pip install rerun-sdk==<version> pillow
     python generate.py scene_<version>.rrd [second.rrd [late.rrd]]
     python generate.py shapes shapes_<version>.rrd
+    python generate.py overlays overlays_<version>.rrd
 
 The tests compare against the values logged here.
 """
 
+import io
 import struct
 import sys
 
 import numpy as np
 import rerun as rr
+from PIL import Image
 
 ROWS = 10
 
@@ -172,8 +175,70 @@ def write_shapes(path: str) -> None:
     rr.disconnect()
 
 
-if sys.argv[1] == "shapes":
-    write_shapes(sys.argv[2])
+def write_overlays(path: str) -> None:
+    """2D shapes, segmentation, depth seen by a camera, converted pixel formats and Clear."""
+    rr.init("pj_test", recording_id="overlays")
+    rr.save(path)
+    skeleton = rr.ClassDescription(info=(4, "skeleton"), keypoint_annotations=[(0, "nose", (9, 8, 7)), (1, "eye")])
+    rr.log(
+        "/", rr.AnnotationContext([(1, "person", (10, 20, 30)), (2, "car"), (300, "wide", (1, 2, 3)), skeleton]), static=True
+    )
+    rr.log("cleared/kept", rr.Points3D([[1, 1, 1]]), static=True)
+    rr.log("gone", rr.Clear(recursive=True), static=True)
+
+    set_time(0)
+    rr.log("cam", rr.Image(np.full((4, 6, 3), 50, np.uint8)))
+    rr.log("cam/boxes", rr.Boxes2D(mins=[[1, 1], [2, 2]], sizes=[[2, 1], [3, 2]], class_ids=[1, 2], labels=["mine"]))
+    rr.log("cam/discs", rr.Points2D([[1, 2], [3, 4]], radii=[2], colors=[[255, 0, 0], [0, 255, 0]]))
+    rr.log("cam/pose", rr.Points2D([[1, 2], [3, 4]], class_ids=[4], keypoint_ids=[0, 1]))
+    rr.log("cam/lines", rr.LineStrips2D([[[0, 0], [1, 0], [1, 1]], [[2, 2], [3, 3]]], colors=[[9, 9, 9]]))
+    rr.log("cam/arrows", rr.Arrows2D(vectors=[[30, 0]], origins=[[1, 1]]))
+    rr.log("mask", rr.SegmentationImage(np.array([[0, 1, 2], [300, 301, 1]], np.uint16)))
+    red = {"nv12": [81] * 8 + [90, 240] * 2, "yuy2": [81, 90, 81, 240] * 4}
+    for name, data in red.items():
+        pixels = np.array(data, np.uint8).tobytes()
+        rr.log("red/" + name, rr.Image(bytes=pixels, width=4, height=2, pixel_format=name.upper()))
+    if hasattr(rr, "EncodedDepthImage"):
+        for name, dtype in (("gray16", np.uint16), ("gray8", np.uint8)):
+            png = io.BytesIO()
+            Image.fromarray(np.full((4, 6), 200, dtype)).save(png, format="png")
+            rr.log("png/" + name, rr.EncodedDepthImage(blob=png.getvalue(), media_type="image/png", meter=1000.0))
+
+    depth = np.full((4, 6), 1000, np.uint16)
+    depth[0, 0] = 0
+    camera = {"focal_length": [100, 110], "principal_point": [3, 2], "width": 6, "height": 4}
+    rr.log("rig/camera", rr.Pinhole(**camera))
+    rr.log("rig/camera/depth", rr.DepthImage(depth, meter=1000.0))
+    rr.log("rig/camera/marks", rr.Points2D([[3, 2]]))
+    rr.log("cloud", rr.Points3D([[1, 2, 3], [4, 5, 6]], radii=[0.5], class_ids=[1, 2]))
+    rr.log("cloud", rr.InstancePoses3D(translations=[[10, 0, 0]]))
+    for name in ("a", "b"):
+        rr.log("geo/" + name, rr.GeoPoints(lat_lon=[[1, 2]]))
+
+    for name in ("own", "below"):
+        rr.log("cleared/" + name, rr.Boxes3D(half_sizes=[1, 1, 1]))
+    rr.log("cleared/below/points", rr.Points3D([[1, 1, 1]]))
+    rr.log("cleared/below/marks", rr.Points2D([[1, 1]]))
+    rr.log("cleared/kept", rr.Points3D.from_fields(colors=[[1, 2, 3]]))
+    rr.log("gone/points", rr.Points3D([[1, 1, 1]]))
+
+    set_time(1)
+    rr.log("rig/camera", rr.Pinhole(camera_xyz=rr.ViewCoordinates.FLU, **camera))
+    rr.log("cleared", rr.Clear(recursive=False))
+    rr.log("cleared/own", rr.Clear(recursive=False))
+    set_time(2)
+    rr.log("rig/camera/depth", rr.DepthImage(depth * 2, meter=1000.0))
+    rr.log("cleared", rr.Clear(recursive=True))
+    set_time(3)
+    rr.log("rig", rr.Clear(recursive=True))
+    # Forgotten positions do not come back with a color.
+    rr.log("cleared/below/points", rr.Points3D.from_fields(colors=[[1, 2, 3]]))
+    rr.log("cleared/below", rr.Boxes3D(half_sizes=[2, 2, 2]))
+    rr.disconnect()
+
+
+if sys.argv[1] in ("shapes", "overlays"):
+    {"shapes": write_shapes, "overlays": write_overlays}[sys.argv[1]](sys.argv[2])
     sys.exit()
 write_scene(sys.argv[1])
 if len(sys.argv) > 2:
