@@ -99,6 +99,12 @@ const ComponentColumn* Chunk::component(std::string_view name) const {
   return it == components.end() ? nullptr : &*it;
 }
 
+bool isPathSupported(std::string_view path) {
+  constexpr size_t kMaxLength = 1024;
+  constexpr int64_t kMaxDepth = 64;
+  return path.size() <= kMaxLength && std::count(path.begin(), path.end(), '/') <= kMaxDepth;
+}
+
 PJ::Expected<Chunk> decodeChunk(const arrow::RecordBatch& batch) {
   Chunk chunk;
   const auto entity = metadataValue(batch.schema()->metadata(), "entity_path");
@@ -106,6 +112,9 @@ PJ::Expected<Chunk> decodeChunk(const arrow::RecordBatch& batch) {
     return PJ::unexpected(std::string("chunk without an entity path"));
   }
   chunk.entity_path = entity->empty() || entity->front() != '/' ? "/" + *entity : *entity;
+  if (!isPathSupported(chunk.entity_path)) {
+    return PJ::unexpected("the entity path " + chunk.entity_path.substr(0, 40) + "... is too long or too deep");
+  }
   chunk.rows = batch.num_rows();
 
   for (int i = 0; i < batch.num_columns(); ++i) {
@@ -164,6 +173,11 @@ PJ::Expected<std::shared_ptr<const Chunk>> ChunkReader::read(const ChunkRef& ref
     recent_.pop_back();
   }
   return chunk;
+}
+
+std::shared_ptr<const Chunk> ChunkReader::readRow(const ChunkRef& ref, int64_t row) {
+  auto chunk = read(ref);
+  return chunk && row < (*chunk)->rows ? std::move(*chunk) : nullptr;
 }
 
 }  // namespace pj_rerun

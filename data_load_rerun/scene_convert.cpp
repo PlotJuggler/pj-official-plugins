@@ -20,9 +20,6 @@ using PJ::sdk::Vector3;
 constexpr uint8_t kSolid = 3;
 /// Rerun's default line width, in screen pixels.
 constexpr double kDefaultLineWidth = 1.5;
-/// Few bytes of poses can repeat a large mesh any number of times. No copy starts beyond this size, which is also what
-/// PlotJuggler accepts at most in one object.
-constexpr size_t kMaxBytes = size_t{512} << 20U;
 
 constexpr ComponentSpec kComponents[] = {
     {"Boxes3D:half_sizes", ValueType::kVec3, ComponentRole::kPrimary},
@@ -65,6 +62,7 @@ constexpr ComponentSpec kComponents[] = {
     {"Mesh3D:triangle_indices", ValueType::kIndices},
     {"Mesh3D:vertex_colors", ValueType::kU32},
     {"Mesh3D:albedo_factor", ValueType::kU32},
+    {"Mesh3D:class_ids", ValueType::kU16},
     {"Asset3D:blob", ValueType::kBlob, ComponentRole::kPrimary},
     {"Asset3D:media_type", ValueType::kText},
     {"Asset3D:albedo_factor", ValueType::kU32},
@@ -124,11 +122,29 @@ std::string sniffModelType(PJ::Span<const uint8_t> bytes) {
   return {};
 }
 
+bool isGltf(std::string_view media_type) {
+  return media_type == "model/gltf-binary" || media_type == "model/gltf+json";
+}
+
+/// The media type of an Asset3D; empty when PlotJuggler cannot load it.
+std::string modelType(const Archetype& asset, PJ::Span<const uint8_t> bytes) {
+  const ComponentRow logged = asset.row("media_type");
+  std::string type = readString(logged.column, logged.row).value_or("");
+  if (type.empty()) {
+    type = sniffModelType(bytes);
+  }
+  return isGltf(type) || type == "model/stl" || type == "model/obj" ? type : std::string{};
+}
+
 /// Converts the archetypes of one entity.
 class SceneBuilder {
  public:
-  SceneBuilder(const ComponentRows& rows, const ClassTable& classes, PJ::sdk::SceneEntity& out)
-      : rows_(rows), classes_(classes), poses_(Archetype(rows, "InstancePoses3D"), "translations"), out_(out) {}
+  SceneBuilder(const ComponentRows& rows, const ClassTable& classes, size_t max_bytes, PJ::sdk::SceneEntity& out)
+      : rows_(rows),
+        classes_(classes),
+        poses_(Archetype(rows, "InstancePoses3D"), "translations"),
+        out_(out),
+        bytes_left_(max_bytes) {}
 
   void addAll() {
     addBoxes();
@@ -148,15 +164,17 @@ class SceneBuilder {
 
   /// Whether another `bytes` may be written.
   bool spend(size_t bytes) {
-    const bool within = spent_ < kMaxBytes;
-    spent_ += bytes;
-    return within;
+    if (bytes > bytes_left_) {
+      return false;
+    }
+    bytes_left_ -= bytes;
+    return true;
   }
 
-  /// Calls draw(shape, transform, color) for each solid. Rerun pairs shapes with instance poses, and repeats the last
-  /// of the shorter list.
+  /// Calls draw(shape, transform, color), which writes `bytes`, for each solid. Rerun pairs shapes with instance poses,
+  /// and repeats the last of the shorter list.
   template <typename Draw>
-  void forEachSolid(const Archetype& from, std::string_view centers, int64_t shapes, Draw&& draw) {
+  void forEachSolid(const Archetype& from, std::string_view centers, int64_t shapes, size_t bytes, Draw&& draw) {
     if (shapes == 0) {
       return;
     }
@@ -167,6 +185,9 @@ class SceneBuilder {
       const auto pose = poses_.at(i);
       const auto local = own.at(shape);
       if (pose && local) {
+        if (!spend(bytes)) {
+          return;
+        }
         draw(shape, multiply(*pose, *local), style.color(i));
       }
     }
@@ -177,32 +198,36 @@ class SceneBuilder {
     const auto half_sizes = boxes.values<arrow::FloatType, 3>("half_sizes");
     const uint8_t* fill = boxes.values<arrow::UInt8Type>("fill_mode").at(0);
     if (fill != nullptr && *fill == kSolid) {
-      forEachSolid(boxes, "centers", half_sizes.count, [&](int64_t shape, const Affine& at, const ColorRGBA& color) {
-        addSolid(out_.cubes, at, *half_sizes.vector(shape), color);
-      });
+      forEachSolid(
+          boxes, "centers", half_sizes.count, sizeof(PJ::sdk::CubePrimitive),
+          [&](int64_t shape, const Affine& at, const ColorRGBA& color) {
+            addSolid(out_.cubes, at, *half_sizes.vector(shape), color);
+          });
       return;
     }
     PJ::sdk::LinePrimitive edges;
     edges.type = PJ::sdk::LineType::kLineList;
     setThickness(edges, nullptr);
-    forEachSolid(boxes, "centers", half_sizes.count, [&](int64_t shape, const Affine& at, const ColorRGBA& color) {
-      const Vector3 half = *half_sizes.vector(shape);
-      const auto first = static_cast<uint32_t>(edges.points.size());
-      // Bit k of a corner is its side along axis k: an edge joins two corners that differ in one bit.
-      for (uint32_t corner = 0; corner < 8; ++corner) {
-        const Vector3 local{
-            (corner & 1U) != 0 ? half.x : -half.x, (corner & 2U) != 0 ? half.y : -half.y,
-            (corner & 4U) != 0 ? half.z : -half.z};
-        edges.points.push_back(toPoint(apply(at, local)));
-        edges.colors.push_back(color);
-        for (uint32_t axis = 1; axis < 8; axis <<= 1U) {
-          if ((corner & axis) == 0) {
-            edges.indices.push_back(first + corner);
-            edges.indices.push_back(first + corner + axis);
+    constexpr size_t kBoxBytes = 8 * (sizeof(Point3) + sizeof(ColorRGBA)) + 24 * sizeof(uint32_t);
+    forEachSolid(
+        boxes, "centers", half_sizes.count, kBoxBytes, [&](int64_t shape, const Affine& at, const ColorRGBA& color) {
+          const Vector3 half = *half_sizes.vector(shape);
+          const auto first = static_cast<uint32_t>(edges.points.size());
+          // Bit k of a corner is its side along axis k: an edge joins two corners that differ in one bit.
+          for (uint32_t corner = 0; corner < 8; ++corner) {
+            const Vector3 local{
+                (corner & 1U) != 0 ? half.x : -half.x, (corner & 2U) != 0 ? half.y : -half.y,
+                (corner & 4U) != 0 ? half.z : -half.z};
+            edges.points.push_back(toPoint(apply(at, local)));
+            edges.colors.push_back(color);
+            for (uint32_t axis = 1; axis < 8; axis <<= 1U) {
+              if ((corner & axis) == 0) {
+                edges.indices.push_back(first + corner);
+                edges.indices.push_back(first + corner + axis);
+              }
+            }
           }
-        }
-      }
-    });
+        });
     if (!edges.points.empty()) {
       edges.color = edges.colors.front();
       out_.lines.push_back(std::move(edges));
@@ -212,9 +237,11 @@ class SceneBuilder {
   void addEllipsoids() {
     const Archetype ellipsoids(rows_, "Ellipsoids3D");
     const auto half_sizes = ellipsoids.values<arrow::FloatType, 3>("half_sizes");
-    forEachSolid(ellipsoids, "centers", half_sizes.count, [&](int64_t shape, const Affine& at, const ColorRGBA& color) {
-      addSolid(out_.spheres, at, *half_sizes.vector(shape), color);
-    });
+    forEachSolid(
+        ellipsoids, "centers", half_sizes.count, sizeof(PJ::sdk::SpherePrimitive),
+        [&](int64_t shape, const Affine& at, const ColorRGBA& color) {
+          addSolid(out_.spheres, at, *half_sizes.vector(shape), color);
+        });
   }
 
   void addCylinders() {
@@ -224,10 +251,12 @@ class SceneBuilder {
     if (radii.count == 0) {
       return;
     }
-    forEachSolid(cylinders, "centers", lengths.count, [&](int64_t shape, const Affine& at, const ColorRGBA& color) {
-      const double radius = *radii.at(shape);
-      addSolid(out_.cylinders, at, {radius, radius, *lengths.at(shape) / 2.0}, color);
-    });
+    forEachSolid(
+        cylinders, "centers", lengths.count, sizeof(PJ::sdk::CylinderPrimitive),
+        [&](int64_t shape, const Affine& at, const ColorRGBA& color) {
+          const double radius = *radii.at(shape);
+          addSolid(out_.cylinders, at, {radius, radius, *lengths.at(shape) / 2.0}, color);
+        });
   }
 
   /// A capsule goes from its translation, the center of one cap, along +z to the center of the other.
@@ -238,14 +267,17 @@ class SceneBuilder {
     if (radii.count == 0) {
       return;
     }
-    forEachSolid(capsules, "translations", lengths.count, [&](int64_t shape, const Affine& at, const ColorRGBA& color) {
-      const double radius = *radii.at(shape);
-      const double length = *lengths.at(shape);
-      const auto alongZ = [&](double z) { return multiply(at, Affine{kIdentity3, {0, 0, z}}); };
-      addSolid(out_.cylinders, alongZ(length / 2), {radius, radius, length / 2}, color);
-      addSolid(out_.spheres, alongZ(0), {radius, radius, radius}, color);
-      addSolid(out_.spheres, alongZ(length), {radius, radius, radius}, color);
-    });
+    constexpr size_t kCapsuleBytes = sizeof(PJ::sdk::CylinderPrimitive) + 2 * sizeof(PJ::sdk::SpherePrimitive);
+    forEachSolid(
+        capsules, "translations", lengths.count, kCapsuleBytes,
+        [&](int64_t shape, const Affine& at, const ColorRGBA& color) {
+          const double radius = *radii.at(shape);
+          const double length = *lengths.at(shape);
+          const auto alongZ = [&](double z) { return multiply(at, Affine{kIdentity3, {0, 0, z}}); };
+          addSolid(out_.cylinders, alongZ(length / 2), {radius, radius, length / 2}, color);
+          addSolid(out_.spheres, alongZ(0), {radius, radius, radius}, color);
+          addSolid(out_.spheres, alongZ(length), {radius, radius, radius}, color);
+        });
   }
 
   template <typename Primitive>
@@ -281,6 +313,9 @@ class SceneBuilder {
       if (!rotation) {
         continue;  // it points nowhere
       }
+      if (!spend(sizeof(PJ::sdk::ArrowPrimitive))) {
+        return;
+      }
       const double length = lengthOf(vector);
       const float* radius = radii.at(i);
       PJ::sdk::ArrowPrimitive arrow;
@@ -305,6 +340,9 @@ class SceneBuilder {
       return;
     }
     lines.instances("strips").forEachStrip<3>([&](int64_t i, const auto& points) {
+      if (!spend(sizeof(PJ::sdk::LinePrimitive) + static_cast<size_t>(points.count) * sizeof(Point3))) {
+        return;
+      }
       PJ::sdk::LinePrimitive line;
       line.type = PJ::sdk::LineType::kLineStrip;
       setThickness(line, radii.at(i));
@@ -348,7 +386,7 @@ class SceneBuilder {
       }
     }
     const uint32_t* albedo = logged.values<arrow::UInt32Type>("albedo_factor").at(0);
-    mesh.color = albedo == nullptr ? kDefaultColor : toColor(*albedo);
+    mesh.color = albedo == nullptr ? InstanceStyle(logged, classes_).color(0) : toColor(*albedo);
 
     const size_t bytes = static_cast<size_t>(positions.count) * sizeof(Point3) +
                          mesh.colors.size() * sizeof(ColorRGBA) + mesh.indices.size() * sizeof(uint32_t);
@@ -367,12 +405,15 @@ class SceneBuilder {
     if (!bytes || bytes->empty()) {
       return;
     }
-    const ComponentRow media_type = asset.row("media_type");
     PJ::sdk::ModelPrimitive model;
-    model.media_type = readString(media_type.column, media_type.row).value_or("");
+    model.media_type = modelType(asset, *bytes);
     if (model.media_type.empty()) {
-      model.media_type = sniffModelType(*bytes);
+      return;
     }
+    // PlotJuggler turns glTF models from y up to z up, (x, y, z) -> (x, -z, y), before their scale and pose; Rerun does
+    // not. This turns them back.
+    constexpr Matrix3 kYUpFromZUp = {1, 0, 0, 0, 0, -1, 0, 1, 0};
+    const bool is_gltf = isGltf(model.media_type);
     if (const uint32_t* albedo = asset.values<arrow::UInt32Type>("albedo_factor").at(0)) {
       model.color = toColor(*albedo);
       model.override_color = true;
@@ -383,8 +424,10 @@ class SceneBuilder {
       if (parts) {
         out_.models.push_back(model);
         auto& placed = out_.models.back();
-        placed.pose = {pose->translation, toQuaternion(parts->rotation)};
-        placed.scale = parts->scale;
+        const Vector3& scale = parts->scale;
+        placed.pose = {
+            pose->translation, toQuaternion(is_gltf ? multiply(parts->rotation, kYUpFromZUp) : parts->rotation)};
+        placed.scale = is_gltf ? Vector3{scale.x, scale.z, scale.y} : scale;
         placed.data.assign(bytes->begin(), bytes->end());
       }
     }
@@ -394,7 +437,7 @@ class SceneBuilder {
   const ClassTable& classes_;
   Transforms poses_;
   PJ::sdk::SceneEntity& out_;
-  size_t spent_ = 0;
+  size_t bytes_left_;
 };
 
 }  // namespace
@@ -404,15 +447,22 @@ const ComponentTable& sceneComponents() {
   return kTable;
 }
 
+bool hasUnsupportedAsset(const ComponentRows& rows) {
+  const Archetype asset(rows, "Asset3D");
+  const ComponentRow blob = asset.row("blob");
+  const auto bytes = readBlob(blob.column, blob.row);
+  return bytes && !bytes->empty() && modelType(asset, *bytes).empty();
+}
+
 PJ::sdk::SceneEntities makeSceneEntities(
-    const ComponentRows& rows, const ClassTable& classes, std::string id, std::string frame) {
+    const ComponentRows& rows, const ClassTable& classes, std::string id, std::string frame, size_t max_bytes) {
   PJ::sdk::SceneEntities scene;
   auto& entity = scene.entities.emplace_back();
   entity.id = std::move(id);
   entity.frame_id = std::move(frame);
   // Unstamped and locked to its frame: PlotJuggler places it with the transforms at the cursor, as Rerun does.
   entity.frame_locked = true;
-  SceneBuilder(rows, classes, entity).addAll();
+  SceneBuilder(rows, classes, max_bytes, entity).addAll();
   return scene;
 }
 

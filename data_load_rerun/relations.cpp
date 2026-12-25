@@ -53,6 +53,44 @@ bool Latest::clear() {
   return true;
 }
 
+bool isNew(const Latest& latest, const RowView& view) {
+  return latest.row && latest.row->chunk == view.chunk && latest.row->row == view.row;
+}
+
+ComponentRows rowsOf(const LatestComponents& latest) {
+  ComponentRows rows;
+  for (const auto& [component, value] : latest) {
+    rows[component] = {value.column(component), value.index()};
+  }
+  return rows;
+}
+
+bool updateTogether(
+    LatestComponents& latest, const RowView& view, const std::function<bool(std::string_view)>& belongs) {
+  const auto& components = view.chunk->components;
+  const auto is_logged = [&](const ComponentColumn& c) { return belongs(c.name) && !c.data->IsNull(view.row); };
+  if (std::none_of(components.begin(), components.end(), is_logged)) {
+    return false;
+  }
+  if (!view.ref.keeps_unlogged) {
+    if (!view.is_static && std::any_of(latest.begin(), latest.end(), [&](const auto& entry) {
+          return belongs(entry.first) && entry.second.row->is_static;
+        })) {
+      return false;
+    }
+    std::erase_if(latest, [&](const auto& entry) { return belongs(entry.first); });
+  }
+  bool changed = false;
+  for (const auto& component : components) {
+    if (is_logged(component)) {
+      Latest& value = latest[component.name];
+      value.update(view, component.name);
+      changed = changed || isNew(value, view);
+    }
+  }
+  return changed;
+}
+
 Relations::Relations(
     const RecordingInfo& recording, ChunkReader& reader, const TimelineInfo& timeline, PJ::Timestamp static_time) {
   std::map<std::string, EntityInfo> shared;
@@ -80,16 +118,17 @@ Relations::Relations(
   // A camera can be cleared, by an entity that comes after it.
   for (const auto& [path, entity] : shared) {
     const auto hidden = hiddenRowsOf(path);
-    Latest logged;  // the row of the current pinhole
+    LatestComponents logged;  // of the current pinhole
     Latest frame;
     std::vector<PinholeChange> changes;
     const auto addChange = [&, path = path](PJ::Timestamp time, const RowId& id) {
       PinholeChange now{
           .time = time,
           .id = id,
-          .pinhole = logged.row ? readPinhole(*logged.row->chunk, logged.row->row) : std::nullopt,
-          .frame = readString(frame.column(kFrame), frame.index()).value_or(path)};
-      if (changes.empty() ? logged.row.has_value()
+          .pinhole = readPinhole(rowsOf(logged)),
+          .entity = path,
+          .frame = readString(frame.column(kFrame), frame.index())};
+      if (changes.empty() ? !logged.empty()
                           : now.pinhole != changes.back().pinhole || now.frame != changes.back().frame) {
         changes.push_back(std::move(now));
       }
@@ -101,14 +140,12 @@ Relations::Relations(
             return true;
           }
           frame.update(view, kFrame);
-          if (hasPinhole(*view.chunk, view.row) && !(logged.row && logged.row->is_static && !view.is_static)) {
-            logged.row = view;
-          }
+          (void)updateTogether(logged, view, isPinholeComponent);
           addChange(view.time, view.is_static ? RowId{} : idOf(view));
           return true;
         },
         [&](const Event& clear) {
-          logged.clear();
+          std::erase_if(logged, [](auto& entry) { return entry.second.clear(); });
           frame.clear();
           addChange(clear.time, clear.id);
           return true;

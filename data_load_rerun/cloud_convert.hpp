@@ -18,10 +18,19 @@ namespace pj_rerun {
 /// The components makePointCloud() reads.
 [[nodiscard]] const ComponentTable& cloudComponents();
 
-/// The Points3D of an entity: x, y, z and, when logged, rgba (also from the class), radius and class_id. It has no
-/// points when there is nothing to draw. `storage` receives them; nullopt when they are too many for a cloud.
+/// The optional fields of a point cloud.
+struct CloudFields {
+  bool rgba = false;
+  bool radius = false;
+  bool class_id = false;
+};
+
+/// The Points3D of an entity: x, y, z and, when logged or in `always`, rgba (also from the class), radius and class_id.
+/// PlotJuggler takes the fields of a topic from its first cloud. It has no points when there is nothing to draw.
+/// `storage` receives them; nullopt when they are too many for a cloud.
 [[nodiscard]] std::optional<PJ::sdk::PointCloud> makePointCloud(
-    const ComponentRows& rows, const ClassTable& classes, std::vector<uint8_t>& storage);
+    const ComponentRows& rows, const ClassTable& classes, std::vector<uint8_t>& storage,
+    const CloudFields& always = {});
 
 /// `rerun.encodings.ViewDir`
 enum class ViewDir : uint8_t { kUp = 1, kDown = 2, kRight = 3, kLeft = 4, kForward = 5, kBack = 6 };
@@ -36,10 +45,9 @@ struct Pinhole {
   bool operator==(const Pinhole&) const = default;
 };
 
-/// Whether a row logs a Pinhole. Such a row replaces all of the one before.
-[[nodiscard]] bool hasPinhole(const Chunk& chunk, int64_t row);
-/// nullopt when the row has no usable one.
-[[nodiscard]] std::optional<Pinhole> readPinhole(const Chunk& chunk, int64_t row);
+[[nodiscard]] bool isPinholeComponent(std::string_view component);
+/// nullopt when the components make up no usable one.
+[[nodiscard]] std::optional<Pinhole> readPinhole(const ComponentRows& rows);
 
 /// The pixels of a depth image in the 3D frame of its camera, in meters. Those without a depth are left out. Arguments
 /// as for makeDepthImage().

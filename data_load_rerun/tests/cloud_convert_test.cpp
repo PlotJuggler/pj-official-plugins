@@ -15,8 +15,9 @@ using Xyz = std::array<float, 3>;
 
 class LoggedCloud : public Logged<LoggedCloud> {
  public:
-  [[nodiscard]] std::optional<PJ::sdk::PointCloud> cloud(const ClassTable& classes = {}) {
-    return makePointCloud(rows(), classes, storage_);
+  [[nodiscard]] std::optional<PJ::sdk::PointCloud> cloud(
+      const ClassTable& classes = {}, const CloudFields& always = {}) {
+    return makePointCloud(rows(), classes, storage_, always);
   }
 
  private:
@@ -37,6 +38,7 @@ TEST(CloudConvertTest, ExtraFieldsAndClassColors) {
   const auto plain = logged.cloud();
   ASSERT_TRUE(plain);
   EXPECT_EQ(plain->point_step, 12U);
+  EXPECT_EQ(logged.cloud({}, {.rgba = true, .radius = true, .class_id = true})->point_step, 22U);
 
   logged.add("Points3D:radii", 1, {0.5F}).add<arrow::UInt16Builder>("Points3D:class_ids", 1, {7, 8});
   const auto cloud = logged.cloud({{7, {PJ::sdk::ColorRGBA{1, 2, 3, 255}, ""}}});
@@ -116,21 +118,19 @@ TEST(CloudConvertTest, DepthThatIsNoNumberIsLeftOut) {
   EXPECT_EQ(at<float>(*cloud, 0, 8), 2.0F);
 }
 
-std::optional<Pinhole> pinholeOf(const std::vector<float>& matrix, const std::vector<uint8_t>& axes) {
+std::optional<Pinhole> pinholeOf(
+    const std::vector<float>& matrix, const std::vector<uint8_t>& axes, const std::vector<float>& resolution = {}) {
   LoggedCloud logged;
-  logged.add("Pinhole:image_from_camera", 9, matrix).add<arrow::UInt8Builder>("Pinhole:camera_xyz", 3, axes);
-  Chunk chunk;
-  chunk.rows = 1;
-  for (const auto& [name, row] : logged.rows()) {
-    chunk.components.push_back(*row.column);
-  }
-  EXPECT_TRUE(hasPinhole(chunk, 0));
-  return readPinhole(chunk, 0);
+  logged.add("Pinhole:image_from_camera", 9, matrix)
+      .add<arrow::UInt8Builder>("Pinhole:camera_xyz", 3, axes)
+      .add("Pinhole:resolution", 2, resolution);
+  return readPinhole(logged.rows());
 }
 
 TEST(CloudConvertTest, PinholeIsChecked) {
   const std::vector<float> matrix = {100, 0, 0, 0, 110, 0, 3, 2, 1};
   EXPECT_EQ(pinholeOf(matrix, {}), kCamera);
+  EXPECT_EQ(pinholeOf(matrix, {}, {INFINITY, 4}), kCamera);
   const auto turned = pinholeOf(matrix, {5, 4, 1});
   ASSERT_TRUE(turned);
   EXPECT_EQ(turned->axes, (std::array<ViewDir, 3>{ViewDir::kForward, ViewDir::kLeft, ViewDir::kUp}));

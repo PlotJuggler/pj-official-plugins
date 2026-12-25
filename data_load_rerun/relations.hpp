@@ -45,6 +45,19 @@ struct Latest {
   }
 };
 
+/// Whether `view` just set `latest`, i.e. the row logs that component and no static value hides it.
+[[nodiscard]] bool isNew(const Latest& latest, const RowView& view);
+
+/// The latest value of each component of something that several of them make up.
+using LatestComponents = std::map<std::string, Latest>;
+[[nodiscard]] ComponentRows rowsOf(const LatestComponents& latest);
+
+/// Takes a row of a transform, instance pose or pinhole, whose components `belongs` accepts, into `latest`. The row
+/// replaces the one before as a whole, or only the components it logs: see ChunkRef::keeps_unlogged. Returns whether it
+/// changed something.
+bool updateTogether(
+    LatestComponents& latest, const RowView& view, const std::function<bool(std::string_view)>& belongs);
+
 struct ClearEvent {
   PJ::Timestamp time = 0;
   RowId id;
@@ -56,7 +69,8 @@ struct PinholeChange {
   PJ::Timestamp time = 0;
   RowId id;
   std::optional<Pinhole> pinhole;
-  std::string frame;  ///< The name given by CoordinateFrame, else the path of the entity.
+  std::string entity;                ///< The path of the entity with the camera.
+  std::optional<std::string> frame;  ///< The name given by its CoordinateFrame.
 };
 
 /// Something that happens to an entity between its rows.

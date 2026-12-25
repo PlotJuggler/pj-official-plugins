@@ -72,7 +72,7 @@ float along(ViewDir axis, const std::array<float, 3>& rdf) {
   return 0;
 }
 
-constexpr const char* kPinholeComponents[] = {
+constexpr std::string_view kPinholeComponents[] = {
     "Pinhole:image_from_camera", "Pinhole:resolution", "Pinhole:camera_xyz", "Pinhole:child_frame",
     "Pinhole:parent_frame"};
 
@@ -84,7 +84,7 @@ const ComponentTable& cloudComponents() {
 }
 
 std::optional<PJ::sdk::PointCloud> makePointCloud(
-    const ComponentRows& rows, const ClassTable& classes, std::vector<uint8_t>& storage) {
+    const ComponentRows& rows, const ClassTable& classes, std::vector<uint8_t>& storage, const CloudFields& always) {
   const Archetype points(rows, "Points3D");
   auto positions = points.values<arrow::FloatType, 3>("positions");
   const auto radii = points.values<arrow::FloatType>("radii");
@@ -92,9 +92,9 @@ std::optional<PJ::sdk::PointCloud> makePointCloud(
   const InstanceStyle style(points, classes);
 
   PJ::sdk::PointCloud cloud = emptyCloud();
-  const uint32_t rgba_at = style.hasColors() ? addField(cloud, "rgba", Datatype::kUint32) : 0;
-  const uint32_t radius_at = radii.count > 0 ? addField(cloud, "radius", Datatype::kFloat32) : 0;
-  const uint32_t class_at = class_ids.count > 0 ? addField(cloud, "class_id", Datatype::kUint16) : 0;
+  const uint32_t rgba_at = always.rgba || style.hasColors() ? addField(cloud, "rgba", Datatype::kUint32) : 0;
+  const uint32_t radius_at = always.radius || radii.count > 0 ? addField(cloud, "radius", Datatype::kFloat32) : 0;
+  const uint32_t class_at = always.class_id || class_ids.count > 0 ? addField(cloud, "class_id", Datatype::kUint16) : 0;
   if (!fits(cloud, static_cast<uint64_t>(positions.count))) {
     return std::nullopt;
   }
@@ -107,7 +107,7 @@ std::optional<PJ::sdk::PointCloud> makePointCloud(
     positions.count = 0;
   }
 
-  storage.resize(static_cast<size_t>(positions.count) * cloud.point_step);
+  storage.assign(static_cast<size_t>(positions.count) * cloud.point_step, 0);
   uint8_t* out = storage.data();
   for (int64_t i = 0; i < positions.count; ++i, out += cloud.point_step) {
     if (posed) {
@@ -123,10 +123,10 @@ std::optional<PJ::sdk::PointCloud> makePointCloud(
       const std::array<uint8_t, 4> rgba = {color.r, color.g, color.b, color.a};
       std::memcpy(out + rgba_at, rgba.data(), sizeof(rgba));
     }
-    if (radius_at != 0) {
+    if (radius_at != 0 && radii.count > 0) {
       std::memcpy(out + radius_at, radii.at(i), sizeof(float));
     }
-    if (class_at != 0) {
+    if (class_at != 0 && class_ids.count > 0) {
       std::memcpy(out + class_at, class_ids.at(i), sizeof(uint16_t));
     }
   }
@@ -134,17 +134,14 @@ std::optional<PJ::sdk::PointCloud> makePointCloud(
   return cloud;
 }
 
-bool hasPinhole(const Chunk& chunk, int64_t row) {
-  return std::any_of(std::begin(kPinholeComponents), std::end(kPinholeComponents), [&](const char* name) {
-    const auto* column = chunk.component(name);
-    return column != nullptr && !column->data->IsNull(row);
-  });
+bool isPinholeComponent(std::string_view component) {
+  return std::find(std::begin(kPinholeComponents), std::end(kPinholeComponents), component) !=
+         std::end(kPinholeComponents);
 }
 
-std::optional<Pinhole> readPinhole(const Chunk& chunk, int64_t row) {
-  const auto instances = [&](const char* name) { return instancesOf({chunk.component(name), row}); };
-  const Instances matrix = instances("Pinhole:image_from_camera");
-  const auto m = valuesOf<arrow::FloatType, 9>(matrix.array, matrix.first, matrix.count).numbers(0);
+std::optional<Pinhole> readPinhole(const ComponentRows& rows) {
+  const Archetype logged(rows, "Pinhole");
+  const auto m = logged.values<arrow::FloatType, 9>("image_from_camera").numbers(0);
   if (!m || !std::all_of(m->begin(), m->end(), [](double v) { return std::isfinite(v); }) || (*m)[0] == 0 ||
       (*m)[4] == 0) {
     return std::nullopt;
@@ -153,13 +150,13 @@ std::optional<Pinhole> readPinhole(const Chunk& chunk, int64_t row) {
   // Column-major.
   out.focal_length = {(*m)[0], (*m)[4]};
   out.principal_point = {(*m)[6], (*m)[7]};
-  const Instances resolution = instances("Pinhole:resolution");
-  out.resolution = valuesOf<arrow::FloatType, 2>(resolution.array, resolution.first, resolution.count).numbers(0);
-  if (out.resolution && !((*out.resolution)[0] > 0 && (*out.resolution)[1] > 0)) {
+  out.resolution = logged.values<arrow::FloatType, 2>("resolution").numbers(0);
+  if (out.resolution && !std::all_of(out.resolution->begin(), out.resolution->end(), [](double v) {
+        return std::isfinite(v) && v > 0;
+      })) {
     out.resolution.reset();
   }
-  const Instances axes = instances("Pinhole:camera_xyz");
-  if (const uint8_t* dirs = valuesOf<arrow::UInt8Type, 3>(axes.array, axes.first, axes.count).at(0)) {
+  if (const uint8_t* dirs = logged.values<arrow::UInt8Type, 3>("camera_xyz").at(0)) {
     unsigned used = 0;
     for (size_t i = 0; i < 3; ++i) {
       if (dirs[i] < 1 || dirs[i] > 6) {

@@ -66,7 +66,8 @@ std::optional<double> toDouble(const PJ::sdk::ValueRef& value) {
 
 /// The `N` numbers of the first instance of a fixed-size vector component.
 template <size_t N>
-std::optional<std::array<double, N>> readVector(const ComponentColumn* column, int64_t row) {
+std::optional<std::array<double, N>> readVector(const ComponentRow& at) {
+  const auto& [column, row] = at;
   const auto index = firstInstance(column, row);
   if (!index) {
     return std::nullopt;
@@ -356,7 +357,9 @@ std::optional<std::string> sniffImageEncoding(PJ::Span<const uint8_t> bytes) {
 bool isDepthSupported(const ImageFormat& format, size_t size) {
   const size_t channel = channelSize(format.channel_datatype);
   const uint64_t count = static_cast<uint64_t>(format.width) * format.height;
-  return channel != 0 && count != 0 && size / channel >= count;
+  // A row of the image has up to 4 bytes per pixel, in a 32-bit size.
+  return channel != 0 && count != 0 && size / channel >= count &&
+         format.width <= std::numeric_limits<uint32_t>::max() / sizeof(float);
 }
 
 std::optional<PJ::sdk::Image> makeDepthImage(
@@ -368,7 +371,7 @@ std::optional<PJ::sdk::Image> makeDepthImage(
   const size_t size = channelSize(format.channel_datatype);
   const uint64_t count = static_cast<uint64_t>(format.width) * format.height;
   const bool is_float = format.channel_datatype >= kF16;
-  const double units_per_meter = meter && *meter > 0 ? *meter : (is_float ? 1.0 : 1000.0);
+  const double units_per_meter = meter && std::isfinite(*meter) && *meter > 0 ? *meter : (is_float ? 1.0 : 1000.0);
 
   PJ::sdk::Image depth;
   depth.width = format.width;
@@ -460,19 +463,16 @@ std::optional<PJ::sdk::Image> makeSegmentationImage(
   return image;
 }
 
-std::optional<RowTransform> readTransform(const Chunk& chunk, int64_t row) {
-  const bool logged = std::any_of(chunk.components.begin(), chunk.components.end(), [&](const ComponentColumn& c) {
-    // Rerun up to 0.27 kept the length of the drawn axes here.
-    return c.name.rfind("Transform3D:", 0) == 0 && c.name != "Transform3D:axis_length" && !c.data->IsNull(row);
-  });
-  if (!logged) {
-    return std::nullopt;
-  }
-  const auto column = [&](const char* field) { return chunk.component(std::string("Transform3D:") + field); };
+bool isTransformComponent(std::string_view component) {
+  // Rerun up to 0.27 kept the length of the drawn axes here.
+  return component.rfind("Transform3D:", 0) == 0 && component != "Transform3D:axis_length";
+}
 
+std::optional<RowTransform> readTransform(const ComponentRows& rows) {
+  const Archetype logged(rows, "Transform3D");
   const auto linear = composeLinear(
-      readVector<4>(column("rotation_axis_angle"), row), readVector<4>(column("quaternion"), row),
-      readVector<3>(column("scale"), row), readVector<9>(column("mat3x3"), row));
+      readVector<4>(logged.row("rotation_axis_angle")), readVector<4>(logged.row("quaternion")),
+      readVector<3>(logged.row("scale")), readVector<9>(logged.row("mat3x3")));
   if (!linear) {
     return std::nullopt;
   }
@@ -485,21 +485,33 @@ std::optional<RowTransform> readTransform(const Chunk& chunk, int64_t row) {
   RowTransform out;
   out.lost_scale = !rigid;
   out.rotation = toQuaternion(*rotation);
-  if (const auto v = readVector<3>(column("translation"), row)) {
+  if (const auto v = readVector<3>(logged.row("translation"))) {
     out.translation = {(*v)[0], (*v)[1], (*v)[2]};
   }
   constexpr double kChildFromParent = 2;
-  if (readNumber(column("relation"), row) == kChildFromParent) {
-    const Matrix3& r = *rotation;
+  const ComponentRow relation = logged.row("relation");
+  const auto parts = decompose(*linear);
+  if (parts && readNumber(relation.column, relation.row) == kChildFromParent) {
+    const Matrix3& r = parts->rotation;
+    const auto& s = parts->scale;
     const auto t = out.translation;
     out.translation = {
-        -(r[0] * t.x + r[1] * t.y + r[2] * t.z), -(r[3] * t.x + r[4] * t.y + r[5] * t.z),
-        -(r[6] * t.x + r[7] * t.y + r[8] * t.z)};
+        -(r[0] * t.x + r[1] * t.y + r[2] * t.z) / s.x, -(r[3] * t.x + r[4] * t.y + r[5] * t.z) / s.y,
+        -(r[6] * t.x + r[7] * t.y + r[8] * t.z) / s.z};
     out.rotation = {-out.rotation.x, -out.rotation.y, -out.rotation.z, out.rotation.w};
   }
-  out.parent_frame = readString(column("parent_frame"), row);
-  out.child_frame = readString(column("child_frame"), row);
   return out;
+}
+
+std::string videoFormat(std::optional<double> codec) {
+  // Fourcc codes.
+  if (codec == double{0x61766331}) {
+    return "h264";
+  }
+  if (codec == double{0x68657631}) {
+    return "h265";
+  }
+  return codec == double{0x61763031} ? "av1" : "";
 }
 
 PJ::sdk::Log::Level logLevel(std::string_view level) {

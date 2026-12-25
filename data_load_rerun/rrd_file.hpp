@@ -27,6 +27,9 @@ struct ChunkRef {
   uint64_t size = 0;
   uint64_t uncompressed_size = 0;
   bool lz4 = false;
+  /// Written before Rerun 0.28: a row of a transform, instance pose or pinhole keeps the components it does not log.
+  /// Later ones replace the previous row as a whole.
+  bool keeps_unlogged = false;
 };
 
 struct ChunkMessage {

@@ -36,7 +36,8 @@ struct ChunkInfo {
 
 struct ComponentInfo {
   std::string component_type;
-  std::vector<LeafSpec> leaves;  ///< The plottable values of one instance; empty when there is none.
+  std::vector<LeafSpec> leaves;  ///< The plottable values of one instance; empty when there is none or are too many.
+  uint64_t leaf_count = 0;       ///< Also when they are too many.
   int64_t max_instances = 0;
 };
 

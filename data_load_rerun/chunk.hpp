@@ -62,6 +62,9 @@ struct Chunk {
   [[nodiscard]] const ComponentColumn* component(std::string_view name) const;
 };
 
+/// Whether an entity path, which starts with '/', is short and shallow enough to be walked up segment by segment.
+[[nodiscard]] bool isPathSupported(std::string_view path);
+
 [[nodiscard]] PJ::Expected<Chunk> decodeChunk(const arrow::RecordBatch& batch);
 
 /// Decodes chunks and keeps the few most recent: one chunk holds many rows (images, clouds) that viewers fetch one
@@ -71,6 +74,9 @@ class ChunkReader {
   explicit ChunkReader(std::shared_ptr<RrdFile> file) : file_(std::move(file)) {}
 
   [[nodiscard]] PJ::Expected<std::shared_ptr<const Chunk>> read(const ChunkRef& ref);
+  /// The chunk, if it can still be read and holds `row`: the file may have been written again since `row` was found.
+  /// Else nullptr.
+  [[nodiscard]] std::shared_ptr<const Chunk> readRow(const ChunkRef& ref, int64_t row);
 
  private:
   static constexpr size_t kCapacity = 4;

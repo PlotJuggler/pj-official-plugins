@@ -95,7 +95,7 @@ std::string envelope(const std::string& recording_id) {
 /// Runs every conversion the import and the lazy fetches do on a row; returns how many gave a result.
 size_t convertRow(const RowView& view) {
   const Chunk& chunk = *view.chunk;
-  size_t converted = readTransform(chunk, view.row) ? 1 : 0;
+  size_t converted = 0;
   std::vector<uint8_t> storage;
   for (const auto& component : chunk.components) {
     const LeafReader reader(component.data->values());
@@ -128,6 +128,7 @@ size_t convertRow(const RowView& view) {
   for (const auto& component : chunk.components) {
     rows[component.name] = {&component, view.row};
   }
+  converted += readTransform(rows) ? 1 : 0;
   const auto classes = readAnnotationContext(chunk.component("AnnotationContext:context"), view.row);
   const auto shapes = makeSceneEntities(rows, classes, "id", "frame");
   const auto annotations = makeImageAnnotations(rows, classes, "image", view.time);
@@ -136,7 +137,7 @@ size_t convertRow(const RowView& view) {
   if (const auto cloud = makePointCloud(rows, classes, storage)) {
     converted += PJ::serializePointCloud(*cloud).empty() ? 0 : 1;
   }
-  const auto pinhole = readPinhole(chunk, view.row);
+  const auto pinhole = readPinhole(rows);
   converted += pinhole ? 1 : 0;
   if (depth && depth_format) {
     // Cameras are logged on other entities.
@@ -161,6 +162,48 @@ TEST(RrdFileTest, IntactFileHasNoDamage) {
     EXPECT_EQ((*file)->damage(), "") << name;
     EXPECT_FALSE((*file)->chunks().empty()) << name;
   }
+}
+
+// What a lazy fetch finds when the file was written again.
+TEST(RrdFileTest, RowsAreCheckedWhenAChunkIsReadAgain) {
+  const auto file = RrdFile::open(std::string(RERUN_TEST_DATA_DIR) + "/scene_0.47.0.rrd");
+  ASSERT_TRUE(file) << file.error();
+  ChunkReader reader(*file);
+  ChunkRef ref = (*file)->chunks().at(0).ref;
+  const auto chunk = reader.read(ref);
+  ASSERT_TRUE(chunk) << chunk.error();
+  EXPECT_NE(reader.readRow(ref, (*chunk)->rows - 1), nullptr);
+  EXPECT_EQ(reader.readRow(ref, (*chunk)->rows), nullptr);
+  ref.offset += 1;
+  EXPECT_EQ(reader.readRow(ref, 0), nullptr);
+}
+
+TEST(RrdFileTest, ImplausibleSizesAreRefused) {
+  const auto file = RrdFile::open(std::string(RERUN_TEST_DATA_DIR) + "/scene_0.47.0.rrd");
+  ASSERT_TRUE(file) << file.error();
+  ChunkRef ref = (*file)->chunks().at(0).ref;
+  ref.uncompressed_size = (uint64_t{2} << 30U) + 1;
+  const auto batch = (*file)->readBatch(ref);
+  ASSERT_FALSE(batch);
+  EXPECT_NE(batch.error().find("implausible"), std::string::npos) << batch.error();
+}
+
+TEST(LeafSpecsTest, NestedListsAreCountedBeforeTheyAreListed) {
+  const auto nested = [](std::shared_ptr<arrow::DataType> type, int depth) {
+    for (int i = 0; i < depth; ++i) {
+      type = arrow::fixed_size_list(type, 64);
+    }
+    return type;
+  };
+  EXPECT_EQ(leafSpecs(*nested(arrow::float32(), 2), "").size(), 4096U);
+  EXPECT_EQ(countLeaves(*nested(arrow::float32(), 5)), 1U << 30U);
+  EXPECT_EQ(countLeaves(*nested(arrow::float32(), 20)), uint64_t{1} << 32U);
+  EXPECT_TRUE(leafSpecs(*nested(arrow::float32(), 20), "").empty());
+  // Nothing to plot in it, however often it repeats.
+  EXPECT_TRUE(leafSpecs(*nested(arrow::list(arrow::float32()), 20), "").empty());
+  const auto empty = arrow::MakeEmptyArray(nested(arrow::float32(), 5));
+  ASSERT_TRUE(empty.ok());
+  EXPECT_EQ(LeafReader(*empty).leafCount(), 0U);
 }
 
 TEST(RrdFileTest, RejectsOtherFiles) {

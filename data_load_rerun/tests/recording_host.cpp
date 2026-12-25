@@ -98,7 +98,11 @@ struct HostVtables {
       return ++host.updates_ != host.stop_after_updates;
     };
     vtable.progress_finish = [](void*) noexcept {};
-    vtable.is_stop_requested = [](void*) noexcept { return false; };
+    // Asked once after each progress update; any more is from within an entity.
+    vtable.is_stop_requested = [](void* ctx) noexcept {
+      auto& host = RecordingHost::self(ctx);
+      return ++host.stop_checks_ > host.updates_ && host.stop_in_entity;
+    };
     vtable.notify_state = [](void*, PJ_data_source_state_t) noexcept {};
     vtable.ensure_parser_binding = [](void* ctx, const PJ_parser_binding_request_t* request,
                                       PJ_parser_binding_handle_t* out, PJ_error_t*) noexcept {

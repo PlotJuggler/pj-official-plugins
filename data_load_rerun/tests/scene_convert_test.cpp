@@ -23,8 +23,8 @@ const float kHalf = std::sqrt(0.5F);
 
 class LoggedScene : public Logged<LoggedScene> {
  public:
-  [[nodiscard]] SceneEntity scene(const ClassTable& classes = {}) const {
-    auto out = makeSceneEntities(rows(), classes, "/id", "frame");
+  [[nodiscard]] SceneEntity scene(const ClassTable& classes = {}, size_t max_bytes = kMaxSceneBytes) const {
+    auto out = makeSceneEntities(rows(), classes, "/id", "frame", max_bytes);
     EXPECT_EQ(out.entities.size(), 1U);
     return out.entities.at(0);
   }
@@ -177,8 +177,49 @@ TEST(SceneConvertTest, AssetTypeIsReadFromTheBytes) {
   EXPECT_EQ(typeOf("solid cube"), "model/stl");
   EXPECT_EQ(typeOf(std::string(80, 's') + std::string("\x01\0\0\0", 4) + std::string(50, 'x')), "model/stl");
   EXPECT_EQ(typeOf("# cube\nv 0 0 0\n"), "model/obj");
-  EXPECT_EQ(typeOf("???"), "");
+  EXPECT_EQ(typeOf("???"), "none");
   EXPECT_EQ(typeOf(""), "none");
+}
+
+// PlotJuggler turns the vertices of glTF, (x, y, z) -> (x, -z, y), then applies the scale and the pose.
+TEST(SceneConvertTest, GltfIsDrawnAsItsCoordinatesSay) {
+  LoggedScene logged;
+  logged.addBlob("Asset3D:blob", "glTF").add("InstancePoses3D:scales", 3, {2, 3, 4});
+  logged.add("InstancePoses3D:quaternions", 4, {0, 0, kHalf, kHalf});
+  const auto model = logged.scene().models.at(0);
+  const auto drawn = [&](double x, double y, double z) {
+    const auto& q = model.pose.orientation;
+    const auto rotation =
+        composeLinear(std::nullopt, std::array<double, 4>{q.x, q.y, q.z, q.w}, std::nullopt, std::nullopt);
+    return multiply(*rotation, PJ::sdk::Vector3{x * model.scale.x, -z * model.scale.y, y * model.scale.z});
+  };
+  // Scaled by (2, 3, 4), then turned by 90 degrees around z.
+  expectAt(drawn(1, 0, 0), 0, 2, 0);
+  expectAt(drawn(0, 1, 0), -3, 0, 0);
+  expectAt(drawn(0, 0, 1), 0, 0, 4);
+  // The others are not turned.
+  logged.addBlob("Asset3D:blob", "solid cube");
+  expectAt(logged.scene().models.at(0).scale, 2, 3, 4);
+}
+
+TEST(SceneConvertTest, ShapesStopAtTheLimit) {
+  LoggedScene copies;
+  copies.addBlob("Asset3D:blob", "solid " + std::string(94, 'x'))
+      .add("InstancePoses3D:translations", 3, {0, 0, 1, 0, 0, 2, 0, 0, 3});
+  EXPECT_EQ(copies.scene({}, 300).models.size(), 3U);
+  EXPECT_EQ(copies.scene({}, 299).models.size(), 2U);
+  EXPECT_EQ(copies.scene({}, 100).models.size(), 1U);
+  EXPECT_EQ(copies.scene({}, 99).models.size(), 0U);
+
+  LoggedScene many;
+  const std::vector<float> ones(300, 1);
+  many.add("Boxes3D:half_sizes", 3, ones).add("Arrows3D:vectors", 3, ones).add("Ellipsoids3D:half_sizes", 3, ones);
+  many.addStrips("LineStrips3D:strips", {ones});
+  EXPECT_EQ(many.scene().lines.at(0).points.size(), 800U);
+  const auto boxes = many.scene({}, 4000);
+  ASSERT_EQ(boxes.lines.size(), 1U);
+  EXPECT_LT(boxes.lines[0].points.size(), 200U);
+  EXPECT_LT(boxes.spheres.size() + boxes.arrows.size(), 10U);
 }
 
 TEST(SceneConvertTest, EachInstancePoseDrawsTheMeshOrAsset) {
@@ -194,9 +235,8 @@ TEST(SceneConvertTest, EachInstancePoseDrawsTheMeshOrAsset) {
   expectAt(entity.triangles[1].points[0], 0, 2, 2);
   expectAt(entity.triangles[1].points[1], -3, 0, 2);
   ASSERT_EQ(entity.models.size(), 2U);
-  expectAt(entity.models[1].scale, 2, 3, 4);
+  expectAt(entity.models[1].scale, 2, 4, 3);  // for the model as PlotJuggler turns it
   expectAt(entity.models[1].pose.position, 0, 0, 2);
-  EXPECT_NEAR(entity.models[1].pose.orientation.z, kHalf, 1e-6);
   EXPECT_EQ(entity.models[1].data.size(), 4U);
 }
 
@@ -227,6 +267,14 @@ TEST(SceneConvertTest, ClassColorsApplyWithoutAnOwnColor) {
   EXPECT_EQ(entity.spheres[0].color, (ColorRGBA{10, 20, 30, 255}));
   EXPECT_EQ(entity.spheres[1].color, automaticColor(8));
   EXPECT_EQ(entity.spheres[2].color, automaticColor(9));
+
+  LoggedScene mesh;
+  mesh.add("Mesh3D:vertex_positions", 3, {0, 0, 0, 1, 0, 0, 0, 1, 0})
+      .add<arrow::UInt16Builder>("Mesh3D:class_ids", 1, {7});
+  EXPECT_EQ(mesh.scene(classes).triangles.at(0).color, (ColorRGBA{10, 20, 30, 255}));
+  mesh.add<arrow::UInt32Builder>("Mesh3D:albedo_factor", 1, {0x01020304});
+  EXPECT_EQ(mesh.scene(classes).triangles.at(0).color, (ColorRGBA{1, 2, 3, 4}));
+
   logged.add<arrow::UInt32Builder>("Ellipsoids3D:colors", 1, {0x01020304});
   EXPECT_EQ(logged.scene(classes).spheres[0].color, (ColorRGBA{1, 2, 3, 4}));
 }

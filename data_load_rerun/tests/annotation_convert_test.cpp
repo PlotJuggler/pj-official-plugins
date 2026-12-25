@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <limits>
 #include <pj_base/builtin/image_annotations_codec.hpp>
 
@@ -112,6 +113,13 @@ TEST(AnnotationConvertTest, StripsAndArrows) {
 // PlotJuggler takes an object without bytes for one that could not be read.
 TEST(AnnotationConvertTest, NothingToDrawIsStillAnObject) {
   EXPECT_FALSE(PJ::serializeImageAnnotations(makeImageAnnotations({}, {}, "", 0)).empty());
+}
+
+TEST(AnnotationConvertTest, RadiusThatIsNoNumberIsAbsent) {
+  Logged2D logged;
+  logged.add("Points2D:positions", 2, {1, 2}).add("Points2D:radii", 1, {NAN});
+  EXPECT_TRUE(logged.annotations().circles.empty());
+  EXPECT_EQ(logged.annotations().points.size(), 1U);
 }
 
 }  // namespace

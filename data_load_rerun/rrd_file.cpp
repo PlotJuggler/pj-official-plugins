@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <limits>
 #include <optional>
 #include <pj_utf8_path/utf8_path.hpp>
 
@@ -267,6 +266,7 @@ uint64_t RrdFile::footerSize(uint64_t offset) {
 PJ::Status RrdFile::scan() {
   uint64_t position = 0;
   bool expect_stream_header = true;
+  bool keeps_unlogged = false;
   size_t bad_envelopes = 0;
   std::string first_bad;
 
@@ -294,6 +294,7 @@ PJ::Status RrdFile::scan() {
       if (header[9] != kSerializerProtobuf) {
         return PJ::unexpected("unsupported .rrd serializer " + std::to_string(header[9]));
       }
+      keeps_unlogged = header[4] == 0 && header[5] < 28;
       position += kStreamHeaderSize;
       expect_stream_header = false;
       continue;
@@ -320,6 +321,7 @@ PJ::Status RrdFile::scan() {
 
     if (kind == kArrowMsg) {
       if (auto message = readEnvelope(position, size)) {
+        message->ref.keeps_unlogged = keeps_unlogged;
         chunks_.push_back(std::move(*message));
       } else if (bad_envelopes++ == 0) {
         first_bad = message.error();
@@ -344,7 +346,7 @@ PJ::Status RrdFile::scan() {
 }
 
 PJ::Expected<std::shared_ptr<arrow::RecordBatch>> RrdFile::readBatch(const ChunkRef& ref) {
-  constexpr auto kMaxSize = static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) * 4;
+  constexpr uint64_t kMaxSize = uint64_t{2} << 30U;
   if (ref.size > file_size_ || ref.uncompressed_size > kMaxSize) {
     return PJ::unexpected(std::string("implausible chunk size"));
   }

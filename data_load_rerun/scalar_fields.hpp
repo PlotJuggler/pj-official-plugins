@@ -20,13 +20,15 @@ struct LeafSpec {
   bool operator==(const LeafSpec&) const = default;
 };
 
-/// The leaves of an instance type. Variable-length content (blobs, tensors) has none.
+/// The number of leaves of an instance type, without listing them: nested lists multiply. Stops at 2^32.
+[[nodiscard]] uint64_t countLeaves(const arrow::DataType& type);
+/// The leaves of an instance type. Variable-length content (blobs, tensors) has none, nor has a type with too many.
 [[nodiscard]] std::vector<LeafSpec> leafSpecs(const arrow::DataType& type, std::string_view component_type);
 
 /// Reads the leaves of the instances of one component column.
 class LeafReader {
  public:
-  /// `instances` is the values array of the component's list column.
+  /// `instances` is the values array of the component's list column. Its leaves are those of leafSpecs().
   explicit LeafReader(const std::shared_ptr<arrow::Array>& instances);
 
   /// Value of leaf `leaf` of the instance at `index` of the values array; null when it or a parent is null.

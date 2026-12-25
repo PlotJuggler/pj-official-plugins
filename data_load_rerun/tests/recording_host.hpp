@@ -39,6 +39,7 @@ class RecordingHost {
   std::map<std::string, ObjectTopic> object_topics;  ///< By topic name.
   std::vector<std::string> messages;
   int64_t stop_after_updates = -1;
+  bool stop_in_entity = false;  ///< Asks to stop within the first entity of more than a thousand rows.
 
   [[nodiscard]] bool reported(const std::string& fragment) const {
     for (const auto& message : messages) {
@@ -62,6 +63,7 @@ class RecordingHost {
 
   bool with_objects_;
   int64_t updates_ = 0;
+  int64_t stop_checks_ = 0;
   std::vector<std::string> topics_;
   std::vector<std::string> fields_;
   std::vector<std::string> object_names_;

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <pj_base/builtin/frame_transforms_codec.hpp>
 #include <pj_base/builtin/image_annotations_codec.hpp>
@@ -120,6 +121,11 @@ TEST_P(RerunSceneTest, TransformsLinkTheEntityTree) {
   EXPECT_EQ(edges.count({"/robot", "/robot/lidar"}), 0U);
 
   EXPECT_TRUE(host.reported("/robot/arm also scale"));
+  const auto arm_bytes = entries("/robot/arm/tf", "kFrameTransforms").at(0).fetch();
+  const auto arm = PJ::deserializeFrameTransforms(arm_bytes.data(), arm_bytes.size());
+  ASSERT_TRUE(arm);
+  EXPECT_NEAR(arm->transforms[0].rotation.z, std::sqrt(0.5), 1e-6);
+  EXPECT_NEAR(arm->transforms[0].rotation.w, std::sqrt(0.5), 1e-6);
   // Its static transform hides the ones logged over time.
   EXPECT_EQ(entries("/robot/fixed/tf", "kFrameTransforms").size(), 1U);
 }
@@ -292,6 +298,7 @@ class RerunShapesTest : public ::testing::TestWithParam<const char*> {
 
 TEST_P(RerunShapesTest, EveryChangeCarriesTheWholeEntity) {
   EXPECT_EQ(steps("/world/boxes"), (std::vector<int64_t>{0, 1, 2}));
+  EXPECT_NE(host.object_topics["/world/boxes"].type.find(R"("pj_snapshot":"true")"), std::string::npos);
   const auto boxes = entity("/world/boxes", 0);
   ASSERT_EQ(boxes.lines.size(), 1U);
   ASSERT_EQ(boxes.lines[0].points.size(), 16U);
@@ -338,8 +345,14 @@ TEST_P(RerunShapesTest, ArrowsLinesMeshesAndAssets) {
   EXPECT_EQ(mesh.triangles[1].indices.size(), 6U);
   EXPECT_EQ(mesh.triangles[1].colors.size(), 4U);
   EXPECT_EQ(mesh.triangles[1].points[2], (PJ::sdk::Point3{2, 2, 2}));
-  // Logging a rotation alone resets the translations and scales.
   const auto turned = entity("/world/mesh", 2);
+  if (std::string(GetParam()) == "0.23.4") {  // the translations and scales stay
+    ASSERT_EQ(turned.triangles.size(), 2U);
+    EXPECT_NEAR(turned.triangles[1].points[1].y, 2, 1e-6);
+    EXPECT_NEAR(turned.triangles[1].points[1].z, 2, 1e-6);
+    return;
+  }
+  // Logging a rotation alone resets the translations and scales.
   ASSERT_EQ(turned.triangles.size(), 1U);
   EXPECT_NEAR(turned.triangles[0].points[1].y, 1, 1e-6);
   EXPECT_NEAR(turned.triangles[0].points[1].z, 0, 1e-6);
@@ -420,6 +433,7 @@ class RerunOverlaysTest : public ::testing::TestWithParam<const char*> {
 TEST_P(RerunOverlaysTest, ShapesLieOnTheirImage) {
   const auto boxes = annotations("/cam/boxes");
   EXPECT_EQ(boxes.image_topic, "/cam");
+  EXPECT_NE(host.object_topics["/cam/boxes"].type.find(R"("pj_snapshot":"true")"), std::string::npos);
   ASSERT_EQ(boxes.points.size(), 2U);
   EXPECT_EQ(boxes.points[0].points[2], (PJ::sdk::Point2{3, 2}));
   EXPECT_EQ(boxes.points[0].color, (PJ::sdk::ColorRGBA{10, 20, 30, 255}));
@@ -504,7 +518,8 @@ TEST_P(RerunOverlaysTest, ClearRemovesWhatWasLogged) {
   EXPECT_EQ(shown("/cleared/kept", 0, PJ::deserializePointCloud).fields.size(), 4U);
   const auto kept = shown("/cleared/kept", 2, PJ::deserializePointCloud);
   EXPECT_EQ(kept.width, 1U);
-  EXPECT_EQ(kept.fields.size(), 3U);
+  ASSERT_EQ(kept.fields.size(), 4U);
+  EXPECT_EQ(kept.data[12], 200);
   // A static clear holds at all times.
   EXPECT_EQ(host.object_topics.count("/gone/points"), 0U);
 }
@@ -519,6 +534,117 @@ INSTANTIATE_TEST_SUITE_P(
       std::replace(name.begin(), name.end(), '.', '_');
       return name;
     });
+
+class RerunCasesTest : public ::testing::TestWithParam<const char*> {
+ protected:
+  void SetUp() override {
+    ASSERT_EQ(host.import(config(dataFile(std::string("cases_") + GetParam() + ".rrd"))), "");
+  }
+
+  template <typename Deserialize>
+  auto fetch(const std::string& topic, size_t entry, Deserialize&& deserialize) {
+    const auto bytes = host.object_topics[topic].entries.at(entry).fetch();
+    auto object = deserialize(bytes.data(), bytes.size());
+    EXPECT_TRUE(object) << topic;
+    return *object;
+  }
+  /// The parent of each frame linked by the loader itself. /_entity_tree is the name of an entity too.
+  static std::map<std::string, std::string> links(RecordingHost& from) {
+    const auto bytes = from.object_topics["/_entity_tree/tf"].entries.at(0).fetch();
+    const auto tree = PJ::deserializeFrameTransforms(bytes.data(), bytes.size());
+    EXPECT_TRUE(tree);
+    std::map<std::string, std::string> parents;
+    for (const auto& edge : tree->transforms) {
+      EXPECT_TRUE(parents.emplace(edge.child_frame_id, edge.parent_frame_id).second) << edge.child_frame_id;
+    }
+    return parents;
+  }
+  [[nodiscard]] static bool keepsUnlogged() {
+    return std::string(GetParam()) == "0.23.4";
+  }
+
+  RecordingHost host;
+};
+
+TEST_P(RerunCasesTest, RowsWithAPartOfTheComponents) {
+  const auto arm = fetch("/arm/tf", 1, PJ::deserializeFrameTransforms).transforms.at(0);
+  EXPECT_NEAR(arm.rotation.z, std::sqrt(0.5), 1e-6);
+  EXPECT_EQ(arm.translation, (keepsUnlogged() ? PJ::sdk::Vector3{1, 2, 3} : PJ::sdk::Vector3{}));
+  // Only the axes of the camera are logged again: without a matrix there is no camera.
+  const auto& clouds = host.object_topics["/cam/depth/cloud"].entries;
+  ASSERT_EQ(clouds.size(), 2U);
+  EXPECT_EQ(fetch("/cam/depth/cloud", 1, PJ::deserializePointCloud).width, keepsUnlogged() ? 24U : 0U);
+}
+
+TEST_P(RerunCasesTest, EmptiedDepthImageHasNoCloud) {
+  for (const std::string topic : {"/rig/depth/cloud", "/still/depth/cloud"}) {
+    // Not again when the camera changes.
+    ASSERT_EQ(host.object_topics[topic].entries.size(), 2U) << topic;
+    EXPECT_EQ(fetch(topic, 0, PJ::deserializePointCloud).width, 24U) << topic;
+    EXPECT_EQ(fetch(topic, 1, PJ::deserializePointCloud).width, 0U) << topic;
+  }
+}
+
+TEST_P(RerunCasesTest, FirstCloudHasTheFieldsOfTheLaterOnes) {
+  const auto first = fetch("/late", 0, PJ::deserializePointCloud);
+  const auto second = fetch("/late", 1, PJ::deserializePointCloud);
+  ASSERT_EQ(first.fields.size(), 6U);
+  EXPECT_EQ(second.fields.size(), 6U);
+  EXPECT_EQ(first.data[12], 200);
+  EXPECT_EQ(second.data[12], 1);
+}
+
+TEST_P(RerunCasesTest, InvalidTransformDisconnects) {
+  EXPECT_EQ(host.object_topics.count("/invalid/tf"), 0U);
+  const auto parents = links(host);
+  EXPECT_EQ(parents.at("/invalid/points"), "/invalid");
+  EXPECT_EQ(parents.count("/invalid"), 0U);
+}
+
+TEST_P(RerunCasesTest, RefusedInputIsReported) {
+  EXPECT_TRUE(host.reported("too long or too deep"));
+  EXPECT_TRUE(host.reported("the asset of /ply is not shown"));
+  EXPECT_TRUE(fetch("/ply", 0, PJ::deserializeSceneEntities).entities.at(0).models.empty());
+}
+
+TEST_P(RerunCasesTest, FramesNamedInTransforms) {
+  if (std::string(GetParam()) == "0.23.4") {
+    GTEST_SKIP() << "Rerun 0.23 has no named frames";
+  }
+  const auto parents = links(host);
+  EXPECT_EQ(parents.at("/map"), "/");
+  EXPECT_EQ(parents.count("/odom"), 0U);
+  // The implicit frame of an entity that is not in the file.
+  EXPECT_EQ(fetch("/tf/implicit/tf", 0, PJ::deserializeFrameTransforms).transforms[0].parent_frame_id, "/plain/below");
+  EXPECT_EQ(parents.at("/plain/below"), "/plain");
+  EXPECT_EQ(parents.at("/plain"), "/");
+  // Empty names are no names.
+  const auto unnamed = fetch("/tf/empty/tf", 0, PJ::deserializeFrameTransforms).transforms.at(0);
+  EXPECT_EQ(unnamed.parent_frame_id, "/tf");
+  EXPECT_EQ(unnamed.child_frame_id, "/tf/empty");
+  EXPECT_EQ(parents.count(""), 0U);
+
+  EXPECT_TRUE(host.reported("frame moving changes its parent: PlotJuggler keeps the first, a"));
+}
+
+TEST_P(RerunCasesTest, StoppingInTheLastEntityIsNotTheEnd) {
+  if (std::string(GetParam()) == "0.23.4") {
+    GTEST_SKIP() << "Rerun 0.23 has no named frames";
+  }
+  RecordingHost stopped;
+  stopped.stop_in_entity = true;
+  ASSERT_EQ(stopped.import(config(dataFile("cases_0.28.2.rrd"))), "");
+  EXPECT_EQ(stopped.series["/zz|scalars"].size(), 1023U);
+  const auto parents = links(stopped);
+  EXPECT_EQ(parents.count("/map"), 0U);
+  EXPECT_EQ(parents.at("/late"), "/");
+}
+
+INSTANTIATE_TEST_SUITE_P(SdkVersions, RerunCasesTest, ::testing::Values("0.23.4", "0.28.2"), [](const auto& test) {
+  std::string name = test.param;
+  std::replace(name.begin(), name.end(), '.', '_');
+  return name;
+});
 
 // A sequence has no time unit: one step is shown as one second.
 TEST(RerunSourceTest, SequenceTimelineReadsAsSeconds) {
@@ -672,7 +798,9 @@ TEST(RerunSourceTest, StoppingKeepsWhatWasRead) {
   RecordingHost host;
   host.stop_after_updates = 1;
   EXPECT_EQ(host.import(config(dataFile("scene_0.47.0.rrd"))), "");
-  EXPECT_LE(host.object_topics.size() + host.series.size(), 4U);
+  EXPECT_EQ(host.series["/custom|count"], ramp(1));
+  EXPECT_EQ(host.series.size(), 2U);  // with the label
+  EXPECT_TRUE(host.object_topics.empty());
 }
 
 TEST(RerunSourceTest, StoppingLinksTheEntitiesReadSoFar) {

@@ -43,6 +43,7 @@ void addComponents(const Chunk& chunk, EntityInfo& entity) {
     if (inserted) {
       info.component_type = component.component_type;
       info.leaves = leafSpecs(*component.data->value_type(), component.component_type);
+      info.leaf_count = countLeaves(*component.data->value_type());
     }
     for (int64_t row = 0; row < chunk.rows; ++row) {
       info.max_instances = std::max(info.max_instances, component.count(row));
@@ -214,7 +215,8 @@ WalkResult walkEntity(
           ++result.unreadable_chunks;
         }
       }
-      return chunk == nullptr ||
+      // The file may have been written again since.
+      return chunk == nullptr || position.row >= chunk->rows ||
              visit({chunk, position.info->ref, position.row, position.info->is_static, position.time});
     });
   };

@@ -5,6 +5,7 @@
     python generate.py scene_<version>.rrd [second.rrd [late.rrd]]
     python generate.py shapes shapes_<version>.rrd
     python generate.py overlays overlays_<version>.rrd
+    python generate.py cases cases_<version>.rrd
 
 The tests compare against the values logged here.
 """
@@ -237,8 +238,58 @@ def write_overlays(path: str) -> None:
     rr.disconnect()
 
 
-if sys.argv[1] in ("shapes", "overlays"):
-    {"shapes": write_shapes, "overlays": write_overlays}[sys.argv[1]](sys.argv[2])
+def write_cases(path: str) -> None:
+    """Rows with a part of a component set, emptied depth images, late colors, frames of all kinds, refused input."""
+    rr.init("pj_test", recording_id="cases")
+    rr.save(path)
+    half = float(np.sqrt(0.5))
+    around_z = rr.Quaternion(xyzw=[0, 0, half, half])
+    camera = {"focal_length": [100, 110], "principal_point": [3, 2], "width": 6, "height": 4}
+    depth = np.full((4, 6), 1000, np.uint16).tobytes()
+    depth_format = rr.components.ImageFormat(6, 4, channel_datatype="U16")
+    rr.log("still/depth", rr.DepthImage.from_fields(buffer=depth), static=True)
+
+    set_time(0)
+    rr.log("arm", rr.Transform3D(translation=[1, 2, 3]))
+    rr.log("invalid/points", rr.Points3D([[1, 1, 1]]))
+    rr.log("invalid", rr.Transform3D(quaternion=rr.Quaternion(xyzw=[0, 0, 0, 0])))
+    rr.log("late", rr.Points3D([[1, 1, 1]]))
+    rr.log("_entity_tree", rr.Points3D([[1, 1, 1]]))
+    rr.log("/".join(["deep"] * 65), rr.Scalars(1.0))
+    rr.log("ply", rr.Asset3D(contents=b"ply\nformat ascii 1.0\n", media_type="model/ply"))
+    for name in ("rig", "still"):
+        rr.log(name, rr.Pinhole(**camera))
+    rr.log("rig/depth", rr.DepthImage.from_fields(buffer=depth, format=depth_format))
+    rr.log("still/depth", rr.DepthImage.from_fields(format=depth_format))
+    rr.log("cam", rr.Pinhole(**camera))
+    rr.log("cam/depth", rr.DepthImage.from_fields(buffer=depth, format=depth_format))
+    if hasattr(rr, "CoordinateFrame"):
+        rr.log("tf/slash", rr.Transform3D(translation=[1, 0, 0], parent_frame="/map", child_frame="/odom"))
+        rr.log("tf/implicit", rr.Transform3D(translation=[1, 0, 0], parent_frame="tf#/plain/below", child_frame="sensor"))
+        rr.log("tf/empty", rr.Transform3D(translation=[1, 0, 0], parent_frame="", child_frame=""))
+        rr.log("tf/moves", rr.Transform3D(translation=[1, 0, 0], parent_frame="a", child_frame="moving"))
+
+    set_time(1)
+    rr.log("arm", rr.Transform3D.from_fields(quaternion=around_z))
+    rr.log("cam", rr.Pinhole.from_fields(camera_xyz=rr.ViewCoordinates.FLU))
+    rr.log("late", rr.Points3D([[1, 1, 1]], colors=[[1, 2, 3]], radii=[0.5], class_ids=[7]))
+    rr.log("rig/depth", rr.DepthImage.from_fields(buffer=[]))
+    rr.log("still/depth", rr.DepthImage.from_fields(format=[]))
+    if hasattr(rr, "CoordinateFrame"):
+        rr.log("tf/moves", rr.Transform3D(translation=[1, 0, 0], parent_frame="b", child_frame="moving"))
+
+    # A camera that changes after its depth image is gone.
+    set_time(2)
+    for name in ("rig", "still"):
+        rr.log(name, rr.Pinhole(camera_xyz=rr.ViewCoordinates.FLU, **camera))
+    # The last entity, long enough for a stop within it.
+    times = [rr.TimeColumn("stamp", timestamp=1_700_000_000.0 + np.arange(1100) * 1e-3)]
+    rr.send_columns("zz", indexes=times, columns=rr.Scalars.columns(scalars=np.zeros(1100)))
+    rr.disconnect()
+
+
+if sys.argv[1] in ("shapes", "overlays", "cases"):
+    {"shapes": write_shapes, "overlays": write_overlays, "cases": write_cases}[sys.argv[1]](sys.argv[2])
     sys.exit()
 write_scene(sys.argv[1])
 if len(sys.argv) > 2:

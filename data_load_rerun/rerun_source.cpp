@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -65,7 +66,7 @@ bool startsWith(std::string_view text, std::string_view prefix) {
 
 bool isPlottable(const std::string& name, const ComponentInfo& info) {
   const auto matches = [&](std::string_view prefix) { return startsWith(name, prefix); };
-  return !info.leaves.empty() && info.max_instances > 0 && info.component_type != "rerun.components.Color" &&
+  return info.leaf_count > 0 && info.max_instances > 0 && info.component_type != "rerun.components.Color" &&
          !sceneComponents().hasArchetypeOf(name) && !annotationComponents().hasArchetypeOf(name) &&
          !cloudComponents().hasArchetypeOf(name) &&
          std::none_of(std::begin(kObjectArchetypes), std::end(kObjectArchetypes), matches) &&
@@ -85,16 +86,6 @@ const ObjectKind* imageKindOf(std::string_view component) {
   return it == kKinds.end() ? nullptr : it->second;
 }
 
-/// Rerun names the implicit frame of entity /a/b "tf#/a/b"; here the entity path itself is the frame.
-std::string frameName(const std::string& name) {
-  constexpr std::string_view kImplicit = "tf#";
-  if (!startsWith(name, kImplicit)) {
-    return name;
-  }
-  std::string path = name.substr(kImplicit.size());
-  return path.empty() || path.front() != '/' ? "/" + path : path;
-}
-
 /// Where a component value lies in the file: what a lazy object keeps instead of the decoded chunk.
 struct Location {
   ChunkRef ref;
@@ -110,7 +101,7 @@ struct Snapshot {
   const ComponentTable& components;
   const ObjectKind& kind;
   bool is_logged = false;  ///< Whether the entity ever logs such an object.
-  std::map<std::string, Latest> latest = {};
+  LatestComponents latest = {};
   std::string frame = {};  ///< Of the last object pushed.
 };
 
@@ -182,8 +173,9 @@ class RerunSource : public PJ::FileSourceBase {
     for (const auto& recording : index_->recordings) {
       // Entity paths repeat across the recordings of one file.
       prefix_ = index_->recordings.size() > 1 ? recording.id : std::string{};
-      frames_with_transform_.clear();
+      parents_.clear();
       named_frames_.clear();
+      implicit_frames_.clear();
       static_time_ = startOf(recording);
       relations_ = Relations(recording, *index_->reader, timeline_, static_time_);
       nameImageTopics(recording);
@@ -194,11 +186,11 @@ class RerunSource : public PJ::FileSourceBase {
         if (stopped_ || !runtimeHost().progressUpdate(++done) || runtimeHost().isStopRequested()) {
           // Not an error: the host's "Stop and Keep" flushes what was imported so far.
           report();
-          return pushEntityTree(recording, path);
+          return pushEntityTree(recording, path, false);
         }
       }
       if (!recording.entities.empty()) {
-        if (auto status = pushEntityTree(recording, recording.entities.rbegin()->first); !status) {
+        if (auto status = pushEntityTree(recording, recording.entities.rbegin()->first, true); !status) {
           return status;
         }
       }
@@ -255,6 +247,7 @@ class RerunSource : public PJ::FileSourceBase {
     Latest segmentation, segmentation_format;
     Latest video_codec;
     Snapshot cloud{cloudComponents(), kPointClouds};
+    CloudFields cloud_fields;  ///< Those that any of its clouds has.
     Snapshot shapes{sceneComponents(), kShapes};
     Snapshot annotations{annotationComponents(), kAnnotations};
     std::shared_ptr<const ClassTable> classes;
@@ -262,7 +255,7 @@ class RerunSource : public PJ::FileSourceBase {
     const PinholeChange* camera = nullptr;
     std::optional<DepthSource> depth_source;  ///< Of the last depth image pushed.
     bool has_depth_cloud = false;             ///< The last cloud pushed has points.
-    bool has_static_transform = false;
+    LatestComponents transform;
     std::optional<PJ::ParserBindingHandle> video_binding;
     std::map<std::string_view, PJ::sdk::ObjectTopicHandle> object_topics;  ///< By suffix of the kind.
     std::map<std::string_view, std::string> topic_names;                   ///< Likewise.
@@ -290,6 +283,14 @@ class RerunSource : public PJ::FileSourceBase {
       }
       archetypes.insert(std::string_view(name).substr(0, name.find(':')));
     }
+    const auto isLogged = [&](const char* component) {
+      const auto it = entity.components.find(component);
+      return it != entity.components.end() && it->second.max_instances > 0;
+    };
+    state.cloud_fields = {
+        .rgba = isLogged("Points3D:colors") || isLogged("Points3D:class_ids") || isLogged("Points3D:keypoint_ids"),
+        .radius = isLogged("Points3D:radii"),
+        .class_id = isLogged("Points3D:class_ids")};
     for (const auto archetype : kNotShown) {
       if (archetypes.count(archetype) > 0) {
         ++not_shown_.try_emplace(archetype, 0, state.topic).first->second.first;
@@ -341,7 +342,10 @@ class RerunSource : public PJ::FileSourceBase {
       values.clear();
       for (size_t c = 0; c < bound.size(); ++c) {
         const auto& [component, column] = bound[c];
-        const int64_t count = component->count(view.row);
+        // The fields are those of the index: a file rewritten since can hold more instances.
+        const int64_t planned_count =
+            column->leaves.empty() ? 0 : static_cast<int64_t>(column->fields.size() / column->leaves.size());
+        const int64_t count = std::min(component->count(view.row), planned_count);
         const int64_t first = count > 0 ? component->data->value_offset(view.row) : 0;
         for (int64_t instance = 0; instance < count; ++instance) {
           for (size_t leaf = 0; leaf < column->leaves.size(); ++leaf) {
@@ -396,9 +400,10 @@ class RerunSource : public PJ::FileSourceBase {
         continue;
       }
       const auto instances = static_cast<size_t>(info.max_instances);
-      if (instances * info.leaves.size() > static_cast<size_t>(dialog_.maxArraySize())) {
+      const uint64_t value_count = instances * info.leaf_count;
+      if (info.leaves.empty() || value_count > static_cast<uint64_t>(dialog_.maxArraySize())) {
         warn(
-            "component " + name + " of " + state.topic + " has " + std::to_string(instances * info.leaves.size()) +
+            "component " + name + " of " + state.topic + " has " + std::to_string(value_count) +
             " values, more than the limit: not plotted");
         continue;
       }
@@ -502,6 +507,7 @@ class RerunSource : public PJ::FileSourceBase {
           &state.segmentation_format}) {
       latest->clear();
     }
+    std::erase_if(state.transform, [](auto& entry) { return entry.second.clear(); });
     if (state.depth.clear()) {
       state.depth_source.reset();
       if (auto status = pushDepthCloud(state, time); !status) {
@@ -524,11 +530,6 @@ class RerunSource : public PJ::FileSourceBase {
     return objectWriteHost() == nullptr ? PJ::okStatus() : pushDepthCloud(state, time);
   }
 
-  /// True when `latest` was just set by `view`, i.e. the row logs that component and it is not shadowed.
-  static bool isNew(const Latest& latest, const RowView& view) {
-    return latest.row && latest.row->chunk == view.chunk && latest.row->row == view.row;
-  }
-
   /// Whether an image that does not fit its format is worth a warning. A format logged ahead of the buffer it describes
   /// does not fit the previous one: that is no loss.
   static bool warnsOfMisfit(
@@ -536,24 +537,38 @@ class RerunSource : public PJ::FileSourceBase {
     return isNew(buffer, view) || state.object_topics.count(kind.suffix) == 0;
   }
 
-  /// The id PlotJuggler gets for a frame of the current recording, from an entity path or a Rerun frame name. Every
-  /// frame id goes through here: the recordings of one file must not share a transform tree.
-  [[nodiscard]] std::string frameId(const std::string& name) const {
-    std::string frame = frameName(name);
-    // The named frame "map" is not the entity "/map".
-    const bool named = !startsWith(frame, "/");
-    if (!prefix_.empty()) {
-      frame = prefix_ + (named ? ":" : "") + frame;
+  /// The id PlotJuggler gets for the frame of an entity. Every frame id starts with the prefix: the recordings of one
+  /// file must not share a transform tree.
+  [[nodiscard]] std::string entityFrame(const std::string& path) const {
+    return prefix_ + path;
+  }
+
+  /// The id of the frame that a component names, or of the entity at `path` when it names none.
+  std::string frameId(const std::optional<std::string>& name, const std::string& path) {
+    if (!name || name->empty()) {
+      return entityFrame(path);
     }
-    if (named) {
-      named_frames_.insert(frame);
+    // Rerun names the implicit frame of entity /a/b "tf#/a/b"; here the entity path itself is the frame.
+    constexpr std::string_view kImplicit = "tf#";
+    if (startsWith(*name, kImplicit)) {
+      std::string implicit = name->substr(kImplicit.size());
+      if (!startsWith(implicit, "/")) {
+        implicit.insert(0, "/");
+      }
+      if (!isPathSupported(implicit)) {
+        warn("a frame name is too long or too deep: ignored");
+        return entityFrame(path);
+      }
+      implicit_frames_.insert(implicit);
+      return entityFrame(implicit);
     }
-    return frame;
+    // With a prefix, the named frame "/map" is told from the entity /map.
+    return *named_frames_.insert(prefix_.empty() ? *name : prefix_ + ":" + *name).first;
   }
 
   /// The frame an entity's data is in: its own path unless a CoordinateFrame names another.
-  [[nodiscard]] std::string frameOf(const EntityState& state) const {
-    return frameId(readString(state.frame.column("CoordinateFrame:frame"), state.frame.index()).value_or(state.path));
+  std::string frameOf(const EntityState& state) {
+    return frameId(readString(state.frame.column("CoordinateFrame:frame"), state.frame.index()), state.path);
   }
 
   /// Names the object topic of an entity: its path, with a suffix for transforms (which often accompany something else)
@@ -636,6 +651,10 @@ class RerunSource : public PJ::FileSourceBase {
       // Without it PlotJuggler takes the entries for bare JPEG files.
       metadata.string("image_codec", "pj_image_v1");
     }
+    if (kind.type == ObjectType::kSceneEntities || kind.type == ObjectType::kImageAnnotations) {
+      // Each entry is complete: PlotJuggler need not read the earlier ones.
+      metadata.string("pj_snapshot", "true");
+    }
     auto handle = objectWriteHost()->registerTopic(topicName(state, kind), kind.type, std::move(metadata));
     if (handle) {
       state.object_topics.emplace(kind.suffix, *handle);
@@ -662,27 +681,34 @@ class RerunSource : public PJ::FileSourceBase {
   }
 
   PJ::Status importTransform(EntityState& state, const RowView& view) {
-    const auto transform = readTransform(*view.chunk, view.row);
-    if (!transform) {
+    if (!updateTogether(state.transform, view, isTransformComponent)) {
       return PJ::okStatus();
     }
-    if (!view.is_static && state.has_static_transform) {
-      return PJ::okStatus();  // shadowed, as in Rerun
-    }
-    state.has_static_transform = view.is_static;
-    if (transform->lost_scale) {
-      warn("transforms of " + state.topic + " also scale: only their rotation and translation are used");
-    }
+    const ComponentRows rows = rowsOf(state.transform);
+    const auto frame = [&](const char* field, const std::string& path) {
+      const ComponentRow at = Archetype(rows, "Transform3D").row(field);
+      return frameId(readString(at.column, at.row), path);
+    };
     PJ::sdk::FrameTransform edge;
     edge.timestamp_ns = view.time;
-    edge.child_frame_id = frameId(transform->child_frame.value_or(state.path));
-    edge.parent_frame_id = frameId(transform->parent_frame.value_or(parentPath(state.path)));
-    edge.translation = transform->translation;
-    edge.rotation = transform->rotation;
+    edge.child_frame_id = frame("child_frame", state.path);
+    edge.parent_frame_id = frame("parent_frame", parentPath(state.path));
     if (edge.child_frame_id == edge.parent_frame_id) {
       return PJ::okStatus();  // on the root entity: there is nothing above it to relate to
     }
-    frames_with_transform_.insert(edge.child_frame_id);
+    const std::string& parent = parents_.try_emplace(edge.child_frame_id, edge.parent_frame_id).first->second;
+    if (parent != edge.parent_frame_id) {
+      warn("frame " + edge.child_frame_id + " changes its parent: PlotJuggler keeps the first, " + parent);
+    }
+    const auto transform = readTransform(rows);
+    if (!transform) {
+      return PJ::okStatus();  // Rerun leaves the frame unrelated to its parent
+    }
+    if (transform->lost_scale) {
+      warn("transforms of " + state.topic + " also scale: only their rotation and translation are used");
+    }
+    edge.translation = transform->translation;
+    edge.rotation = transform->rotation;
     return pushNow(state, kTransforms, view.time, PJ::serializeFrameTransforms({.transforms = {edge}}));
   }
 
@@ -713,8 +739,8 @@ class RerunSource : public PJ::FileSourceBase {
             state, kImages, view.time,
             [reader = index_->reader, at = Location::of(state.image), format = *format, time = view.time,
              frame = frameOf(state)]() -> std::vector<uint8_t> {
-              const auto chunk = reader->read(at.ref);
-              const auto bytes = chunk ? readBlob((*chunk)->component("Image:buffer"), at.row) : std::nullopt;
+              const auto chunk = reader->readRow(at.ref, at.row);
+              const auto bytes = chunk ? readBlob(chunk->component("Image:buffer"), at.row) : std::nullopt;
               std::vector<uint8_t> converted;
               auto image = bytes ? makeImage(format, *bytes, converted) : std::nullopt;
               if (!image) {
@@ -738,8 +764,8 @@ class RerunSource : public PJ::FileSourceBase {
             state, kImages, view.time,
             [reader = index_->reader, at = Location::of(state.encoded_image), encoding = *encoding, time = view.time,
              frame = frameOf(state)]() -> std::vector<uint8_t> {
-              const auto chunk = reader->read(at.ref);
-              const auto blob = chunk ? readBlob((*chunk)->component("EncodedImage:blob"), at.row) : std::nullopt;
+              const auto chunk = reader->readRow(at.ref, at.row);
+              const auto blob = chunk ? readBlob(chunk->component("EncodedImage:blob"), at.row) : std::nullopt;
               if (!blob) {
                 return {};
               }
@@ -782,8 +808,8 @@ class RerunSource : public PJ::FileSourceBase {
         state, kSegmentations, view.time,
         [reader = index_->reader, at = Location::of(state.segmentation), format = *format, classes = state.classes,
          time = view.time, frame = frameOf(state)]() -> std::vector<uint8_t> {
-          const auto chunk = reader->read(at.ref);
-          const auto ids = chunk ? readBlob((*chunk)->component(kBuffer), at.row) : std::nullopt;
+          const auto chunk = reader->readRow(at.ref, at.row);
+          const auto ids = chunk ? readBlob(chunk->component(kBuffer), at.row) : std::nullopt;
           std::vector<uint8_t> colored;
           auto image = ids ? makeSegmentationImage(format, *classes, *ids, colored) : std::nullopt;
           if (!image) {
@@ -806,8 +832,12 @@ class RerunSource : public PJ::FileSourceBase {
     const auto pixels = readBlob(state.depth.column("DepthImage:buffer"), state.depth.index());
     const auto format = readImageFormat(state.depth_format.column("DepthImage:format"), state.depth_format.index());
     const auto meter = readNumber(state.depth_meter.column("DepthImage:meter"), state.depth_meter.index());
-    if (!pixels) {
-      return PJ::okStatus();
+    const bool is_empty = !pixels || pixels->empty();
+    if (is_empty || !format) {
+      state.depth_source.reset();
+      if (auto status = pushDepthCloud(state, view.time); !status || is_empty) {
+        return status;
+      }
     }
     if (!format || !isDepthSupported(*format, pixels->size())) {
       if (warnsOfMisfit(state, state.depth, kDepthImages, view)) {
@@ -823,8 +853,8 @@ class RerunSource : public PJ::FileSourceBase {
         state, kDepthImages, view.time,
         [reader = index_->reader, at = Location::of(state.depth), format = *format, meter, time = view.time,
          frame = frameOf(state)]() -> std::vector<uint8_t> {
-          const auto chunk = reader->read(at.ref);
-          const auto bytes = chunk ? readBlob((*chunk)->component("DepthImage:buffer"), at.row) : std::nullopt;
+          const auto chunk = reader->readRow(at.ref, at.row);
+          const auto bytes = chunk ? readBlob(chunk->component("DepthImage:buffer"), at.row) : std::nullopt;
           std::vector<uint8_t> converted;
           auto depth = bytes ? makeDepthImage(format, meter, *bytes, converted) : std::nullopt;
           if (!depth) {
@@ -844,7 +874,8 @@ class RerunSource : public PJ::FileSourceBase {
       return PJ::okStatus();
     }
     state.has_depth_cloud = visible;
-    const std::string frame = state.camera == nullptr ? frameOf(state) : frameId(state.camera->frame);
+    const std::string frame =
+        state.camera == nullptr ? frameOf(state) : frameId(state.camera->frame, state.camera->entity);
     if (!visible) {
       return pushLater(state, kDepthClouds, time, [frame] {
         std::vector<uint8_t> storage;
@@ -855,8 +886,8 @@ class RerunSource : public PJ::FileSourceBase {
         state, kDepthClouds, time,
         [reader = index_->reader, depth = *state.depth_source, pinhole = *state.camera->pinhole,
          frame]() -> std::vector<uint8_t> {
-          const auto chunk = reader->read(depth.at.ref);
-          const auto pixels = chunk ? readBlob((*chunk)->component("DepthImage:buffer"), depth.at.row) : std::nullopt;
+          const auto chunk = reader->readRow(depth.at.ref, depth.at.row);
+          const auto pixels = chunk ? readBlob(chunk->component("DepthImage:buffer"), depth.at.row) : std::nullopt;
           std::vector<uint8_t> storage;
           return serializeCloud(
               pixels ? makeDepthCloud(depth.format, depth.meter, *pixels, pinhole, storage) : std::nullopt, frame);
@@ -886,8 +917,8 @@ class RerunSource : public PJ::FileSourceBase {
         state, kDepthImages, view.time,
         [reader = index_->reader, at = Location::of(state.encoded_depth), meter, time = view.time,
          frame = frameOf(state)]() -> std::vector<uint8_t> {
-          const auto chunk = reader->read(at.ref);
-          const auto blob = chunk ? readBlob((*chunk)->component(kBlob), at.row) : std::nullopt;
+          const auto chunk = reader->readRow(at.ref, at.row);
+          const auto blob = chunk ? readBlob(chunk->component(kBlob), at.row) : std::nullopt;
           auto depth = blob ? makeEncodedDepthImage(meter, *blob) : std::nullopt;
           if (!depth) {
             return {};
@@ -901,6 +932,10 @@ class RerunSource : public PJ::FileSourceBase {
   PJ::Status importSnapshots(EntityState& state, const RowView& view) {
     for (Snapshot* object : {&state.cloud, &state.shapes, &state.annotations}) {
       if (object->is_logged && update(state, *object, view)) {
+        const auto blob = object->latest.find("Asset3D:blob");
+        if (blob != object->latest.end() && isNew(blob->second, view) && hasUnsupportedAsset(rowsOf(object->latest))) {
+          warn("the asset of " + state.topic + " is not shown: PlotJuggler loads glTF, GLB, STL and OBJ");
+        }
         if (auto status = pushSnapshot(state, *object, view.time); !status) {
           return status;
         }
@@ -913,28 +948,21 @@ class RerunSource : public PJ::FileSourceBase {
   bool update(const EntityState& state, Snapshot& object, const RowView& view) {
     auto& latest = object.latest;
     const auto roleOf = [&](const auto& entry) { return object.components.role(entry.first); };
-    const auto isPose = [&](const auto& entry) { return roleOf(entry) == ComponentRole::kPose; };
-    const auto& components = view.chunk->components;
-    const bool poses_are_fixed = !view.is_static && std::any_of(latest.begin(), latest.end(), [&](const auto& entry) {
-      return isPose(entry) && entry.second.row->is_static;
+    (void)updateTogether(latest, view, [&](std::string_view component) {
+      return object.components.role(component) == ComponentRole::kPose;
     });
-    // Instance poses are replaced as a whole: a row with only a rotation resets the translation.
-    if (!poses_are_fixed && std::any_of(components.begin(), components.end(), [&](const auto& component) {
-          return object.components.role(component.name) == ComponentRole::kPose && !component.data->IsNull(view.row);
-        })) {
-      std::erase_if(latest, isPose);
-    }
-    for (const auto& component : components) {
+    for (const auto& component : view.chunk->components) {
       const ComponentRole role = object.components.role(component.name);
-      if (role == ComponentRole::kNone || component.data->IsNull(view.row) ||
-          (role == ComponentRole::kPose && poses_are_fixed)) {
+      if (role == ComponentRole::kNone || component.data->IsNull(view.row)) {
         continue;
       }
       if (!object.components.isReadable(component)) {
         warn("component " + component.name + " of " + state.topic + " has an unexpected type: ignored");
         continue;
       }
-      latest[component.name].update(view, component.name);
+      if (role != ComponentRole::kPose) {
+        latest[component.name].update(view, component.name);
+      }
     }
     if (std::none_of(latest.begin(), latest.end(), [&](const auto& entry) {
           return roleOf(entry) == ComponentRole::kPrimary;
@@ -955,14 +983,17 @@ class RerunSource : public PJ::FileSourceBase {
     return pushLater(
         state, object.kind, time,
         [reader = index_->reader, locations = std::move(locations), type = object.kind.type, classes = state.classes,
-         id = state.path, frame = object.frame, image_topic = state.image_topic, time]() -> std::vector<uint8_t> {
+         id = state.path, frame = object.frame, image_topic = state.image_topic, fields = state.cloud_fields,
+         time]() -> std::vector<uint8_t> {
           std::vector<std::shared_ptr<const Chunk>> chunks;  // the rows borrow them
           ComponentRows rows;
           for (const auto& [component, at] : locations) {
-            if (auto chunk = reader->read(at.ref)) {
-              rows[component] = {(*chunk)->component(component), at.row};
-              chunks.push_back(std::move(*chunk));
+            auto chunk = reader->readRow(at.ref, at.row);
+            if (chunk == nullptr) {
+              return {};
             }
+            rows[component] = {chunk->component(component), at.row};
+            chunks.push_back(std::move(chunk));
           }
           if (type == ObjectType::kImageAnnotations) {
             return PJ::serializeImageAnnotations(makeImageAnnotations(rows, *classes, image_topic, time));
@@ -971,7 +1002,7 @@ class RerunSource : public PJ::FileSourceBase {
             return PJ::serializeSceneEntities(makeSceneEntities(rows, *classes, id, frame));
           }
           std::vector<uint8_t> storage;
-          return serializeCloud(makePointCloud(rows, *classes, storage), frame);
+          return serializeCloud(makePointCloud(rows, *classes, storage, fields), frame);
         });
   }
 
@@ -990,12 +1021,9 @@ class RerunSource : public PJ::FileSourceBase {
     if (!readBlob(view.chunk->component("VideoStream:sample"), view.row)) {
       return PJ::okStatus();
     }
-    // Rerun's codec values are fourcc codes.
-    static const std::map<uint32_t, std::string> kFormats = {
-        {0x61766331, "h264"}, {0x68657631, "h265"}, {0x61763031, "av1"}};
-    const auto codec = readNumber(state.video_codec.column("VideoStream:codec"), state.video_codec.index());
-    const auto format = kFormats.find(static_cast<uint32_t>(codec.value_or(0)));
-    if (format == kFormats.end()) {
+    const std::string format =
+        videoFormat(readNumber(state.video_codec.column("VideoStream:codec"), state.video_codec.index()));
+    if (format.empty()) {
       warn("the video codec of " + state.topic + " is not supported: skipped");
       return PJ::okStatus();
     }
@@ -1015,10 +1043,10 @@ class RerunSource : public PJ::FileSourceBase {
     }
     return runtimeHost().pushMessage(
         *state.video_binding, view.time,
-        [reader = index_->reader, at = Location{view.ref, view.row}, format = format->second, time = view.time,
+        [reader = index_->reader, at = Location{view.ref, view.row}, format, time = view.time,
          frame = frameOf(state)]() -> std::vector<uint8_t> {
-          const auto chunk = reader->read(at.ref);
-          const auto sample = chunk ? readBlob((*chunk)->component("VideoStream:sample"), at.row) : std::nullopt;
+          const auto chunk = reader->readRow(at.ref, at.row);
+          const auto sample = chunk ? readBlob(chunk->component("VideoStream:sample"), at.row) : std::nullopt;
           if (!sample) {
             return {};
           }
@@ -1035,13 +1063,16 @@ class RerunSource : public PJ::FileSourceBase {
 
   /// Rerun relates every entity to its parent; PlotJuggler only knows the transforms it is given. Links with an
   /// identity each entity that logs none, so that a cloud at /robot/lidar/points is found from /. Entities after
-  /// `last_imported` are left out: whether they log a transform is not known yet.
-  PJ::Status pushEntityTree(const RecordingInfo& recording, const std::string& last_imported) {
+  /// `last_imported` are left out: whether they log a transform is not known yet. `complete` is whether all of the
+  /// recording was read.
+  PJ::Status pushEntityTree(const RecordingInfo& recording, const std::string& last_imported, bool complete) {
     if (objectWriteHost() == nullptr) {
       return PJ::okStatus();
     }
-    PJ::sdk::FrameTransforms tree;
-    std::set<std::string> linked;
+    std::set<std::string> to_link;
+    std::copy_if(
+        implicit_frames_.begin(), implicit_frames_.end(), std::inserter(to_link, to_link.end()),
+        [&](const std::string& path) { return complete || path <= last_imported; });
     for (const auto& [entity_path, entity] : recording.entities) {
       if (entity_path > last_imported) {
         break;
@@ -1051,36 +1082,39 @@ class RerunSource : public PJ::FileSourceBase {
                startsWith(component.first, "DepthImage:") || startsWith(component.first, "Pinhole:") ||
                sceneComponents().role(component.first) == ComponentRole::kPrimary;
       });
-      if (!spatial) {
-        continue;
+      if (spatial) {
+        to_link.insert(entity_path);
       }
-      for (std::string path = entity_path; path != "/" && linked.insert(path).second; path = parentPath(path)) {
-        if (frames_with_transform_.count(frameId(path)) == 0) {
-          PJ::sdk::FrameTransform edge;
-          edge.timestamp_ns = static_time_;
-          edge.parent_frame_id = frameId(parentPath(path));
-          edge.child_frame_id = frameId(path);
-          tree.transforms.push_back(std::move(edge));
-        }
+    }
+    PJ::sdk::FrameTransforms tree;
+    std::set<std::string> linked = {entityFrame("/")};
+    const auto link = [&](const std::string& child, const std::string& parent) {
+      if (parents_.count(child) == 0) {
+        PJ::sdk::FrameTransform edge;
+        edge.timestamp_ns = static_time_;
+        edge.parent_frame_id = parent;
+        edge.child_frame_id = child;
+        tree.transforms.push_back(std::move(edge));
+      }
+    };
+    for (std::string path : to_link) {
+      for (; linked.insert(entityFrame(path)).second; path = parentPath(path)) {
+        link(entityFrame(path), entityFrame(parentPath(path)));
       }
     }
     // Rerun leaves a named frame that no transform places unrelated to the entities, and shows it only in a view set
     // to it. PlotJuggler views start at the root, so such a frame is put there. Not after a stop: an entity that was
     // not read may place it.
-    const bool complete = last_imported == recording.entities.rbegin()->first;
     for (const std::string& frame : named_frames_) {
-      if (complete && frames_with_transform_.count(frame) == 0) {
-        PJ::sdk::FrameTransform edge;
-        edge.timestamp_ns = static_time_;
-        edge.parent_frame_id = frameId("/");
-        edge.child_frame_id = frame;
-        tree.transforms.push_back(std::move(edge));
+      if (complete && linked.insert(frame).second) {
+        link(frame, entityFrame("/"));
       }
     }
     if (tree.empty()) {
       return PJ::okStatus();
     }
-    auto topic = objectWriteHost()->registerTopic(prefix_ + "/_entity_tree", ObjectType::kFrameTransforms);
+    auto topic = objectWriteHost()->registerTopic(
+        uniqueTopicName(entityFrame("/_entity_tree"), kTransforms.suffix, false), ObjectType::kFrameTransforms);
     if (!topic) {
       return PJ::unexpected(topic.error());
     }
@@ -1093,9 +1127,10 @@ class RerunSource : public PJ::FileSourceBase {
   TimelineInfo timeline_;
   PJ::Timestamp static_time_ = 0;
   std::string prefix_;
-  std::set<std::string> frames_with_transform_;
-  mutable std::set<std::string> named_frames_;  ///< Of the current recording: the frame ids that are not entity paths.
-  Relations relations_;                         ///< Of the current recording, as the two below.
+  std::map<std::string, std::string> parents_;  ///< The first parent of each frame that a transform places, by id.
+  std::set<std::string> named_frames_;     ///< Of the current recording: the ids of the frames that components name.
+  std::set<std::string> implicit_frames_;  ///< The entity paths that components name as frames.
+  Relations relations_;                    ///< Of the current recording, as the two below.
   std::map<std::string, ImageTopic> image_topics_;  ///< By entity path.
   std::set<std::string> cameras_;                   ///< The entities with a Pinhole.
   std::set<std::string> object_topic_names_;

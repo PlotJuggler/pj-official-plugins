@@ -65,13 +65,16 @@ struct ImageFormat {
 struct RowTransform {
   PJ::sdk::Vector3 translation;
   PJ::sdk::Quaternion rotation;
-  std::optional<std::string> parent_frame;
-  std::optional<std::string> child_frame;
   bool lost_scale = false;  ///< The transform also scales, shears or mirrors, which PlotJuggler's cannot express.
 };
 
-/// The Transform3D of a row; nullopt when the row has none, or an invalid one (zero quaternion, singular matrix).
-[[nodiscard]] std::optional<RowTransform> readTransform(const Chunk& chunk, int64_t row);
+/// Whether it is a component of Transform3D that places something.
+[[nodiscard]] bool isTransformComponent(std::string_view component);
+/// The Transform3D that the components make up; nullopt when it is invalid (zero quaternion, singular matrix).
+[[nodiscard]] std::optional<RowTransform> readTransform(const ComponentRows& rows);
+
+/// PlotJuggler's name of a `rerun.components.VideoCodec`; empty when it cannot show it.
+[[nodiscard]] std::string videoFormat(std::optional<double> codec);
 
 [[nodiscard]] PJ::sdk::Log::Level logLevel(std::string_view level);
 

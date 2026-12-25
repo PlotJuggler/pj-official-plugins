@@ -57,6 +57,12 @@ std::optional<Point2> pointAt(const Vec2s& values, int64_t instance) {
   return Point2{v[0], v[1]};
 }
 
+/// nullptr when the instance has no finite one.
+const float* radiusAt(const Values<arrow::FloatType, 1>& radii, int64_t instance) {
+  const float* radius = radii.at(instance);
+  return radius != nullptr && std::isfinite(*radius) ? radius : nullptr;
+}
+
 /// A negative radius is in screen points: PlotJuggler's annotations only have image pixels.
 double widthOf(const float* radius) {
   return radius == nullptr ? kDefaultLineWidth : 2 * std::abs(static_cast<double>(*radius));
@@ -115,8 +121,8 @@ class AnnotationBuilder {
       const double top = center->y - std::abs(half->y);
       const double bottom = center->y + std::abs(half->y);
       addLines(
-          AnnotationTopology::kLineLoop, {{left, top}, {right, top}, {right, bottom}, {left, bottom}}, radii.at(i),
-          style.color(i));
+          AnnotationTopology::kLineLoop, {{left, top}, {right, top}, {right, bottom}, {left, bottom}},
+          radiusAt(radii, i), style.color(i));
       addLabel(style, i, half_sizes.count, {left, top});
     }
   }
@@ -134,7 +140,7 @@ class AnnotationBuilder {
       if (!position) {
         continue;
       }
-      if (const float* radius = radii.at(i)) {
+      if (const float* radius = radiusAt(radii, i)) {
         PJ::sdk::CircleAnnotation disc;
         disc.center = *position;
         disc.radius = std::abs(static_cast<double>(*radius));
@@ -170,7 +176,7 @@ class AnnotationBuilder {
       }
       if (!points.empty()) {
         const Point2 start = points.front();
-        addLines(AnnotationTopology::kLineStrip, std::move(points), radii.at(i), style.color(i));
+        addLines(AnnotationTopology::kLineStrip, std::move(points), radiusAt(radii, i), style.color(i));
         addLabel(style, i, strips.count, start);
       }
     });
@@ -191,13 +197,14 @@ class AnnotationBuilder {
       }
       const Point2 tip{origin->x + vector->x, origin->y + vector->y};
       // The two sides of the head go back from the tip, 30 degrees off the shaft.
-      const double head = std::min(length / 3, 4 * std::max(widthOf(radii.at(i)), kDefaultLineWidth)) / length;
+      const double head = std::min(length / 3, 4 * std::max(widthOf(radiusAt(radii, i)), kDefaultLineWidth)) / length;
       const double along = head * std::sqrt(0.75);
       const double across = head * 0.5;
       const Point2 left{tip.x - along * vector->x + across * vector->y, tip.y - along * vector->y - across * vector->x};
       const Point2 right{
           tip.x - along * vector->x - across * vector->y, tip.y - along * vector->y + across * vector->x};
-      addLines(AnnotationTopology::kLineList, {*origin, tip, tip, left, tip, right}, radii.at(i), style.color(i));
+      addLines(
+          AnnotationTopology::kLineList, {*origin, tip, tip, left, tip, right}, radiusAt(radii, i), style.color(i));
       addLabel(style, i, vectors.count, *origin);
     }
   }
