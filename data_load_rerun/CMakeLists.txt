@@ -13,6 +13,8 @@ add_library(rerun_loader_core STATIC
   recording_index.cpp
   rrd_file.cpp
   scalar_fields.cpp
+  scene_convert.cpp
+  transform_math.cpp
 )
 target_compile_features(rerun_loader_core PUBLIC cxx_std_20)
 target_compile_options(rerun_loader_core PRIVATE ${PJ_WARNING_FLAGS})
@@ -42,7 +44,7 @@ pj_emit_plugin_manifest(rerun_source_plugin
   MANIFEST_FILE ${CMAKE_CURRENT_SOURCE_DIR}/manifest.json
 )
 
-add_executable(rerun_loader_test tests/recording_host.cpp tests/rrd_file_test.cpp tests/object_convert_test.cpp tests/rerun_source_test.cpp)
+add_executable(rerun_loader_test tests/recording_host.cpp tests/rrd_file_test.cpp tests/object_convert_test.cpp tests/scene_convert_test.cpp tests/rerun_source_test.cpp)
 target_compile_options(rerun_loader_test PRIVATE ${PJ_WARNING_FLAGS})
 target_compile_definitions(rerun_loader_test PRIVATE
   RERUN_SOURCE_PLUGIN_PATH="$<TARGET_FILE:rerun_source_plugin>"

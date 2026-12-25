@@ -4,7 +4,9 @@
 #include <arrow/api.h>
 
 #include <cstdint>
+#include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <pj_base/expected.hpp>
@@ -37,6 +39,13 @@ struct ComponentColumn {
     return data->IsNull(row) ? 0 : data->value_length(row);
   }
 };
+
+/// The latest value of each component an object is made of, by component name. Borrows the chunks.
+struct ComponentRow {
+  const ComponentColumn* column = nullptr;
+  int64_t row = 0;
+};
+using ComponentRows = std::map<std::string, ComponentRow, std::less<>>;
 
 /// The high and low half of Rerun's 128-bit time-based id.
 using RowId = std::pair<uint64_t, uint64_t>;

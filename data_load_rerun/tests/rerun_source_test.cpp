@@ -12,6 +12,7 @@
 #include <pj_base/builtin/image_codec.hpp>
 #include <pj_base/builtin/log_codec.hpp>
 #include <pj_base/builtin/point_cloud_codec.hpp>
+#include <pj_base/builtin/scene_entities_codec.hpp>
 #include <pj_base/builtin/video_frame_codec.hpp>
 #include <set>
 
@@ -236,6 +237,122 @@ TEST_P(RerunSceneTest, DataOfOtherTimelinesIsReported) {
 
 INSTANTIATE_TEST_SUITE_P(
     SdkVersions, RerunSceneTest, ::testing::Values("0.23.4", "0.28.2", "0.47.0"), [](const auto& test) {
+      std::string name = test.param;
+      std::replace(name.begin(), name.end(), '.', '_');
+      return name;
+    });
+
+class RerunShapesTest : public ::testing::TestWithParam<const char*> {
+ protected:
+  void SetUp() override {
+    ASSERT_EQ(host.import(config(dataFile(std::string("shapes_") + GetParam() + ".rrd"))), "");
+  }
+
+  /// The steps at which an entity changed.
+  std::vector<int64_t> steps(const std::string& topic) {
+    EXPECT_NE(host.object_topics[topic].type.find("kSceneEntities"), std::string::npos) << topic;
+    std::vector<int64_t> out;
+    for (const auto& entry : host.object_topics[topic].entries) {
+      out.push_back((entry.time - kStart) / kStep);
+    }
+    return out;
+  }
+  PJ::sdk::SceneEntity entity(const std::string& topic, size_t entry) {
+    const auto bytes = host.object_topics[topic].entries.at(entry).fetch();
+    const auto scene = PJ::deserializeSceneEntities(bytes.data(), bytes.size());
+    EXPECT_TRUE(scene);
+    EXPECT_EQ(scene->entities.size(), 1U);
+    const auto& found = scene->entities.at(0);
+    EXPECT_EQ(found.id, topic);
+    EXPECT_EQ(found.frame_id, topic);
+    EXPECT_TRUE(found.frame_locked);
+    EXPECT_EQ(found.timestamp_ns, 0);
+    return found;
+  }
+
+  RecordingHost host;
+};
+
+TEST_P(RerunShapesTest, EveryChangeCarriesTheWholeEntity) {
+  EXPECT_EQ(steps("/world/boxes"), (std::vector<int64_t>{0, 1, 2}));
+  const auto boxes = entity("/world/boxes", 0);
+  ASSERT_EQ(boxes.lines.size(), 1U);
+  ASSERT_EQ(boxes.lines[0].points.size(), 16U);
+  EXPECT_NEAR(boxes.lines[0].points[0].x, 12, 1e-5);
+  EXPECT_NEAR(boxes.lines[0].points[0].y, -1, 1e-5);
+  EXPECT_EQ(boxes.lines[0].colors[8], (PJ::sdk::ColorRGBA{0, 255, 0, 128}));
+  // Only the color was logged again.
+  const auto recolored = entity("/world/boxes", 1);
+  ASSERT_EQ(recolored.lines.size(), 1U);
+  EXPECT_EQ(recolored.lines[0].points, boxes.lines[0].points);
+  EXPECT_EQ(recolored.lines[0].colors[8], (PJ::sdk::ColorRGBA{0, 0, 255, 255}));
+  // No more boxes.
+  EXPECT_TRUE(entity("/world/boxes", 2).lines.empty());
+}
+
+TEST_P(RerunShapesTest, SolidsAndClassColors) {
+  const auto solid = entity("/world/solid", 0);
+  ASSERT_EQ(solid.cubes.size(), 1U);
+  EXPECT_EQ(solid.cubes[0].size, (PJ::sdk::Vector3{2, 4, 6}));
+  EXPECT_EQ(solid.cubes[0].color, (PJ::sdk::ColorRGBA{10, 20, 30, 255}));
+
+  // Several archetypes on one entity are one object.
+  const auto& entries = host.object_topics["/world/round"].entries;
+  ASSERT_FALSE(entries.empty());
+  const auto round = entity("/world/round", entries.size() - 1);
+  EXPECT_EQ(round.spheres.size(), 3U);
+  if (std::string(GetParam()) != "0.23.4") {  // Rerun 0.23 has no Cylinders3D
+    ASSERT_EQ(round.cylinders.size(), 2U);
+    EXPECT_EQ(round.cylinders[0].size, (PJ::sdk::Vector3{1, 1, 4}));
+    EXPECT_NEAR(round.cylinders[0].pose.orientation.y, std::sqrt(0.5), 1e-6);
+  }
+}
+
+TEST_P(RerunShapesTest, ArrowsLinesMeshesAndAssets) {
+  EXPECT_EQ(entity("/world/arrows", 0).arrows.size(), 3U);
+  const auto strips = entity("/world/strips", 0);
+  ASSERT_EQ(strips.lines.size(), 2U);
+  EXPECT_EQ(strips.lines[1].color, (PJ::sdk::ColorRGBA{9, 8, 7, 255}));
+
+  EXPECT_EQ(steps("/world/mesh"), (std::vector<int64_t>{0, 0, 1}));
+  EXPECT_EQ(entity("/world/mesh", 0).triangles.size(), 1U);
+  const auto mesh = entity("/world/mesh", 1);
+  ASSERT_EQ(mesh.triangles.size(), 2U);
+  EXPECT_EQ(mesh.triangles[1].indices.size(), 6U);
+  EXPECT_EQ(mesh.triangles[1].colors.size(), 4U);
+  EXPECT_EQ(mesh.triangles[1].points[2], (PJ::sdk::Point3{2, 2, 2}));
+  // Logging a rotation alone resets the translations and scales.
+  const auto turned = entity("/world/mesh", 2);
+  ASSERT_EQ(turned.triangles.size(), 1U);
+  EXPECT_NEAR(turned.triangles[0].points[1].y, 1, 1e-6);
+  EXPECT_NEAR(turned.triangles[0].points[1].z, 0, 1e-6);
+
+  const auto asset = entity("/world/asset", 1);
+  ASSERT_EQ(asset.models.size(), 1U);
+  EXPECT_EQ(asset.models[0].media_type, "model/stl");
+  EXPECT_EQ(asset.models[0].data.size(), 134U);
+  EXPECT_TRUE(asset.models[0].override_color);
+  EXPECT_EQ(asset.models[0].color, (PJ::sdk::ColorRGBA{5, 6, 7, 255}));
+  EXPECT_EQ(asset.models[0].pose.position, (PJ::sdk::Vector3{1, 2, 3}));
+}
+
+TEST_P(RerunShapesTest, ShapesAreLinkedAndNotPlotted) {
+  const auto bytes = host.object_topics["/_entity_tree"].entries.at(0).fetch();
+  const auto tree = PJ::deserializeFrameTransforms(bytes.data(), bytes.size());
+  ASSERT_TRUE(tree);
+  std::set<std::string> children;
+  for (const auto& link : tree->transforms) {
+    children.insert(link.child_frame_id);
+  }
+  EXPECT_EQ(children.count("/world"), 1U);
+  EXPECT_EQ(children.count("/world/boxes"), 1U);
+  EXPECT_EQ(children.count("/world/asset"), 1U);
+  EXPECT_TRUE(host.series.empty()) << host.series.begin()->first;
+  EXPECT_TRUE(host.reported("Tensor of /tensor is not shown"));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SdkVersions, RerunShapesTest, ::testing::Values("0.23.4", "0.28.2", "0.47.0"), [](const auto& test) {
       std::string name = test.param;
       std::replace(name.begin(), name.end(), '.', '_');
       return name;

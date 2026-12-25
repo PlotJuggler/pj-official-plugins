@@ -9,6 +9,7 @@
 #include <iterator>
 #include <memory>
 #include <numeric>
+#include <pj_base/builtin/scene_entities_codec.hpp>
 #include <random>
 #include <string>
 #include <string_view>
@@ -17,6 +18,7 @@
 
 #include "object_convert.hpp"
 #include "recording_index.hpp"
+#include "scene_convert.hpp"
 
 namespace pj_rerun {
 namespace {
@@ -119,6 +121,13 @@ size_t convertRow(const RowView& view) {
   }
   const auto cloud = makePointCloud(
       chunk.component("Points3D:positions"), view.row, chunk.component("Points3D:colors"), view.row, storage);
+  ComponentRows rows;
+  for (const auto& component : chunk.components) {
+    rows[component.name] = {&component, view.row};
+  }
+  const auto classes = readAnnotationContext(chunk.component("AnnotationContext:context"), view.row);
+  const auto shapes = makeSceneEntities(rows, classes, "id", "frame");
+  converted += classes.size() + (PJ::serializeSceneEntities(shapes).empty() ? 0 : 1);
   return converted + (cloud ? 1 : 0);
 }
 
@@ -284,7 +293,7 @@ TEST(RrdFileTest, CorruptedFilesDoNotCrash) {
   std::mt19937 random(1);
   size_t temporal_rows = 0;
   size_t converted = 0;
-  for (const char* name : {"scene_0.23.4.rrd", "scene_0.47.0.rrd"}) {
+  for (const char* name : {"scene_0.23.4.rrd", "scene_0.47.0.rrd", "shapes_0.47.0.rrd"}) {
     const std::string intact = readAll(name);
     for (int round = 0; round < 60; ++round) {
       std::string content = intact;
