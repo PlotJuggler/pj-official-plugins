@@ -2,7 +2,7 @@
 """Writes the test recordings. Run it once per rerun-sdk version to cover:
 
     pip install rerun-sdk==<version> pillow
-    python generate.py scene_<version>.rrd [second.rrd]
+    python generate.py scene_<version>.rrd [second.rrd [late.rrd]]
 
 The tests compare against the values logged here.
 """
@@ -82,6 +82,28 @@ def write_second(path: str) -> None:
     rr.disconnect()
 
 
+def write_late(path: str) -> None:
+    """Starts after the others; the components of one object come in separate rows."""
+    rr.init("pj_test", recording_id="late")
+    rr.save(path)
+    rr.log("robot/mass", rr.Scalars(3.0), static=True)
+    set_time(100)
+    rr.log("rgb", rr.Image.from_fields(buffer=np.full(72, 5, np.uint8).tobytes()))
+    rr.log("rgb", rr.Image.from_fields(format=rr.components.ImageFormat(6, 4, color_model="RGB", channel_datatype="U8")))
+    rr.log("depth", rr.DepthImage.from_fields(buffer=np.full(24, 2000, np.uint16).tobytes()))
+    rr.log("depth", rr.DepthImage.from_fields(format=rr.components.ImageFormat(6, 4, channel_datatype="U16")))
+    rr.log("named/tf", rr.Transform3D(translation=[1, 2, 3], parent_frame="map", child_frame="odom"))
+    rr.log("points", rr.Points3D([[1.0, 1.0, 1.0]]))
+    for i, frame in ((101, "odom"), (102, "odom"), (103, "map")):
+        set_time(i)
+        rr.log("points", rr.CoordinateFrame(frame))
+    set_time(104)
+    rr.log("depth", rr.DepthImage.from_fields(meter=500.0))
+    rr.disconnect()
+
+
 write_scene(sys.argv[1])
 if len(sys.argv) > 2:
     write_second(sys.argv[2])
+if len(sys.argv) > 3:
+    write_late(sys.argv[3])

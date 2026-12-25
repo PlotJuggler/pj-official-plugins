@@ -39,6 +39,8 @@ struct ImageFormat {
 /// "jpeg" or "png" from the magic bytes: the logged media type is optional.
 [[nodiscard]] std::optional<std::string> sniffImageEncoding(PJ::Span<const uint8_t> bytes);
 
+/// Whether makeDepthImage() accepts a buffer of `size` bytes in this format.
+[[nodiscard]] bool isDepthSupported(const ImageFormat& format, size_t size);
 /// A depth image over `pixels`, or over `storage` when the values need converting to meters. `meter` is the number of
 /// stored units per meter; absent, Rerun assumes 1000 for integers and 1 for floats.
 [[nodiscard]] std::optional<PJ::sdk::Image> makeDepthImage(

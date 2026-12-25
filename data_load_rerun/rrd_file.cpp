@@ -16,12 +16,23 @@ namespace {
 
 constexpr uint64_t kStreamHeaderSize = 12;
 constexpr uint64_t kMessageHeaderSize = 16;
-constexpr uint64_t kStreamFooterSize = 32;
-constexpr uint64_t kFooterMagicOffset = 20;  // after one {u64 offset, u64 size, u32 crc} entry
+// Stream footer: n entries {u64 offset, u64 size, u32 crc}, "RRF2FOOT", u32 n.
+constexpr uint64_t kFooterEntrySize = 20;
+constexpr uint64_t kFooterTailSize = 12;
+constexpr uint64_t kMaxFooterEntries = 256;
+constexpr uint64_t kEnvelopePrefixSize = 1024;
 constexpr uint8_t kSerializerProtobuf = 2;
 constexpr uint64_t kMaxLz4Ratio = 255;  // of the LZ4 block format: bounds what a corrupt size can allocate
 
 enum MessageKind : uint64_t { kEnd = 0, kSetStoreInfo = 1, kArrowMsg = 2, kBlueprintActivation = 3 };
+
+uint32_t readU32(const uint8_t* bytes) {
+  uint32_t value = 0;
+  for (int i = 3; i >= 0; --i) {
+    value = (value << 8U) | bytes[i];
+  }
+  return value;
+}
 
 uint64_t readU64(const uint8_t* bytes) {
   uint64_t value = 0;
@@ -35,9 +46,10 @@ uint64_t readU64(const uint8_t* bytes) {
 /// dependency (it would also collide with the one Arrow's CMake config looks for).
 class ProtoReader {
  public:
-  explicit ProtoReader(PJ::Span<const uint8_t> bytes) : bytes_(bytes) {}
+  /// `bytes` are the first ones of a message of `message_size` bytes.
+  ProtoReader(PJ::Span<const uint8_t> bytes, uint64_t message_size) : bytes_(bytes), message_size_(message_size) {}
 
-  /// Advances to the next field; false at the end or on malformed input (see ok()).
+  /// Advances to the next field; false at the end of the bytes or on malformed input (see ok()).
   bool next() {
     if (!ok_ || position_ >= bytes_.size()) {
       return false;
@@ -46,6 +58,7 @@ class ProtoReader {
     field_ = key >> 3U;
     value_ = 0;
     payload_ = {};
+    payload_size_ = 0;
     switch (key & 7U) {
       case 0:
         value_ = varint();
@@ -54,14 +67,16 @@ class ProtoReader {
         ok_ = ok_ && skip(8);
         break;
       case 2: {
-        const uint64_t size = varint();
-        if (!ok_ || size > bytes_.size() - position_) {
+        payload_size_ = varint();
+        if (!ok_ || payload_size_ > message_size_ - position_) {
           ok_ = false;
           break;
         }
-        payload_ = PJ::Span<const uint8_t>(bytes_.data() + position_, static_cast<size_t>(size));
+        if (payload_size_ <= bytes_.size() - position_) {
+          payload_ = PJ::Span<const uint8_t>(bytes_.data() + position_, static_cast<size_t>(payload_size_));
+        }
         payload_offset_ = position_;
-        position_ += static_cast<size_t>(size);
+        position_ += payload_size_;
         break;
       }
       case 5:
@@ -82,10 +97,14 @@ class ProtoReader {
   [[nodiscard]] uint64_t value() const {
     return value_;
   }
+  /// Empty when the bytes at hand do not contain it whole: compare with payloadSize().
   [[nodiscard]] PJ::Span<const uint8_t> payload() const {
     return payload_;
   }
-  [[nodiscard]] size_t payloadOffset() const {
+  [[nodiscard]] uint64_t payloadSize() const {
+    return payload_size_;
+  }
+  [[nodiscard]] uint64_t payloadOffset() const {
     return payload_offset_;
   }
 
@@ -114,17 +133,19 @@ class ProtoReader {
   }
 
   PJ::Span<const uint8_t> bytes_;
-  size_t position_ = 0;
+  uint64_t message_size_ = 0;
+  uint64_t position_ = 0;
   uint64_t field_ = 0;
   uint64_t value_ = 0;
   PJ::Span<const uint8_t> payload_;
-  size_t payload_offset_ = 0;
+  uint64_t payload_size_ = 0;
+  uint64_t payload_offset_ = 0;
   bool ok_ = true;
 };
 
 std::optional<StoreId> parseStoreId(PJ::Span<const uint8_t> bytes) {
   StoreId store;
-  ProtoReader reader(bytes);
+  ProtoReader reader(bytes, bytes.size());
   while (reader.next()) {
     if (reader.field() == 1) {
       store.is_blueprint = reader.value() == 2;
@@ -138,16 +159,17 @@ std::optional<StoreId> parseStoreId(PJ::Span<const uint8_t> bytes) {
 
 }  // namespace
 
-PJ::Expected<ChunkMessage> parseArrowMsg(PJ::Span<const uint8_t> message, uint64_t file_offset) {
+PJ::Expected<ChunkMessage> parseArrowMsg(PJ::Span<const uint8_t> prefix, uint64_t message_size, uint64_t file_offset) {
   ChunkMessage out;
   uint64_t compression = 0;
   uint64_t encoding = 0;
-  ProtoReader reader(message);
+  bool has_payload = false;
+  ProtoReader reader(prefix, message_size);
   while (reader.next()) {
     switch (reader.field()) {
       case 1: {
         auto store = parseStoreId(reader.payload());
-        if (!store) {
+        if (!store || reader.payload().size() != reader.payloadSize()) {
           return PJ::unexpected(std::string("malformed store id"));
         }
         out.store = std::move(*store);
@@ -164,13 +186,14 @@ PJ::Expected<ChunkMessage> parseArrowMsg(PJ::Span<const uint8_t> message, uint64
         break;
       case 5:
         out.ref.offset = file_offset + reader.payloadOffset();
-        out.ref.size = reader.payload().size();
+        out.ref.size = reader.payloadSize();
+        has_payload = true;
         break;
       default:
         break;
     }
   }
-  if (!reader.ok()) {
+  if (!reader.ok() || !has_payload) {
     return PJ::unexpected(std::string("malformed message envelope"));
   }
   if (encoding != 1) {
@@ -210,12 +233,42 @@ bool RrdFile::readAt(uint64_t offset, uint8_t* out, uint64_t size) {
   return static_cast<bool>(stream_);
 }
 
+PJ::Expected<ChunkMessage> RrdFile::readEnvelope(uint64_t offset, uint64_t size) {
+  std::vector<uint8_t> bytes;
+  const auto parseFirst = [&](uint64_t count) -> PJ::Expected<ChunkMessage> {
+    bytes.resize(static_cast<size_t>(count));
+    if (!readAt(offset, bytes.data(), count)) {
+      return PJ::unexpected("read error at byte " + std::to_string(offset));
+    }
+    return parseArrowMsg(PJ::Span<const uint8_t>(bytes.data(), bytes.size()), size, offset);
+  };
+  if (size > kEnvelopePrefixSize) {
+    if (auto message = parseFirst(kEnvelopePrefixSize)) {
+      return message;
+    }
+  }
+  return parseFirst(size);
+}
+
+uint64_t RrdFile::footerSize(uint64_t offset) {
+  std::vector<uint8_t> bytes(
+      static_cast<size_t>(std::min(file_size_ - offset, kMaxFooterEntries * kFooterEntrySize + kFooterTailSize)));
+  if (!readAt(offset, bytes.data(), bytes.size())) {
+    return 0;
+  }
+  for (size_t at = 0; at + kFooterTailSize <= bytes.size(); at += kFooterEntrySize) {
+    if (std::memcmp(bytes.data() + at, "RRF2FOOT", 8) == 0 && readU32(bytes.data() + at + 8) == at / kFooterEntrySize) {
+      return at + kFooterTailSize;
+    }
+  }
+  return 0;
+}
+
 PJ::Status RrdFile::scan() {
   uint64_t position = 0;
   bool expect_stream_header = true;
   size_t bad_envelopes = 0;
   std::string first_bad;
-  std::vector<uint8_t> payload;
 
   while (position < file_size_) {
     if (expect_stream_header) {
@@ -252,30 +305,21 @@ PJ::Status RrdFile::scan() {
       break;
     }
     const uint64_t kind = readU64(header);
-    if (kind > kBlueprintActivation) {
-      // Streams can be concatenated (`cat a.rrd b.rrd`), and one that was not closed has no end marker.
-      if (std::memcmp(header, "RRF2", 4) == 0) {
-        expect_stream_header = true;
-        continue;
-      }
-      damage_ = "unrecognized data after byte " + std::to_string(position);
-      break;
+    // Streams can be concatenated (`cat a.rrd b.rrd`), and one that was not closed has no end marker.
+    if (std::memcmp(header, "RRF2", 4) == 0) {
+      expect_stream_header = true;
+      continue;
     }
     const uint64_t size = readU64(header + 8);
-    position += kMessageHeaderSize;
-    if (size > file_size_ - position) {
-      damage_ = "the file is truncated";
+    if (size > file_size_ - position - kMessageHeaderSize) {
+      damage_ = kind > kBlueprintActivation ? "unrecognized data after byte " + std::to_string(position)
+                                            : std::string("the file is truncated");
       break;
     }
+    position += kMessageHeaderSize;
 
     if (kind == kArrowMsg) {
-      payload.resize(static_cast<size_t>(size));
-      if (!readAt(position, payload.data(), size)) {
-        damage_ = "read error at byte " + std::to_string(position);
-        break;
-      }
-      auto message = parseArrowMsg(PJ::Span<const uint8_t>(payload.data(), payload.size()), position);
-      if (message) {
+      if (auto message = readEnvelope(position, size)) {
         chunks_.push_back(std::move(*message));
       } else if (bad_envelopes++ == 0) {
         first_bad = message.error();
@@ -284,11 +328,8 @@ PJ::Status RrdFile::scan() {
     position += size;
 
     if (kind == kEnd) {
-      // Rerun 0.27+ appends a fixed-size footer; earlier versions end here.
-      uint8_t footer[kStreamFooterSize];
-      if (readAt(position, footer, kStreamFooterSize) && std::memcmp(footer + kFooterMagicOffset, "RRF2FOOT", 8) == 0) {
-        position += kStreamFooterSize;
-      }
+      // Rerun 0.27+ appends a footer; earlier versions end here.
+      position += footerSize(position);
       expect_stream_header = true;
     }
   }

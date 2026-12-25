@@ -130,7 +130,7 @@ PJ::Expected<std::shared_ptr<const RecordingIndex>> buildIndex(const std::string
 
 WalkResult walkEntity(
     const EntityInfo& entity, ChunkReader& reader, const TimelineInfo& timeline, PJ::Timestamp static_time,
-    const std::function<bool(const RowView&)>& visit) {
+    const std::function<bool(const RowView&)>& visit, uint64_t overlap_budget) {
   WalkResult result;
   const int64_t scale = timeline.scale();
 
@@ -152,29 +152,37 @@ WalkResult walkEntity(
   }
   std::stable_sort(temporal.begin(), temporal.end(), [](const auto& a, const auto& b) { return a.low < b.low; });
 
-  // Only chunks whose time ranges overlap are held together, so a long recording is never decoded all at once.
+  // Chunks whose time ranges overlap are visited together. Over the budget only the keys of their rows are held, and
+  // the reader's small cache bounds how many decoded chunks are alive.
   const auto visitGroup = [&](const Planned* begin, const Planned* end) {
-    std::vector<std::pair<const Planned*, std::shared_ptr<const Chunk>>> chunks;
-    for (const Planned* planned = begin; planned != end; ++planned) {
-      if (auto chunk = reader.read(planned->info->ref)) {
-        chunks.emplace_back(planned, std::move(*chunk));
-      } else {
-        ++result.unreadable_chunks;
-      }
-    }
     struct Position {
       PJ::Timestamp time;
       RowId id;
-      size_t chunk;
+      const ChunkInfo* info;
       int64_t row;
     };
+    uint64_t bytes = 0;
+    for (const Planned* planned = begin; planned != end; ++planned) {
+      // The uncompressed size is only set for compressed chunks.
+      bytes += std::max(planned->info->ref.size, planned->info->ref.uncompressed_size);
+    }
+    const bool hold = bytes <= overlap_budget;
+    std::unordered_map<const ChunkInfo*, std::shared_ptr<const Chunk>> held;
     std::vector<Position> order;
-    for (size_t i = 0; i < chunks.size(); ++i) {
-      const auto& [planned, chunk] = chunks[i];
-      const TimeColumn* times = planned->info->is_static ? nullptr : chunk->timeline(timeline.name);
-      for (int64_t row = 0; row < chunk->rows; ++row) {
+    for (const Planned* planned = begin; planned != end; ++planned) {
+      const auto chunk = reader.read(planned->info->ref);
+      if (!chunk) {
+        ++result.unreadable_chunks;
+        continue;
+      }
+      if (hold) {
+        held.emplace(planned->info, *chunk);
+      }
+      const TimeColumn* times = planned->info->is_static ? nullptr : (*chunk)->timeline(timeline.name);
+      for (int64_t row = 0; row < (*chunk)->rows; ++row) {
         const auto at = static_cast<size_t>(row);
-        order.push_back({times == nullptr ? static_time : times->values[at] * scale, chunk->row_ids[at], i, row});
+        order.push_back(
+            {times == nullptr ? static_time : times->values[at] * scale, (*chunk)->row_ids[at], planned->info, row});
       }
     }
     const auto earlier = [](const Position& a, const Position& b) {
@@ -183,9 +191,22 @@ WalkResult walkEntity(
     if (!std::is_sorted(order.begin(), order.end(), earlier)) {
       std::stable_sort(order.begin(), order.end(), earlier);
     }
+    const ChunkInfo* current = nullptr;
+    std::shared_ptr<const Chunk> chunk;
     return std::all_of(order.begin(), order.end(), [&](const Position& position) {
-      const auto& [planned, chunk] = chunks[position.chunk];
-      return visit({chunk, planned->info->ref, position.row, planned->info->is_static, position.time});
+      if (position.info != current) {
+        current = position.info;
+        if (hold) {
+          chunk = held.at(current);
+        } else if (auto again = reader.read(current->ref)) {
+          chunk = std::move(*again);
+        } else {
+          chunk = nullptr;
+          ++result.unreadable_chunks;
+        }
+      }
+      return chunk == nullptr ||
+             visit({chunk, position.info->ref, position.row, position.info->is_static, position.time});
     });
   };
 

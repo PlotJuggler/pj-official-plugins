@@ -87,6 +87,15 @@ TEST(ImageTest, BufferSmallerThanTheFormatIsRejected) {
   EXPECT_FALSE(makeImage(format, PJ::Span<const uint8_t>(pixels.data(), pixels.size())));
 }
 
+TEST(DepthImageTest, SupportIsKnownWithoutConverting) {
+  ImageFormat format{.width = 2, .height = 2, .channel_datatype = 35};  // F64
+  EXPECT_TRUE(isDepthSupported(format, 32));
+  EXPECT_FALSE(isDepthSupported(format, 31));
+  format.channel_datatype = 99;
+  EXPECT_FALSE(isDepthSupported(format, 32));
+  EXPECT_FALSE(isDepthSupported({.width = 0, .height = 2, .channel_datatype = 6}, 32));
+}
+
 TEST(DepthImageTest, UnitsAreConvertedToMeters) {
   // Half floats 1.0 and 2.0, four units per meter.
   const uint8_t half_floats[] = {0x00, 0x3C, 0x00, 0x40};

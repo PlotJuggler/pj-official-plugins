@@ -382,14 +382,20 @@ std::optional<std::string> sniffImageEncoding(PJ::Span<const uint8_t> bytes) {
   return std::nullopt;
 }
 
+bool isDepthSupported(const ImageFormat& format, size_t size) {
+  const size_t channel = channelSize(format.channel_datatype);
+  const uint64_t count = static_cast<uint64_t>(format.width) * format.height;
+  return channel != 0 && count != 0 && size / channel >= count;
+}
+
 std::optional<PJ::sdk::Image> makeDepthImage(
     const ImageFormat& format, std::optional<double> meter, PJ::Span<const uint8_t> pixels,
     std::vector<uint8_t>& storage) {
-  const size_t size = channelSize(format.channel_datatype);
-  const uint64_t count = static_cast<uint64_t>(format.width) * format.height;
-  if (size == 0 || count == 0 || pixels.size() / size < count) {
+  if (!isDepthSupported(format, pixels.size())) {
     return std::nullopt;
   }
+  const size_t size = channelSize(format.channel_datatype);
+  const uint64_t count = static_cast<uint64_t>(format.width) * format.height;
   const bool is_float = format.channel_datatype >= kF16;
   const double units_per_meter = meter && *meter > 0 ? *meter : (is_float ? 1.0 : 1000.0);
 

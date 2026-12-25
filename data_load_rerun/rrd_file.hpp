@@ -34,8 +34,10 @@ struct ChunkMessage {
   ChunkRef ref;
 };
 
-/// Parses the `ArrowMsg` protobuf envelope found at `file_offset`.
-[[nodiscard]] PJ::Expected<ChunkMessage> parseArrowMsg(PJ::Span<const uint8_t> message, uint64_t file_offset);
+/// Parses the envelope of the `ArrowMsg` protobuf of `message_size` bytes found at `file_offset`. `prefix` holds its
+/// first bytes: it must reach the length of the Arrow payload, not the payload itself. Fails when it is too short.
+[[nodiscard]] PJ::Expected<ChunkMessage> parseArrowMsg(
+    PJ::Span<const uint8_t> prefix, uint64_t message_size, uint64_t file_offset);
 
 /// Reader of the RRF2 container (Rerun 0.23 and later): a 12-byte stream header, then messages made of a 16-byte
 /// header (kind, length) and a payload. Thread-safe: the host fetches lazy objects from its own threads.
@@ -58,6 +60,9 @@ class RrdFile {
 
  private:
   [[nodiscard]] PJ::Status scan();
+  [[nodiscard]] PJ::Expected<ChunkMessage> readEnvelope(uint64_t offset, uint64_t size);
+  /// Size of the stream footer at `offset`; 0 when there is none.
+  [[nodiscard]] uint64_t footerSize(uint64_t offset);
   [[nodiscard]] bool readAt(uint64_t offset, uint8_t* out, uint64_t size);
 
   std::mutex mutex_;

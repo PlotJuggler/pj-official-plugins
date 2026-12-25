@@ -75,10 +75,15 @@ struct WalkResult {
   uint64_t unreadable_chunks = 0;
 };
 
+/// Decoded bytes that walkEntity() may hold to visit chunks whose times overlap.
+inline constexpr uint64_t kOverlapBudget = uint64_t{256} << 20U;
+
 /// Visits the rows of `entity` in log order: the static ones first, at `static_time`, then the others by time on
-/// `timeline`, ties in the order they were logged. `visit` returns false to stop.
+/// `timeline`, ties in the order they were logged. `visit` returns false to stop. Overlapping chunks larger than
+/// `overlap_budget` together are not held: they are decoded again as their rows come up, which is slow when many
+/// interleave.
 WalkResult walkEntity(
     const EntityInfo& entity, ChunkReader& reader, const TimelineInfo& timeline, PJ::Timestamp static_time,
-    const std::function<bool(const RowView&)>& visit);
+    const std::function<bool(const RowView&)>& visit, uint64_t overlap_budget = kOverlapBudget);
 
 }  // namespace pj_rerun

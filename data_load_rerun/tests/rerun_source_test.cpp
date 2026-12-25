@@ -127,7 +127,9 @@ TEST_P(RerunSceneTest, PointClouds) {
   const auto bytes = clouds[7].fetch();
   const auto cloud = PJ::deserializePointCloud(bytes.data(), bytes.size());
   ASSERT_TRUE(cloud);
-  EXPECT_EQ(cloud->timestamp_ns, kStart + 7 * kStep);
+  EXPECT_EQ(clouds[7].time, kStart + 7 * kStep);
+  // PlotJuggler places an unstamped cloud with the transforms at the cursor, as Rerun does.
+  EXPECT_EQ(cloud->timestamp_ns, 0);
   EXPECT_EQ(cloud->frame_id, "/robot/lidar/points");
   EXPECT_EQ(cloud->width, 3U);
   ASSERT_EQ(cloud->data.size(), 3U * 16U);
@@ -268,6 +270,107 @@ TEST(RerunSourceTest, SeveralRecordingsAreKeptApart) {
   EXPECT_EQ(host.series["second/robot/speed|scalars"].at(0), (std::pair<int64_t, double>(kStart, 100)));
 }
 
+/// "scene" followed by "late", which starts 100 steps after it, in one file.
+class LateRecordingTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    const auto path =
+        std::filesystem::temp_directory_path() /
+        (std::string("rerun_") + ::testing::UnitTest::GetInstance()->current_test_info()->name() + ".rrd");
+    {
+      std::ofstream out(path, std::ios::binary);
+      for (const char* name : {"scene_0.47.0.rrd", "late_0.47.0.rrd"}) {
+        out << std::ifstream(dataFile(name), std::ios::binary).rdbuf();
+      }
+    }
+    ASSERT_EQ(host.import(config(path.generic_string())), "");
+  }
+
+  template <typename Deserialize>
+  auto fetch(const std::string& topic, size_t entry, Deserialize&& deserialize) {
+    const auto bytes = host.object_topics[topic].entries.at(entry).fetch();
+    return deserialize(bytes.data(), bytes.size());
+  }
+  [[nodiscard]] std::vector<int64_t> steps(const std::string& topic) {
+    std::vector<int64_t> out;
+    for (const auto& entry : host.object_topics[topic].entries) {
+      out.push_back((entry.time - kStart) / kStep);
+    }
+    return out;
+  }
+
+  RecordingHost host;
+};
+
+TEST_F(LateRecordingTest, StaticDataIsAtTheStartOfItsRecording) {
+  EXPECT_EQ(host.series["scene/robot/mass|scalars"], (RecordingHost::Samples{{kStart, 12.5}}));
+  EXPECT_EQ(host.series["late/robot/mass|scalars"], (RecordingHost::Samples{{kStart + 100 * kStep, 3}}));
+  EXPECT_EQ(steps("scene/_entity_tree"), (std::vector<int64_t>{0}));
+  EXPECT_EQ(steps("late/_entity_tree"), (std::vector<int64_t>{100}));
+}
+
+TEST_F(LateRecordingTest, EachRecordingHasItsOwnFrames) {
+  for (const std::string recording : {"scene", "late"}) {
+    const auto tf = fetch(recording + "/named/tf/tf", 0, PJ::deserializeFrameTransforms);
+    ASSERT_TRUE(tf);
+    EXPECT_EQ(tf->transforms[0].parent_frame_id, recording + ":map");
+    EXPECT_EQ(tf->transforms[0].child_frame_id, recording + ":odom");
+  }
+  const auto robot = fetch("scene/robot/tf", 0, PJ::deserializeFrameTransforms);
+  ASSERT_TRUE(robot);
+  EXPECT_EQ(robot->transforms[0].parent_frame_id, "scene/");
+  EXPECT_EQ(robot->transforms[0].child_frame_id, "scene/robot");
+  const auto image = fetch("scene/robot/cam/rgb", 0, PJ::deserializeImage);
+  ASSERT_TRUE(image);
+  EXPECT_EQ(image->frame_id, "scene/robot/cam/rgb");
+  const auto video = fetch("scene/robot/video", 0, PJ::deserializeVideoFrame);
+  ASSERT_TRUE(video);
+  EXPECT_EQ(video->frame_id, "scene/robot/video");
+
+  const auto tree = fetch("scene/_entity_tree", 0, PJ::deserializeFrameTransforms);
+  ASSERT_TRUE(tree);
+  std::set<std::pair<std::string, std::string>> edges;
+  for (const auto& link : tree->transforms) {
+    edges.emplace(link.parent_frame_id, link.child_frame_id);
+  }
+  EXPECT_EQ(edges.count({"scene/robot/lidar", "scene/robot/lidar/points"}), 1U);
+  EXPECT_EQ(edges.count({"scene/", "scene/robot"}), 0U);
+}
+
+TEST_F(LateRecordingTest, FormatAfterTheBufferCompletesTheImage) {
+  EXPECT_EQ(steps("late/rgb"), (std::vector<int64_t>{100}));
+  const auto image = fetch("late/rgb", 0, PJ::deserializeImage);
+  ASSERT_TRUE(image);
+  EXPECT_EQ(image->encoding, "rgb8");
+  EXPECT_EQ(image->width, 6U);
+  EXPECT_EQ(image->data.size(), 72U);
+
+  // Its unit changes four steps later.
+  EXPECT_EQ(steps("late/depth"), (std::vector<int64_t>{100, 104}));
+  const auto depth = fetch("late/depth", 0, PJ::deserializeImage);
+  ASSERT_TRUE(depth);
+  EXPECT_EQ(depth->encoding, "16UC1");
+  const auto rescaled = fetch("late/depth", 1, PJ::deserializeImage);
+  ASSERT_TRUE(rescaled);
+  EXPECT_EQ(rescaled->encoding, "32FC1");
+  float meters = 0;
+  std::memcpy(&meters, rescaled->data.data(), sizeof(meters));
+  EXPECT_EQ(meters, 4.0F);
+  EXPECT_FALSE(host.reported("images of late"));
+}
+
+TEST_F(LateRecordingTest, ChangingTheFrameMovesTheCloud) {
+  // The frame logged again at step 102 is the same.
+  EXPECT_EQ(steps("late/points"), (std::vector<int64_t>{100, 101, 103}));
+  const char* const frames[] = {"late/points", "late:odom", "late:map"};
+  for (size_t i = 0; i < 3; ++i) {
+    const auto cloud = fetch("late/points", i, PJ::deserializePointCloud);
+    ASSERT_TRUE(cloud);
+    EXPECT_EQ(cloud->frame_id, frames[i]);
+    EXPECT_EQ(cloud->width, 1U);
+  }
+}
+
 TEST(RerunSourceTest, ComponentsOverTheLimitAreReported) {
   RecordingHost host;
   auto limited = nlohmann::json::parse(config(dataFile("scene_0.47.0.rrd")));
@@ -291,6 +394,20 @@ TEST(RerunSourceTest, StoppingKeepsWhatWasRead) {
   host.stop_after_updates = 1;
   EXPECT_EQ(host.import(config(dataFile("scene_0.47.0.rrd"))), "");
   EXPECT_LE(host.object_topics.size() + host.series.size(), 4U);
+}
+
+TEST(RerunSourceTest, StoppingLinksTheEntitiesReadSoFar) {
+  RecordingHost host;
+  host.stop_after_updates = 3;  // after /custom, /events and /named/points
+  ASSERT_EQ(host.import(config(dataFile("scene_0.47.0.rrd"))), "");
+  ASSERT_EQ(host.object_topics.count("/named/points"), 1U);
+  ASSERT_EQ(host.object_topics["/_entity_tree"].entries.size(), 1U);
+  const auto bytes = host.object_topics["/_entity_tree"].entries[0].fetch();
+  const auto tree = PJ::deserializeFrameTransforms(bytes.data(), bytes.size());
+  ASSERT_TRUE(tree);
+  ASSERT_EQ(tree->transforms.size(), 2U);
+  EXPECT_EQ(tree->transforms[0].child_frame_id, "/named/points");
+  EXPECT_EQ(tree->transforms[1].child_frame_id, "/named");
 }
 
 TEST(RerunSourceTest, ErrorsNameTheCause) {

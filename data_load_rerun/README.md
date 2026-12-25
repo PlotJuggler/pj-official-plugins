@@ -29,13 +29,19 @@ are not loaded; the import reports how many. The default is a timeline defined b
 timeline the file lacks gets the default.
 
 - A sequence timeline (`frame`) has no unit: one step is one second. Steps too large for that are taken as nanoseconds.
-- Static data appears at the start of the timeline.
+- Static data appears where its recording starts on the timeline.
 
 ## Frames
 
 Rerun places every entity relative to its parent; the loader reproduces that tree. The frame of an entity is its path
 (`/robot/lidar`), or the one named by `CoordinateFrame`. Entities without a `Transform3D` are linked to their parent with
 an identity, in the topic `/_entity_tree`.
+
+With several recordings in one file, each has its own tree: frames start with the recording id, as `run1/robot/lidar` or,
+for a named frame, `run1:map`.
+
+Clouds carry no timestamp of their own, so that PlotJuggler places them, as Rerun does, with the transforms at the time
+cursor.
 
 ## Limits
 
@@ -45,7 +51,8 @@ an identity, in the topic `/_entity_tree`.
 - PlotJuggler's transforms have no scale: a `Transform3D` that scales keeps its rotation and translation.
 - Depth images show in the 2D view, not as clouds in the 3D one. `Pinhole` is only plotted.
 - `Clear` is ignored.
-- The rows of overlapping chunks are sorted in memory; the other chunks are decoded one at a time.
+- Chunks of an entity that overlap in time are held in memory together up to 256 MB; larger groups are decoded
+  repeatedly, and the import is slower when more than four of them interleave.
 
 ## Test data
 
