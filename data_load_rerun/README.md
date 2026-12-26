@@ -18,7 +18,7 @@ Each entity is a topic named after its path. With several recordings in one file
 | `Boxes2D`, `Points2D`, `LineStrips2D`, `Arrows2D` | Annotations to lay over an image, all those of an entity in one topic, with their labels |
 | `Boxes3D`, `Ellipsoids3D`, `Cylinders3D`, `Capsules3D`, `Arrows3D`, `LineStrips3D`, `Mesh3D`, `Asset3D` | Shapes in the 3D scene, all those of an entity in one topic, placed by its `InstancePoses3D` |
 | `Boxes3D`, `LineStrips3D`, `Arrows3D` with a `Pinhole` in the recording | Also annotations, as the camera sees them, for each `Image` or `EncodedImage` on the entity of the `Pinhole` or below it: in the topic of the image followed by `/projected` |
-| `VideoStream` | Video: H.264, H.265, AV1 |
+| `VideoStream` | Video: H.264, H.265, AV1. Needs the Protobuf parser extension installed |
 | `TextLog` | Log |
 | `Clear` | An object with nothing in it, for the clouds, shapes and annotations it applies to |
 | Other archetypes and custom components | Series for the numbers, booleans and strings they contain, one per instance |
@@ -44,7 +44,8 @@ plotted.
 PlotJuggler has one time axis, a Rerun recording can have several timelines: the dialog picks one. Rows not logged on it
 are not loaded; the import reports how many. The default is a timeline defined by the user rather than `log_time` /
 `log_tick`, and among those that cover most rows, one with real time rather than a sequence. A layout that names a
-timeline the file lacks gets the default.
+timeline the file lacks gets the default, and so does a file opened after another one: the choice is kept for the file
+it was made for.
 
 - A sequence timeline (`frame`) has no unit: one step is one second. Steps too large for that are taken as nanoseconds.
 - Static data appears where its recording starts on the timeline.
@@ -91,6 +92,7 @@ at the time cursor.
 - `Asset3D` is shown when it is glTF, GLB, STL or OBJ; other types give a warning.
 - The shapes of an entity beyond 512 MB, copies made by its instance poses included, are left out; PlotJuggler does not
   draw objects of that size.
+- A 2D view draws annotations only over an image: the 2D shapes of a recording without images are loaded but not seen.
 - PlotJuggler's transforms have no scale: a `Transform3D` that scales keeps its rotation and translation.
 - PlotJuggler keeps the first parent of a frame: when a later `Transform3D` gives a `child_frame` another `parent_frame`,
   the frame stays where it was, with a warning.

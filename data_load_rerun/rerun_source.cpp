@@ -1236,7 +1236,7 @@ class RerunSource : public PJ::FileSourceBase {
            .parser_config_json = {}});
       if (!binding) {
         // A host without the protobuf parser still gets everything else.
-        warn("video of " + state.topic + " cannot be shown: " + binding.error());
+        warn("video of " + state.topic + " needs the Protobuf parser extension: " + binding.error());
         return PJ::okStatus();
       }
       state.video_binding = *binding;

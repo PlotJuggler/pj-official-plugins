@@ -752,6 +752,21 @@ TEST(RerunSourceTest, SequenceTimelineReadsAsSeconds) {
   EXPECT_EQ(host.series["/robot/speed|scalars"].at(9), (std::pair<int64_t, double>(9'000'000'000, 4.5)));
 }
 
+// The host offers the config of the last file for the next one, with only the path replaced.
+TEST(RerunSourceTest, TimelineChosenForAnotherFileIsNotReused) {
+  const std::string file = dataFile("scene_0.47.0.rrd");
+  const auto chosenFor = [&](const std::string& other) {
+    return nlohmann::json{{"filepath", file}, {"timeline", "frame"}, {"timeline_file", other}}.dump();
+  };
+  RecordingHost same;
+  ASSERT_EQ(same.import(chosenFor(file)), "");
+  EXPECT_EQ(same.series.count("/only_frame|scalars"), 1U);
+  RecordingHost other;
+  ASSERT_EQ(other.import(chosenFor("/elsewhere/plots.rrd")), "");
+  EXPECT_EQ(other.series.count("/only_frame|scalars"), 0U);
+  EXPECT_EQ(other.series["/robot/speed|scalars"], ramp(0.5));
+}
+
 TEST(RerunSourceTest, UnknownTimelineFallsBackToTheDefault) {
   RecordingHost host;
   ASSERT_EQ(host.import(config(dataFile("scene_0.47.0.rrd"), "from another file")), "");

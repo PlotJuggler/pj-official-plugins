@@ -100,7 +100,13 @@ class RerunDialog : public PJ::DialogPluginTyped {
   void onRejected() override {}
 
   std::string saveConfig() const override {
-    return nlohmann::json{{"filepath", filepath_}, {"timeline", timeline_}, {"max_array_size", max_array_size_}}.dump();
+    // "timeline_file": the host offers the last config for the next file, with only "filepath" replaced.
+    return nlohmann::json{
+        {"filepath", filepath_},
+        {"timeline", timeline_},
+        {"timeline_file", filepath_},
+        {"max_array_size", max_array_size_}}
+        .dump();
   }
 
   bool loadConfig(std::string_view config_json) override {
@@ -115,8 +121,10 @@ class RerunDialog : public PJ::DialogPluginTyped {
     const auto size = cfg.find("max_array_size");
     max_array_size_ =
         size != cfg.end() && size->is_number_integer() ? std::max(1, size->get<int>()) : kDefaultMaxArraySize;
-    timeline_ = text("timeline");
     filepath_ = text("filepath");
+    const std::string chosen_for = text("timeline_file");
+    // A timeline chosen for another file is not this file's choice: every recording has "log_tick".
+    timeline_ = chosen_for.empty() || chosen_for == filepath_ ? text("timeline") : std::string{};
     readFile();
     return true;
   }
