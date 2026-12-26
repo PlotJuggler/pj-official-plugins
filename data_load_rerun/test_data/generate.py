@@ -6,6 +6,7 @@
     python generate.py shapes shapes_<version>.rrd
     python generate.py overlays overlays_<version>.rrd
     python generate.py cases cases_<version>.rrd
+    python generate.py projected projected_<version>.rrd
 
 The tests compare against the values logged here.
 """
@@ -288,8 +289,34 @@ def write_cases(path: str) -> None:
     rr.disconnect()
 
 
-if sys.argv[1] in ("shapes", "overlays", "cases"):
-    {"shapes": write_shapes, "overlays": write_overlays, "cases": write_cases}[sys.argv[1]](sys.argv[2])
+def write_projected(path: str) -> None:
+    """3D shapes in front of a camera that moves."""
+    rr.init("pj_test", recording_id="projected")
+    rr.save(path)
+    half = float(np.sqrt(0.5))
+    around_z = rr.Quaternion(xyzw=[0, 0, half, half])
+    camera = {"focal_length": [100, 110], "principal_point": [32, 24], "width": 64, "height": 48}
+    rr.log("world/cam", rr.Pinhole(**camera), static=True)
+    rr.log("world/objects", rr.Transform3D(translation=[1, 0, 10]), static=True)
+    for i in range(3):
+        set_time(i)
+        rr.log("world/cam", rr.Transform3D(translation=[1 + min(i, 1), 0, 0], quaternion=around_z))
+        rr.log("world/cam", rr.Image(np.full((48, 64, 3), 50, np.uint8)))
+        if i == 0:
+            rr.log("world/objects/box", rr.Boxes3D(half_sizes=[0.5, 1, 2], colors=[[1, 2, 3]], fill_mode="solid"))
+            rr.log("world/cam/own", rr.Boxes3D(half_sizes=[0.5, 1, 2], centers=[0, 0, 5]))
+        if i == 1:
+            # Not placed until the next step.
+            rr.log("world/late/line", rr.LineStrips3D([[[2, 0, 1], [2, 0, 5]]]))
+        if i == 2:
+            rr.log("world/objects", rr.Clear(recursive=True))
+            rr.log("world/late", rr.Transform3D(translation=[0, 0.1, 0]))
+    rr.disconnect()
+
+
+RECIPES = {"shapes": write_shapes, "overlays": write_overlays, "cases": write_cases, "projected": write_projected}
+if sys.argv[1] in RECIPES:
+    RECIPES[sys.argv[1]](sys.argv[2])
     sys.exit()
 write_scene(sys.argv[1])
 if len(sys.argv) > 2:

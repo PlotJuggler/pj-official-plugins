@@ -172,6 +172,18 @@ std::optional<Pinhole> readPinhole(const ComponentRows& rows) {
   return out;
 }
 
+Matrix3 rdfFromCamera(const Pinhole& pinhole) {
+  Matrix3 out{};
+  for (size_t axis = 0; axis < 3; ++axis) {
+    for (size_t i = 0; i < 3; ++i) {
+      std::array<float, 3> unit{};
+      unit[i] = 1;
+      out[axis * 3 + i] = static_cast<double>(along(pinhole.axes[axis], unit));
+    }
+  }
+  return out;
+}
+
 std::optional<PJ::sdk::PointCloud> makeDepthCloud(
     const ImageFormat& format, std::optional<double> meter, PJ::Span<const uint8_t> pixels, const Pinhole& pinhole,
     std::vector<uint8_t>& storage) {

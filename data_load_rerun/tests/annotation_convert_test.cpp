@@ -110,6 +110,64 @@ TEST(AnnotationConvertTest, StripsAndArrows) {
   EXPECT_NEAR(arrow.points[3].y - 1, 1 - arrow.points[5].y, 1e-9);
 }
 
+const Pinhole kCamera{.focal_length = {100, 110}, .principal_point = {32, 24}, .resolution = {{64, 48}}};
+
+TEST(ProjectionTest, SegmentsAreCutAtTheNearPlane) {
+  const auto front = projectSegment({1, -0.5, 8}, {0, 0, 10}, kCamera);
+  ASSERT_TRUE(front);
+  EXPECT_NEAR(front->first.x, 44.5, 1e-9);
+  EXPECT_NEAR(front->first.y, 17.125, 1e-9);
+  EXPECT_EQ(front->second, (Point2{32, 24}));
+
+  EXPECT_FALSE(projectSegment({0, 0, -1}, {0, 0, 0.04}, kCamera));
+  // Halfway to z = 0.1 it is at the near plane, with x = 0.005.
+  for (const bool swapped : {false, true}) {
+    const PJ::sdk::Vector3 behind{0, 0, 0};
+    const PJ::sdk::Vector3 before{0.01, 0, 0.1};
+    const auto crossing = swapped ? projectSegment(before, behind, kCamera) : projectSegment(behind, before, kCamera);
+    ASSERT_TRUE(crossing);
+    EXPECT_NEAR((swapped ? crossing->second : crossing->first).x, 42, 1e-9);
+    EXPECT_NEAR((swapped ? crossing->first : crossing->second).x, 42, 1e-9);
+  }
+}
+
+TEST(ProjectionTest, OnlySegmentsInTheImageRemain) {
+  EXPECT_FALSE(projectSegment({10, 0, 1}, {11, 0, 1}, kCamera));
+  // Past a corner: the ends are beyond different sides, yet it does not enter.
+  EXPECT_FALSE(projectSegment({0.2, -0.4, 1}, {0.6, 0.1, 1}, kCamera));
+  // Across the image, with both ends outside.
+  EXPECT_TRUE(projectSegment({-10, 0, 1}, {10, 0, 1}, kCamera));
+  EXPECT_FALSE(projectSegment({NAN, 0, 1}, {0, 0, 1}, kCamera));
+  EXPECT_FALSE(projectSegment({0, 0, 1}, {0, 0, INFINITY}, kCamera));
+  Pinhole unsized = kCamera;
+  unsized.resolution.reset();
+  EXPECT_FALSE(projectSegment({0, 0, 1}, {0, 0, 2}, unsized));
+}
+
+TEST(ProjectionTest, ShapesFollowTheAxesOfTheCamera) {
+  PJ::sdk::SceneEntity shapes;
+  auto& arrow = shapes.arrows.emplace_back();
+  arrow.pose = {{10, -1, 0}, {0, 0, std::sqrt(0.5), std::sqrt(0.5)}};  // along y
+  arrow.shaft_length = 1.5;
+  arrow.head_length = 0.5;
+  arrow.color = {1, 2, 3, 255};
+  Pinhole camera = kCamera;
+  camera.axes = {ViewDir::kForward, ViewDir::kLeft, ViewDir::kUp};
+  PJ::sdk::ImageAnnotations out;
+  size_t bytes = 40;
+  addProjection(shapes, {}, camera, bytes, out);
+  ASSERT_EQ(out.points.size(), 1U);
+  ASSERT_EQ(out.points[0].points.size(), 2U);
+  EXPECT_NEAR(out.points[0].points[0].x, 42, 1e-9);
+  EXPECT_NEAR(out.points[0].points[1].x, 22, 1e-9);
+  EXPECT_NEAR(out.points[0].points[1].y, 24, 1e-9);
+  EXPECT_EQ(out.points[0].colors, (std::vector<ColorRGBA>(2, {1, 2, 3, 255})));
+  // The bytes are spent.
+  EXPECT_EQ(bytes, 0U);
+  addProjection(shapes, {}, camera, bytes, out);
+  EXPECT_EQ(out.points.size(), 1U);
+}
+
 // PlotJuggler takes an object without bytes for one that could not be read.
 TEST(AnnotationConvertTest, NothingToDrawIsStillAnObject) {
   EXPECT_FALSE(PJ::serializeImageAnnotations(makeImageAnnotations({}, {}, "", 0)).empty());

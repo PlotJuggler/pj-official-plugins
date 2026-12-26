@@ -214,6 +214,22 @@ class AnnotationBuilder {
   PJ::sdk::ImageAnnotations& out_;
 };
 
+/// Whether some of the segment is within the image.
+bool touchesImage(const Point2& a, const Point2& b, const std::array<double, 2>& size) {
+  double first = 0;  // the part of the segment that is inside, from 0 at `a` to 1 at `b`
+  double last = 1;
+  const auto clip = [&](double from, double delta, double high) {
+    if (delta == 0) {
+      return from >= 0 && from <= high;
+    }
+    const auto [enter, leave] = std::minmax({-from / delta, (high - from) / delta});
+    first = std::max(first, enter);
+    last = std::min(last, leave);
+    return first <= last;
+  };
+  return clip(a.x, b.x - a.x, size[0]) && clip(a.y, b.y - a.y, size[1]);
+}
+
 }  // namespace
 
 const ComponentTable& annotationComponents() {
@@ -229,6 +245,74 @@ PJ::sdk::ImageAnnotations makeImageAnnotations(
   // Without a shape, a topic and a time the message would have no bytes, which is no message at all.
   out.timestamp_ns = time == 0 && out.empty() ? 1 : time;
   return out;
+}
+
+std::optional<std::pair<Point2, Point2>> projectSegment(
+    PJ::sdk::Vector3 a, PJ::sdk::Vector3 b, const Pinhole& pinhole) {
+  constexpr double kNear = 0.05;
+  const auto isFinite = [](const PJ::sdk::Vector3& v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+  };
+  if (!pinhole.resolution || !isFinite(a) || !isFinite(b) || (a.z < kNear && b.z < kNear)) {
+    return std::nullopt;
+  }
+  const auto cut = [&](PJ::sdk::Vector3& behind, const PJ::sdk::Vector3& front) {
+    const double t = (kNear - behind.z) / (front.z - behind.z);
+    behind = {behind.x + t * (front.x - behind.x), behind.y + t * (front.y - behind.y), kNear};
+  };
+  if (a.z < kNear) {
+    cut(a, b);
+  } else if (b.z < kNear) {
+    cut(b, a);
+  }
+  const auto pixel = [&](const PJ::sdk::Vector3& v) {
+    return Point2{
+        pinhole.focal_length[0] * v.x / v.z + pinhole.principal_point[0],
+        pinhole.focal_length[1] * v.y / v.z + pinhole.principal_point[1]};
+  };
+  const std::pair<Point2, Point2> out{pixel(a), pixel(b)};
+  if (!touchesImage(out.first, out.second, *pinhole.resolution)) {
+    return std::nullopt;
+  }
+  return out;
+}
+
+void addProjection(
+    const PJ::sdk::SceneEntity& shapes, const Affine& camera_from_shapes, const Pinhole& pinhole, size_t& bytes_left,
+    PJ::sdk::ImageAnnotations& out) {
+  const Affine rdf_from_shapes = multiply(Affine{rdfFromCamera(pinhole), {}}, camera_from_shapes);
+  PointsAnnotation lines;
+  lines.topology = AnnotationTopology::kLineList;
+  lines.thickness = kDefaultLineWidth;
+  const auto add = [&](const PJ::sdk::Vector3& a, const PJ::sdk::Vector3& b, const PJ::sdk::ColorRGBA& color) {
+    constexpr size_t kBytes = 2 * (sizeof(Point2) + sizeof(PJ::sdk::ColorRGBA));
+    const auto segment = projectSegment(apply(rdf_from_shapes, a), apply(rdf_from_shapes, b), pinhole);
+    if (segment && bytes_left >= kBytes) {
+      bytes_left -= kBytes;
+      lines.points.insert(lines.points.end(), {segment->first, segment->second});
+      lines.colors.insert(lines.colors.end(), 2, color);
+    }
+  };
+  for (const auto& line : shapes.lines) {
+    // Boxes are pairs of indices, strips plain points.
+    const bool indexed = !line.indices.empty();
+    const size_t count = indexed ? line.indices.size() : line.points.size();
+    for (size_t i = 1; i < count; i += indexed ? 2 : 1) {
+      const size_t from = indexed ? line.indices[i - 1] : i - 1;
+      const size_t to = indexed ? line.indices[i] : i;
+      const auto& a = line.points[from];
+      const auto& b = line.points[to];
+      add({a.x, a.y, a.z}, {b.x, b.y, b.z}, line.colors.empty() ? line.color : line.colors[from]);
+    }
+  }
+  for (const auto& arrow : shapes.arrows) {
+    const Affine at{toMatrix(arrow.pose.orientation), arrow.pose.position};
+    add(at.translation, apply(at, {arrow.shaft_length + arrow.head_length, 0, 0}), arrow.color);
+  }
+  if (!lines.points.empty()) {
+    lines.color = lines.colors.front();
+    out.points.push_back(std::move(lines));
+  }
 }
 
 }  // namespace pj_rerun

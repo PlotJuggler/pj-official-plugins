@@ -17,6 +17,7 @@ Each entity is a topic named after its path. With several recordings in one file
 | `EncodedDepthImage` | Depth image: 16-bit gray PNG in millimeters |
 | `Boxes2D`, `Points2D`, `LineStrips2D`, `Arrows2D` | Annotations to lay over an image, all those of an entity in one topic, with their labels |
 | `Boxes3D`, `Ellipsoids3D`, `Cylinders3D`, `Capsules3D`, `Arrows3D`, `LineStrips3D`, `Mesh3D`, `Asset3D` | Shapes in the 3D scene, all those of an entity in one topic, placed by its `InstancePoses3D` |
+| `Boxes3D`, `LineStrips3D`, `Arrows3D` with a `Pinhole` in the recording | Also annotations, as the camera sees them, for each `Image` or `EncodedImage` on the entity of the `Pinhole` or below it: in the topic of the image followed by `/projected` |
 | `VideoStream` | Video: H.264, H.265, AV1 |
 | `TextLog` | Log |
 | `Clear` | An object with nothing in it, for the clouds, shapes and annotations it applies to |
@@ -30,6 +31,9 @@ changes over time is used with its last value. 2D shapes also take their labels 
 
 Annotations name the image they belong to: that of their entity or of the nearest one above, or the only image below the
 nearest `Pinhole`. When that is not clear they name none; they can be laid over any image by hand either way.
+
+The shapes that a camera sees are those of the time of the image, placed with the transforms of that time. A shape that no
+transform relates to the camera then is left out, and so are those on the entity of the camera or below it.
 
 A component with more values per row than the limit set in the dialog (100), or more than 10000 in one instance, is not
 plotted.
@@ -70,6 +74,9 @@ at the time cursor.
   (I420, ...), encoded depth images that are not PNGs in millimeters, VP8/VP9 video.
 - Annotations are measured in image pixels: a radius that Rerun takes in screen points is used as pixels. The lines that
   an `AnnotationContext` draws between keypoints are not shown, nor is the draw order.
+- Only boxes, line strips and arrows are projected into camera images, as lines of one width: no points, meshes,
+  ellipsoids, cylinders or capsules, no filled boxes, arrow heads or labels. A `Pinhole` without a `resolution` gets no
+  projection. Lines beyond 64 MB in one image are left out. An import that is stopped has no projections.
 - PlotJuggler shows one image at a time: a segmentation image takes the place of the image below it. Its `opacity` is
   ignored.
 - NV12 and YUY2 are converted with BT.601.
@@ -84,7 +91,7 @@ at the time cursor.
 - PlotJuggler's transforms have no scale: a `Transform3D` that scales keeps its rotation and translation.
 - PlotJuggler keeps the first parent of a frame: when a later `Transform3D` gives a `child_frame` another `parent_frame`,
   the frame stays where it was, with a warning.
-- `Pinhole` is plotted and places the clouds of depth images; the camera itself is not drawn. These clouds have no color,
+- `Pinhole` is plotted, places the clouds of depth images and projects 3D shapes; the camera itself is not drawn. These clouds have no color,
   and those of an `EncodedDepthImage` are not made. The frames that a `Pinhole` names are not used, with a warning.
 - `Clear` has no effect on images, video and transforms: the last one stays, as PlotJuggler has no empty form for them.
 - Entities with a path longer than 1024 bytes or deeper than 64 levels are not loaded, with a warning.
@@ -96,4 +103,4 @@ at the time cursor.
 `test_data/generate.py` writes the recordings used by the tests. To cover another Rerun version, run it with that SDK and
 add the file to `RerunSceneTest`; the 3D shapes have their own recording, for `RerunShapesTest`, and so do
 2D shapes, segmentation, depth clouds and `Clear`, for `RerunOverlaysTest`, and partial rows, frame names and refused
-input, for `RerunCasesTest`.
+input, for `RerunCasesTest`. `projected` has the 3D shapes that a camera sees.

@@ -646,6 +646,54 @@ INSTANTIATE_TEST_SUITE_P(SdkVersions, RerunCasesTest, ::testing::Values("0.23.4"
   return name;
 });
 
+TEST(RerunSourceTest, CamerasSeeTheShapes) {
+  RecordingHost host;
+  ASSERT_EQ(host.import(config(dataFile("projected_0.28.2.rrd"))), "");
+  const auto& topic = host.object_topics["/world/cam/projected"];
+  EXPECT_NE(topic.type.find("kImageAnnotations"), std::string::npos);
+  EXPECT_NE(topic.type.find("pj_snapshot"), std::string::npos);
+  ASSERT_EQ(topic.entries.size(), 3U);
+  const auto seen = [&](size_t step) {
+    EXPECT_EQ(topic.entries[step].time, kStart + static_cast<int64_t>(step) * kStep);
+    const auto bytes = topic.entries[step].fetch();
+    const auto out = PJ::deserializeImageAnnotations(bytes.data(), bytes.size());
+    EXPECT_TRUE(out);
+    EXPECT_EQ(out->image_topic, "/world/cam");
+    EXPECT_EQ(out->points.size(), 1U);
+    return out->points.at(0);
+  };
+  const auto has = [](const PJ::sdk::PointsAnnotation& lines, double x, double y) {
+    return std::any_of(lines.points.begin(), lines.points.end(), [&](const auto& p) {
+      return std::abs(p.x - x) < 1e-3 && std::abs(p.y - y) < 1e-3;
+    });
+  };
+  // The camera is turned 90 degrees around z, so (x, y, z) in the world is (y, -x, z) from it. The box corner at
+  // (0.5, 1, -2) from the center, 10 in front, is seen at (1, -0.5, 8). The box below the camera is not drawn.
+  const auto first = seen(0);
+  EXPECT_EQ(first.topology, PJ::sdk::AnnotationTopology::kLineList);
+  EXPECT_EQ(first.points.size(), 24U);
+  EXPECT_EQ(first.colors.at(0), (PJ::sdk::ColorRGBA{1, 2, 3, 255}));
+  EXPECT_TRUE(has(first, 32 + 100 * 1 / 8.0, 24 - 110 * 0.5 / 8));
+  // The camera moved by 1 along x. The line is not placed yet.
+  const auto moved = seen(1);
+  EXPECT_EQ(moved.points.size(), 24U);
+  EXPECT_TRUE(has(moved, 32 + 100 * 1 / 8.0, 24 + 110 * 0.5 / 8));
+  // The box is cleared, and the line is 0.1 to the right of the camera.
+  const auto last = seen(2);
+  EXPECT_EQ(last.points.size(), 2U);
+  EXPECT_TRUE(has(last, 42, 24));
+  EXPECT_TRUE(has(last, 34, 24));
+}
+
+TEST(RerunSourceTest, CamerasWithoutShapesHaveNoProjection) {
+  RecordingHost host;
+  ASSERT_EQ(host.import(config(dataFile("scene_0.28.2.rrd"))), "");
+  EXPECT_EQ(host.object_topics.count("/robot/cam/rgb"), 1U);
+  for (const auto& [name, topic] : host.object_topics) {
+    EXPECT_EQ(name.find("/projected"), std::string::npos) << name;
+  }
+}
+
 // A sequence has no time unit: one step is shown as one second.
 TEST(RerunSourceTest, SequenceTimelineReadsAsSeconds) {
   RecordingHost host;

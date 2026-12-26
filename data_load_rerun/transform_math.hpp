@@ -23,10 +23,14 @@ struct Affine {
 /// Applies `inner` first.
 [[nodiscard]] Affine multiply(const Affine& outer, const Affine& inner);
 [[nodiscard]] PJ::sdk::Vector3 apply(const Affine& transform, const PJ::sdk::Vector3& point);
+/// Of a transform that only rotates and translates.
+[[nodiscard]] Affine inverseRigid(const Affine& transform);
 
 /// nullopt for a quaternion without a direction.
 [[nodiscard]] std::optional<PJ::sdk::Quaternion> normalized(const PJ::sdk::Quaternion& q);
 [[nodiscard]] PJ::sdk::Quaternion toQuaternion(const Matrix3& rotation);
+/// Of a normalized quaternion.
+[[nodiscard]] Matrix3 toMatrix(const PJ::sdk::Quaternion& q);
 
 /// Rotation part of `m` by Gram-Schmidt. Sets `rigid` to whether `m` already was that rotation.
 [[nodiscard]] std::optional<Matrix3> orthonormalize(const Matrix3& m, bool& rigid);

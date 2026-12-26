@@ -4,15 +4,12 @@
 #include <cmath>
 
 namespace pj_rerun {
-namespace {
 
 Matrix3 toMatrix(const PJ::sdk::Quaternion& q) {
   return {1 - 2 * (q.y * q.y + q.z * q.z), 2 * (q.x * q.y + q.w * q.z),     2 * (q.x * q.z - q.w * q.y),
           2 * (q.x * q.y - q.w * q.z),     1 - 2 * (q.x * q.x + q.z * q.z), 2 * (q.y * q.z + q.w * q.x),
           2 * (q.x * q.z + q.w * q.y),     2 * (q.y * q.z - q.w * q.x),     1 - 2 * (q.x * q.x + q.y * q.y)};
 }
-
-}  // namespace
 
 Matrix3 multiply(const Matrix3& a, const Matrix3& b) {
   Matrix3 out{};
@@ -39,6 +36,13 @@ PJ::sdk::Vector3 apply(const Affine& transform, const PJ::sdk::Vector3& point) {
   const auto p = multiply(transform.linear, point);
   const auto& t = transform.translation;
   return {p.x + t.x, p.y + t.y, p.z + t.z};
+}
+
+Affine inverseRigid(const Affine& transform) {
+  const Matrix3& m = transform.linear;
+  const Matrix3 back = {m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]};
+  const auto t = multiply(back, transform.translation);
+  return {back, {-t.x, -t.y, -t.z}};
 }
 
 std::optional<PJ::sdk::Quaternion> normalized(const PJ::sdk::Quaternion& q) {

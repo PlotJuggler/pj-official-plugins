@@ -48,6 +48,8 @@ struct Pinhole {
 [[nodiscard]] bool isPinholeComponent(std::string_view component);
 /// nullopt when the components make up no usable one.
 [[nodiscard]] std::optional<Pinhole> readPinhole(const ComponentRows& rows);
+/// Takes the camera's 3D frame to x right, y down, z forward.
+[[nodiscard]] Matrix3 rdfFromCamera(const Pinhole& pinhole);
 
 /// The pixels of a depth image in the 3D frame of its camera, in meters. Those without a depth are left out. Arguments
 /// as for makeDepthImage().
