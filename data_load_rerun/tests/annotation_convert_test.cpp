@@ -120,14 +120,18 @@ TEST(ProjectionTest, SegmentsAreCutAtTheNearPlane) {
   EXPECT_EQ(front->second, (Point2{32, 24}));
 
   EXPECT_FALSE(projectSegment({0, 0, -1}, {0, 0, 0.04}, kCamera));
-  // Halfway to z = 0.1 it is at the near plane, with x = 0.005.
+  // A third of the way it is at the near plane, at (1/300, 0, 0.05).
   for (const bool swapped : {false, true}) {
-    const PJ::sdk::Vector3 behind{0, 0, 0};
-    const PJ::sdk::Vector3 before{0.01, 0, 0.1};
+    const PJ::sdk::Vector3 behind{-0.01, -0.02, -0.05};
+    const PJ::sdk::Vector3 before{0.03, 0.04, 0.25};
     const auto crossing = swapped ? projectSegment(before, behind, kCamera) : projectSegment(behind, before, kCamera);
     ASSERT_TRUE(crossing);
-    EXPECT_NEAR((swapped ? crossing->second : crossing->first).x, 42, 1e-9);
-    EXPECT_NEAR((swapped ? crossing->first : crossing->second).x, 42, 1e-9);
+    const Point2& cut = swapped ? crossing->second : crossing->first;
+    const Point2& kept = swapped ? crossing->first : crossing->second;
+    EXPECT_NEAR(cut.x, 32 + 100.0 / 15, 1e-9);
+    EXPECT_NEAR(cut.y, 24, 1e-9);
+    EXPECT_NEAR(kept.x, 44, 1e-9);
+    EXPECT_NEAR(kept.y, 41.6, 1e-9);
   }
 }
 
@@ -151,7 +155,7 @@ TEST(ProjectionTest, OnlyWhatIsInTheImageRemains) {
 TEST(ProjectionTest, ShapesFollowTheAxesOfTheCamera) {
   PJ::sdk::SceneEntity shapes;
   auto& arrow = shapes.arrows.emplace_back();
-  arrow.pose = {{10, -1, 0}, {0, 0, std::sqrt(0.5), std::sqrt(0.5)}};  // along y
+  arrow.pose = {{10, -1, 2}, {0, 0, std::sqrt(0.5), std::sqrt(0.5)}};  // along y, 2 up
   arrow.shaft_length = 1.5;
   arrow.head_length = 0.5;
   arrow.color = {1, 2, 3, 255};
@@ -163,8 +167,9 @@ TEST(ProjectionTest, ShapesFollowTheAxesOfTheCamera) {
   ASSERT_EQ(out.points.size(), 1U);
   ASSERT_EQ(out.points[0].points.size(), 2U);
   EXPECT_NEAR(out.points[0].points[0].x, 42, 1e-9);
+  EXPECT_NEAR(out.points[0].points[0].y, 2, 1e-9);
   EXPECT_NEAR(out.points[0].points[1].x, 22, 1e-9);
-  EXPECT_NEAR(out.points[0].points[1].y, 24, 1e-9);
+  EXPECT_NEAR(out.points[0].points[1].y, 2, 1e-9);
   EXPECT_EQ(out.points[0].colors, (std::vector<ColorRGBA>(2, {1, 2, 3, 255})));
   // The bytes are spent.
   EXPECT_EQ(bytes, 0U);
