@@ -72,7 +72,7 @@ jobs:
   # plugins as one Conan cache artifact, instead of compiling Arrow (+ boost/grpc/protobuf)
   # in each plugin leg. Arrow's package_id depends on its options, so three variants are primed:
   #   * parquet/snappy: data_load_parquet, data_load_lerobot (~14 min)
-  #   * + lz4/zstd: parser_arrow (compressed IPC)
+  #   * + lz4/zstd: parser_arrow, data_load_rerun (compressed IPC)
   #   * + Flight/grpc/protobuf: toolbox_mosaico (~50 min)
   # Each leg restores the "*:*" artifact and Conan picks the matching package_id.
   #
@@ -134,7 +134,7 @@ jobs:
             -s build_type=Release -s compiler.cppstd=20 \
             -c tools.cmake.cmaketoolchain:generator=Ninja \
             --build=missing -of "$(mktemp -d)"
-          # Variant 2 — IPC decoding (parser_arrow): parquet with LZ4/ZSTD.
+          # Variant 2 — IPC decoding (parser_arrow, data_load_rerun): parquet with LZ4/ZSTD.
           conan install --requires=arrow/26.0.1 \
             -o "arrow/*:parquet=True" -o "arrow/*:with_snappy=True" -o "arrow/*:with_mimalloc=False" \
             -o "arrow/*:with_lz4=True" -o "arrow/*:with_zstd=True" \

@@ -1,0 +1,25 @@
+{
+  "id": "rerun-loader",
+  "name": "Rerun Loader",
+  "version": "0.1.0",
+  "description": "Open Rerun recordings (.rrd): plots scalars and transforms, and shows images, depth images, point clouds, 3D shapes and meshes, video and logs.",
+  "author": "PlotJuggler Team",
+  "publisher": "PlotJuggler",
+  "website": "https://github.com/PlotJuggler/pj-official-plugins",
+  "repository": "https://github.com/PlotJuggler/pj-official-plugins",
+  "license": "MIT",
+  "icon_url": "",
+  "category": "data_loader",
+  "tags": [
+    "rerun",
+    "rrd",
+    "file",
+    "loader",
+    "robotics"
+  ],
+  "file_extensions": [
+    ".rrd"
+  ],
+  "min_sdk_required": "0.28.0",
+  "min_plotjuggler_version": "4.2.0"
+}

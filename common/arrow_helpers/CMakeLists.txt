@@ -1,4 +1,4 @@
-# Shared Arrow helpers used by data_load_parquet and data_load_lerobot. Internal target.
+# Shared Arrow helpers used by data_load_parquet, data_load_lerobot and data_load_rerun. Internal target.
 #
 # Skipped when Arrow is unavailable: builds of non-Arrow plugins (e.g. the ROS2 proxy job)
 # still configure this subdir but have no Arrow dep. A real consumer does its own
