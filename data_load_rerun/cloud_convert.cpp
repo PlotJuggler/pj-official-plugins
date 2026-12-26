@@ -172,6 +172,18 @@ std::optional<Pinhole> readPinhole(const ComponentRows& rows) {
   return out;
 }
 
+Pinhole scaledTo(Pinhole pinhole, const std::array<double, 2>& size) {
+  if (pinhole.resolution) {
+    for (size_t axis = 0; axis < 2; ++axis) {
+      const double scale = size[axis] / (*pinhole.resolution)[axis];
+      pinhole.focal_length[axis] *= scale;
+      pinhole.principal_point[axis] *= scale;
+    }
+    pinhole.resolution = size;
+  }
+  return pinhole;
+}
+
 Matrix3 rdfFromCamera(const Pinhole& pinhole) {
   Matrix3 out{};
   for (size_t axis = 0; axis < 3; ++axis) {
@@ -194,14 +206,9 @@ std::optional<PJ::sdk::PointCloud> makeDepthCloud(
     return std::nullopt;
   }
   const bool millimeters = depth->encoding == "16UC1";
-  // The camera can be calibrated at another resolution than that of the image.
-  const std::array<double, 2> size = {static_cast<double>(depth->width), static_cast<double>(depth->height)};
-  std::array<double, 2> scale = {1, 1};
-  if (pinhole.resolution) {
-    scale = {size[0] / (*pinhole.resolution)[0], size[1] / (*pinhole.resolution)[1]};
-  }
+  const Pinhole camera = scaledTo(pinhole, {static_cast<double>(depth->width), static_cast<double>(depth->height)});
   const auto ray = [&](size_t axis, uint32_t pixel) {
-    return (pixel - pinhole.principal_point[axis] * scale[axis]) / (pinhole.focal_length[axis] * scale[axis]);
+    return (pixel - camera.principal_point[axis]) / camera.focal_length[axis];
   };
 
   storage.clear();

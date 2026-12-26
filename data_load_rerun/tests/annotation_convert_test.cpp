@@ -131,12 +131,16 @@ TEST(ProjectionTest, SegmentsAreCutAtTheNearPlane) {
   }
 }
 
-TEST(ProjectionTest, OnlySegmentsInTheImageRemain) {
+TEST(ProjectionTest, OnlyWhatIsInTheImageRemains) {
   EXPECT_FALSE(projectSegment({10, 0, 1}, {11, 0, 1}, kCamera));
   // Past a corner: the ends are beyond different sides, yet it does not enter.
   EXPECT_FALSE(projectSegment({0.2, -0.4, 1}, {0.6, 0.1, 1}, kCamera));
   // Across the image, with both ends outside.
-  EXPECT_TRUE(projectSegment({-10, 0, 1}, {10, 0, 1}, kCamera));
+  const auto across = projectSegment({-1e6F, 0, 1}, {1e6F, 0, 1}, kCamera);
+  ASSERT_TRUE(across);
+  EXPECT_NEAR(across->first.x, 0, 1e-6);
+  EXPECT_NEAR(across->second.x, 64, 1e-6);
+  EXPECT_EQ(across->first.y, 24);
   EXPECT_FALSE(projectSegment({NAN, 0, 1}, {0, 0, 1}, kCamera));
   EXPECT_FALSE(projectSegment({0, 0, 1}, {0, 0, INFINITY}, kCamera));
   Pinhole unsized = kCamera;

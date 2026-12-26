@@ -139,12 +139,12 @@ std::string modelType(const Archetype& asset, PJ::Span<const uint8_t> bytes) {
 /// Converts the archetypes of one entity.
 class SceneBuilder {
  public:
-  SceneBuilder(const ComponentRows& rows, const ClassTable& classes, size_t max_bytes, PJ::sdk::SceneEntity& out)
+  SceneBuilder(const ComponentRows& rows, const ClassTable& classes, size_t& bytes_left, PJ::sdk::SceneEntity& out)
       : rows_(rows),
         classes_(classes),
         poses_(Archetype(rows, "InstancePoses3D"), "translations"),
         out_(out),
-        bytes_left_(max_bytes) {}
+        bytes_left_(bytes_left) {}
 
   void addAll() {
     addBoxes();
@@ -181,13 +181,14 @@ class SceneBuilder {
     const Transforms own(from, centers);
     const InstanceStyle style(from, classes_);
     for (int64_t i = 0; i < std::max(shapes, poseCount()); ++i) {
+      // Also for those that are not drawn: it bounds the work.
+      if (!spend(bytes)) {
+        return;
+      }
       const int64_t shape = std::min(i, shapes - 1);
       const auto pose = poses_.at(i);
       const auto local = own.at(shape);
       if (pose && local) {
-        if (!spend(bytes)) {
-          return;
-        }
         draw(shape, multiply(*pose, *local), style.color(i));
       }
     }
@@ -307,14 +308,14 @@ class SceneBuilder {
     const InstanceStyle style(arrows, classes_);
     const auto pose = poses_.at(0);
     for (int64_t i = 0; pose && i < vectors.count; ++i) {
+      if (!spend(sizeof(PJ::sdk::ArrowPrimitive))) {
+        return;
+      }
       const Vector3 logged = *vectors.vector(i);
       const Vector3 vector = multiply(pose->linear, logged);
       const auto rotation = rotationFromX(vector);
       if (!rotation) {
         continue;  // it points nowhere
-      }
-      if (!spend(sizeof(PJ::sdk::ArrowPrimitive))) {
-        return;
       }
       const double length = lengthOf(vector);
       const float* radius = radii.at(i);
@@ -437,7 +438,7 @@ class SceneBuilder {
   const ClassTable& classes_;
   Transforms poses_;
   PJ::sdk::SceneEntity& out_;
-  size_t bytes_left_;
+  size_t& bytes_left_;
 };
 
 }  // namespace
@@ -455,14 +456,14 @@ bool hasUnsupportedAsset(const ComponentRows& rows) {
 }
 
 PJ::sdk::SceneEntities makeSceneEntities(
-    const ComponentRows& rows, const ClassTable& classes, std::string id, std::string frame, size_t max_bytes) {
+    const ComponentRows& rows, const ClassTable& classes, std::string id, std::string frame, size_t& bytes_left) {
   PJ::sdk::SceneEntities scene;
   auto& entity = scene.entities.emplace_back();
   entity.id = std::move(id);
   entity.frame_id = std::move(frame);
   // Unstamped and locked to its frame: PlotJuggler places it with the transforms at the cursor, as Rerun does.
   entity.frame_locked = true;
-  SceneBuilder(rows, classes, max_bytes, entity).addAll();
+  SceneBuilder(rows, classes, bytes_left, entity).addAll();
   return scene;
 }
 

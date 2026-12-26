@@ -296,5 +296,20 @@ TEST(SceneConvertTest, OtherTypesAreIgnored) {
   EXPECT_TRUE(entity.triangles[0].colors.empty());
 }
 
+// Many entities share the bytes: those that are not drawn cost time too.
+TEST(SceneConvertTest, EveryInstanceIsChargedToTheBytesLeft) {
+  LoggedScene hidden;
+  hidden.add("Boxes3D:half_sizes", 3, {1, 1, 1, 1, 1, 1}).add("InstancePoses3D:quaternions", 4, {0, 0, 0, 0});
+  size_t bytes_left = 1000;
+  EXPECT_TRUE(makeSceneEntities(hidden.rows(), {}, "/id", "frame", bytes_left).entities.at(0).lines.empty());
+  EXPECT_LT(bytes_left, 1000U);
+
+  LoggedScene pointless;
+  pointless.add("Arrows3D:vectors", 3, {0, 0, 0, 0, 0, 0});
+  bytes_left = 1000;
+  EXPECT_TRUE(makeSceneEntities(pointless.rows(), {}, "/id", "frame", bytes_left).entities.at(0).arrows.empty());
+  EXPECT_EQ(bytes_left, 1000 - 2 * sizeof(PJ::sdk::ArrowPrimitive));
+}
+
 }  // namespace
 }  // namespace pj_rerun

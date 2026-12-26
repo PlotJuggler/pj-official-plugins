@@ -646,43 +646,93 @@ INSTANTIATE_TEST_SUITE_P(SdkVersions, RerunCasesTest, ::testing::Values("0.23.4"
   return name;
 });
 
-TEST(RerunSourceTest, CamerasSeeTheShapes) {
+class RerunProjectionTest : public ::testing::Test {
+ protected:
+  using Points = std::vector<PJ::sdk::Point2>;
+
+  void SetUp() override {
+    ASSERT_EQ(host.import(config(dataFile("projected_0.28.2.rrd"))), "");
+  }
+
+  /// The ends of the lines of the shape with this red, as seen in an image.
+  Points seen(const std::string& image_topic, size_t step, uint8_t red) {
+    const auto& entry = host.object_topics[image_topic + "/projected"].entries.at(step);
+    EXPECT_EQ(entry.time, kStart + static_cast<int64_t>(step) * kStep);
+    const auto bytes = entry.fetch();
+    const auto all = PJ::deserializeImageAnnotations(bytes.data(), bytes.size());
+    EXPECT_TRUE(all);
+    EXPECT_EQ(all->image_topic, image_topic);
+    Points out;
+    for (const auto& lines : all->points) {
+      EXPECT_EQ(lines.topology, PJ::sdk::AnnotationTopology::kLineList);
+      for (size_t i = 0; i < lines.points.size(); ++i) {
+        if (lines.colors.at(i).r == red) {
+          out.push_back(lines.points[i]);
+        }
+      }
+    }
+    return out;
+  }
+  static void expectLine(const Points& line, const PJ::sdk::Point2& start, const PJ::sdk::Point2& end) {
+    ASSERT_EQ(line.size(), 2U);
+    EXPECT_NEAR(line[0].x, start.x, 1e-3);
+    EXPECT_NEAR(line[0].y, start.y, 1e-3);
+    EXPECT_NEAR(line[1].x, end.x, 1e-3);
+    EXPECT_NEAR(line[1].y, end.y, 1e-3);
+  }
+
   RecordingHost host;
-  ASSERT_EQ(host.import(config(dataFile("projected_0.28.2.rrd"))), "");
+};
+
+TEST_F(RerunProjectionTest, ABoxFollowsTheCamera) {
   const auto& topic = host.object_topics["/world/cam/projected"];
   EXPECT_NE(topic.type.find("kImageAnnotations"), std::string::npos);
   EXPECT_NE(topic.type.find("pj_snapshot"), std::string::npos);
-  ASSERT_EQ(topic.entries.size(), 3U);
-  const auto seen = [&](size_t step) {
-    EXPECT_EQ(topic.entries[step].time, kStart + static_cast<int64_t>(step) * kStep);
-    const auto bytes = topic.entries[step].fetch();
-    const auto out = PJ::deserializeImageAnnotations(bytes.data(), bytes.size());
-    EXPECT_TRUE(out);
-    EXPECT_EQ(out->image_topic, "/world/cam");
-    EXPECT_EQ(out->points.size(), 1U);
-    return out->points.at(0);
-  };
-  const auto has = [](const PJ::sdk::PointsAnnotation& lines, double x, double y) {
-    return std::any_of(lines.points.begin(), lines.points.end(), [&](const auto& p) {
+  EXPECT_EQ(topic.entries.size(), 3U);
+  const auto has = [](const Points& points, double x, double y) {
+    return std::any_of(points.begin(), points.end(), [&](const auto& p) {
       return std::abs(p.x - x) < 1e-3 && std::abs(p.y - y) < 1e-3;
     });
   };
   // The camera is turned 90 degrees around z, so (x, y, z) in the world is (y, -x, z) from it. The box corner at
-  // (0.5, 1, -2) from the center, 10 in front, is seen at (1, -0.5, 8). The box below the camera is not drawn.
-  const auto first = seen(0);
-  EXPECT_EQ(first.topology, PJ::sdk::AnnotationTopology::kLineList);
-  EXPECT_EQ(first.points.size(), 24U);
-  EXPECT_EQ(first.colors.at(0), (PJ::sdk::ColorRGBA{1, 2, 3, 255}));
+  // (0.5, 1, -2) from the center, 10 in front, is seen at (1, -0.5, 8).
+  const auto first = seen("/world/cam", 0, 1);
+  EXPECT_EQ(first.size(), 24U);
   EXPECT_TRUE(has(first, 32 + 100 * 1 / 8.0, 24 - 110 * 0.5 / 8));
-  // The camera moved by 1 along x. The line is not placed yet.
-  const auto moved = seen(1);
-  EXPECT_EQ(moved.points.size(), 24U);
-  EXPECT_TRUE(has(moved, 32 + 100 * 1 / 8.0, 24 + 110 * 0.5 / 8));
-  // The box is cleared, and the line is 0.1 to the right of the camera.
-  const auto last = seen(2);
-  EXPECT_EQ(last.points.size(), 2U);
-  EXPECT_TRUE(has(last, 42, 24));
-  EXPECT_TRUE(has(last, 34, 24));
+  // The camera moved by 1 along x.
+  EXPECT_TRUE(has(seen("/world/cam", 1, 1), 32 + 100 * 1 / 8.0, 24 + 110 * 0.5 / 8));
+  // The box is cleared.
+  EXPECT_TRUE(seen("/world/cam", 2, 1).empty());
+  // Below the camera, with the default color.
+  EXPECT_TRUE(seen("/world/cam", 0, 200).empty());
+}
+
+// The lines go from 1 to 5 in front of the camera of steps 1 and 2, 0.1 to its right before their transforms.
+TEST_F(RerunProjectionTest, WithoutATransformAShapeIsWhereItsParentIs) {
+  // Before the first one.
+  expectLine(seen("/world/cam", 1, 4), {42, 24}, {34, 24});
+  expectLine(seen("/world/cam", 2, 4), {52, 24}, {36, 24});
+  // After a Clear.
+  expectLine(seen("/world/cam", 1, 9), {62, 24}, {38, 24});
+  expectLine(seen("/world/cam", 2, 9), {42, 24}, {34, 24});
+}
+
+TEST_F(RerunProjectionTest, NamedFramesArePlacedByTransformsOnly) {
+  EXPECT_TRUE(seen("/world/cam", 1, 6).empty());
+  expectLine(seen("/world/cam", 1, 7), {42, 24}, {34, 24});
+  // More than 256 frames deep.
+  EXPECT_TRUE(seen("/world/cam", 1, 8).empty());
+}
+
+// From /world/a/b, (x, y, z) is at (y, 0.5 + x, 2 - z) in the world; from the camera, it is at (-y, 1 - x, 20 - z).
+// The line goes from (0, 0.9, -8) to (1, 0.9, -8): (0.9, 0.5, 10) to (0.9, 1.5, 10) in the world, which the camera
+// has at (0.5, -0.9, 10) and (-0.5, -0.9, 10).
+TEST_F(RerunProjectionTest, TransformsAreAppliedInOrder) {
+  expectLine(seen("/world/rig/eye", 0, 5), {37, 14.1}, {27, 14.1});
+}
+
+TEST_F(RerunProjectionTest, PixelsAreThoseOfTheImage) {
+  expectLine(seen("/world/rig/eye/half", 0, 5), {18.5, 7.05}, {13.5, 7.05});
 }
 
 TEST(RerunSourceTest, CamerasWithoutShapesHaveNoProjection) {

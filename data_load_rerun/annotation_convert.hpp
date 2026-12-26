@@ -23,8 +23,8 @@ namespace pj_rerun {
 [[nodiscard]] PJ::sdk::ImageAnnotations makeImageAnnotations(
     const ComponentRows& rows, const ClassTable& classes, std::string image_topic, PJ::Timestamp time);
 
-/// A segment, given as x right, y down, z forward of the camera, in image pixels. The part closer than 5 cm is cut off.
-/// nullopt when nothing of it is in the image, or when `pinhole` has no resolution.
+/// A segment, given as x right, y down, z forward of the camera, in image pixels. What is closer than 5 cm or
+/// outside the image is cut off. nullopt when nothing of it is in the image, or when `pinhole` has no resolution.
 [[nodiscard]] std::optional<std::pair<PJ::sdk::Point2, PJ::sdk::Point2>> projectSegment(
     PJ::sdk::Vector3 a, PJ::sdk::Vector3 b, const Pinhole& pinhole);
 

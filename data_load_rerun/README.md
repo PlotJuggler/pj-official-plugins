@@ -32,8 +32,9 @@ changes over time is used with its last value. 2D shapes also take their labels 
 Annotations name the image they belong to: that of their entity or of the nearest one above, or the only image below the
 nearest `Pinhole`. When that is not clear they name none; they can be laid over any image by hand either way.
 
-The shapes that a camera sees are those of the time of the image, placed with the transforms of that time. A shape that no
-transform relates to the camera then is left out, and so are those on the entity of the camera or below it.
+The shapes that a camera sees are those of the time of the image, placed with the transforms of that time. A shape in
+a named frame that no transform relates to the camera then is left out, and so are those on the entity of the camera or
+below it. Before its first transform and after a `Clear` of it, an entity is where its parent is.
 
 A component with more values per row than the limit set in the dialog (100), or more than 10000 in one instance, is not
 plotted.
@@ -76,7 +77,9 @@ at the time cursor.
   an `AnnotationContext` draws between keypoints are not shown, nor is the draw order.
 - Only boxes, line strips and arrows are projected into camera images, as lines of one width: no points, meshes,
   ellipsoids, cylinders or capsules, no filled boxes, arrow heads or labels. A `Pinhole` without a `resolution` gets no
-  projection. Lines beyond 64 MB in one image are left out. An import that is stopped has no projections.
+  projection. Shapes beyond 64 MB for one image, also those the camera does not see, are left out, and so are lines
+  beyond 64 MB and shapes more than 256 frames deep. The pixels of an `EncodedImage` are taken to be those of the
+  `resolution`: a smaller or larger picture has its lines misplaced. An import that is stopped has no projections.
 - PlotJuggler shows one image at a time: a segmentation image takes the place of the image below it. Its `opacity` is
   ignored.
 - NV12 and YUY2 are converted with BT.601.
@@ -93,7 +96,8 @@ at the time cursor.
   the frame stays where it was, with a warning.
 - `Pinhole` is plotted, places the clouds of depth images and projects 3D shapes; the camera itself is not drawn. These clouds have no color,
   and those of an `EncodedDepthImage` are not made. The frames that a `Pinhole` names are not used, with a warning.
-- `Clear` has no effect on images, video and transforms: the last one stays, as PlotJuggler has no empty form for them.
+- `Clear` has no effect on images, video and the transforms of the 3D scene: the last one stays, as PlotJuggler has no
+  empty form for them.
 - Entities with a path longer than 1024 bytes or deeper than 64 levels are not loaded, with a warning.
 - Chunks of an entity that overlap in time are held in memory together up to 256 MB; larger groups are decoded
   repeatedly, and the import is slower when more than four of them interleave.

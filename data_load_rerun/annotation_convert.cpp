@@ -214,9 +214,16 @@ class AnnotationBuilder {
   PJ::sdk::ImageAnnotations& out_;
 };
 
-/// Whether some of the segment is within the image.
-bool touchesImage(const Point2& a, const Point2& b, const std::array<double, 2>& size) {
-  double first = 0;  // the part of the segment that is inside, from 0 at `a` to 1 at `b`
+/// The part of a segment that is within the image. The ends can be so far away that a float cannot tell where the
+/// segment crosses it.
+std::optional<std::pair<Point2, Point2>> clipToImage(
+    const Point2& a, const Point2& b, const std::array<double, 2>& size) {
+  const double dx = b.x - a.x;
+  const double dy = b.y - a.y;
+  if (!std::isfinite(dx) || !std::isfinite(dy)) {
+    return std::nullopt;
+  }
+  double first = 0;  // from 0 at `a` to 1 at `b`
   double last = 1;
   const auto clip = [&](double from, double delta, double high) {
     if (delta == 0) {
@@ -227,7 +234,13 @@ bool touchesImage(const Point2& a, const Point2& b, const std::array<double, 2>&
     last = std::min(last, leave);
     return first <= last;
   };
-  return clip(a.x, b.x - a.x, size[0]) && clip(a.y, b.y - a.y, size[1]);
+  if (!clip(a.x, dx, size[0]) || !clip(a.y, dy, size[1])) {
+    return std::nullopt;
+  }
+  const auto at = [&](double t) {
+    return Point2{std::clamp(a.x + t * dx, 0.0, size[0]), std::clamp(a.y + t * dy, 0.0, size[1])};
+  };
+  return std::pair{first == 0 ? a : at(first), last == 1 ? b : at(last)};
 }
 
 }  // namespace
@@ -270,11 +283,7 @@ std::optional<std::pair<Point2, Point2>> projectSegment(
         pinhole.focal_length[0] * v.x / v.z + pinhole.principal_point[0],
         pinhole.focal_length[1] * v.y / v.z + pinhole.principal_point[1]};
   };
-  const std::pair<Point2, Point2> out{pixel(a), pixel(b)};
-  if (!touchesImage(out.first, out.second, *pinhole.resolution)) {
-    return std::nullopt;
-  }
-  return out;
+  return clipToImage(pixel(a), pixel(b), *pinhole.resolution);
 }
 
 void addProjection(

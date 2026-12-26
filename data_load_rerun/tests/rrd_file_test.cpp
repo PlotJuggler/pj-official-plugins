@@ -130,7 +130,8 @@ size_t convertRow(const RowView& view) {
   }
   converted += readTransform(rows) ? 1 : 0;
   const auto classes = readAnnotationContext(chunk.component("AnnotationContext:context"), view.row);
-  const auto shapes = makeSceneEntities(rows, classes, "id", "frame");
+  size_t bytes_left = kMaxSceneBytes;
+  const auto shapes = makeSceneEntities(rows, classes, "id", "frame", bytes_left);
   const auto annotations = makeImageAnnotations(rows, classes, "image", view.time);
   converted += classes.size() + (PJ::serializeSceneEntities(shapes).empty() ? 0 : 1) +
                (PJ::serializeImageAnnotations(annotations).empty() ? 0 : 1);

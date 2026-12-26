@@ -290,7 +290,7 @@ def write_cases(path: str) -> None:
 
 
 def write_projected(path: str) -> None:
-    """3D shapes in front of a camera that moves."""
+    """3D shapes in front of a camera that moves, and of one on top of another transform. The red of a shape tells it."""
     rr.init("pj_test", recording_id="projected")
     rr.save(path)
     half = float(np.sqrt(0.5))
@@ -298,6 +298,31 @@ def write_projected(path: str) -> None:
     camera = {"focal_length": [100, 110], "principal_point": [32, 24], "width": 64, "height": 48}
     rr.log("world/cam", rr.Pinhole(**camera), static=True)
     rr.log("world/objects", rr.Transform3D(translation=[1, 0, 10]), static=True)
+
+    def line(name: str, red: int, start: list[float], end: list[float]) -> None:
+        rr.log(name, rr.LineStrips3D([[start, end]], colors=[[red, 0, 0]]))
+
+    # Transforms on top of each other, for the shape and for the camera.
+    rr.log("world/a", rr.Transform3D(translation=[0, 0, 2], quaternion=around_z), static=True)
+    rr.log("world/a/b", rr.Transform3D(translation=[0.5, 0, 0], quaternion=rr.Quaternion(xyzw=[1, 0, 0, 0])), static=True)
+    rr.log("world/rig", rr.Transform3D(translation=[0, 0, 20], quaternion=around_z), static=True)
+    rr.log("world/rig/eye", rr.Transform3D(translation=[1, 0, 0], quaternion=rr.Quaternion(xyzw=[0, 1, 0, 0])), static=True)
+    rr.log("world/rig/eye", rr.Pinhole(**camera), static=True)
+
+    set_time(0)
+    line("world/a/b/line", 5, [0, 0.9, -8], [1, 0.9, -8])
+    rr.log("world/rig/eye", rr.Image(np.full((48, 64, 3), 50, np.uint8)))
+    rr.log("world/rig/eye/half", rr.Image(np.full((24, 32, 3), 50, np.uint8)))
+    # In no frame of the tree, though it looks like an entity.
+    rr.log("world/mapped", rr.CoordinateFrame("/map"), static=True)
+    line("world/mapped", 6, [2, 0.1, 1], [2, 0.1, 5])
+    for i in range(300):
+        rr.log("chain", rr.Transform3D(translation=[0, 0, 0], parent_frame=f"f{i}" if i else "tf#/", child_frame=f"f{i + 1}"))
+    for red, frame in ((7, "f200"), (8, "f300")):
+        rr.log(f"chained/{frame}", rr.CoordinateFrame(frame), static=True)
+        line(f"chained/{frame}", red, [2, 0.1, 1], [2, 0.1, 5])
+    rr.log("world/cleared", rr.Transform3D(translation=[0, 0.2, 0]))
+    line("world/cleared/line", 9, [2, 0.1, 1], [2, 0.1, 5])
     for i in range(3):
         set_time(i)
         rr.log("world/cam", rr.Transform3D(translation=[1 + min(i, 1), 0, 0], quaternion=around_z))
@@ -306,11 +331,11 @@ def write_projected(path: str) -> None:
             rr.log("world/objects/box", rr.Boxes3D(half_sizes=[0.5, 1, 2], colors=[[1, 2, 3]], fill_mode="solid"))
             rr.log("world/cam/own", rr.Boxes3D(half_sizes=[0.5, 1, 2], centers=[0, 0, 5]))
         if i == 1:
-            # Not placed until the next step.
-            rr.log("world/late/line", rr.LineStrips3D([[[2, 0, 1], [2, 0, 5]]]))
+            line("world/late/line", 4, [2, 0.1, 1], [2, 0.1, 5])
         if i == 2:
             rr.log("world/objects", rr.Clear(recursive=True))
             rr.log("world/late", rr.Transform3D(translation=[0, 0.1, 0]))
+            rr.log("world/cleared", rr.Clear(recursive=False))
     rr.disconnect()
 
 

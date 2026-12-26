@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <iterator>
 #include <map>
@@ -145,14 +146,15 @@ bool isProjected(std::string_view component) {
          });
 }
 
-/// Bytes of lines in one image: few bytes of shapes can stand for many.
+/// For one image, the bytes of shapes to look at and the bytes of lines to draw: few bytes of poses can repeat a shape
+/// any number of times, and an entity can be repeated too.
 constexpr size_t kMaxProjectedBytes = size_t{64} << 20U;
 
 /// The 3D shapes of a recording and the frames they are in, over time: what a camera sees is made from it when shown.
 struct SceneHistory {
   struct Edge {
     PJ::Timestamp time = 0;
-    std::string parent;
+    const std::string* parent = nullptr;      ///< In `parents`; null after a Clear, as if it was never placed.
     std::optional<Affine> parent_from_frame;  ///< Without one the frame is unrelated to its parent.
   };
   struct Shapes {
@@ -169,33 +171,47 @@ struct SceneHistory {
     std::string frame;
     std::optional<Pinhole> pinhole;
   };
+  struct Image {
+    PJ::Timestamp time = 0;
+    std::optional<std::array<double, 2>> size;  ///< Unknown for a compressed image.
+  };
+  /// A frame and the transform to it from the one where the walk began.
+  using Ancestor = std::pair<std::string, Affine>;
 
   std::string prefix;                              ///< Of the frame ids.
+  std::set<std::string> parents;                   ///< The ids that edges point to.
   std::map<std::string, std::vector<Edge>> edges;  ///< By frame id.
+  std::set<std::string> named_frames;              ///< The ids that are not of entities, though they can look like it.
   std::map<std::string, Entity> entities;          ///< By path: those with shapes made of lines.
 
-  /// The frames that `frame` is placed in at a time, itself included, each with the transform from `frame` to it.
-  [[nodiscard]] std::map<std::string, Affine> ancestorsOf(const std::string& frame, PJ::Timestamp time) const {
-    std::map<std::string, Affine> out;
-    std::string at = frame;
-    Affine at_from_frame;
-    // Named frames can form a cycle.
-    while (out.emplace(at, at_from_frame).second) {
-      if (const auto it = edges.find(at); it != edges.end()) {
-        const Edge* edge = latestAt(it->second, time);
-        if (edge == nullptr || !edge->parent_from_frame) {
+  /// The frames that `frame` is placed in at a time, itself first.
+  [[nodiscard]] std::vector<Ancestor> ancestorsOf(const std::string& frame, PJ::Timestamp time) const {
+    constexpr size_t kMaxFrames = 256;
+    std::vector<Ancestor> out;
+    Ancestor at{frame, {}};
+    const auto isKnown = [&] {  // named frames can form a cycle
+      return std::any_of(out.begin(), out.end(), [&](const Ancestor& known) { return known.first == at.first; });
+    };
+    while (out.size() < kMaxFrames && !isKnown()) {
+      out.push_back(at);
+      const auto it = edges.find(at.first);
+      const Edge* edge = it == edges.end() ? nullptr : latestAt(it->second, time);
+      if (edge != nullptr && edge->parent != nullptr) {
+        if (!edge->parent_from_frame) {
           break;
         }
-        at_from_frame = multiply(*edge->parent_from_frame, at_from_frame);
-        at = edge->parent;
+        at = {*edge->parent, multiply(*edge->parent_from_frame, at.second)};
         continue;
       }
       // An entity without a transform is where its parent is.
-      const std::string path = startsWith(at, prefix) ? at.substr(prefix.size()) : std::string{};
+      if (named_frames.count(at.first) > 0 || !startsWith(at.first, prefix)) {
+        break;
+      }
+      const std::string path = at.first.substr(prefix.size());
       if (!startsWith(path, "/") || !isPathSupported(path)) {
         break;
       }
-      at = prefix + parentPath(path);
+      at.first = prefix + parentPath(path);
     }
     return out;
   }
@@ -203,36 +219,51 @@ struct SceneHistory {
   /// The shapes that the camera of `camera_entity` sees, as serialized annotations of `image_topic`.
   [[nodiscard]] std::vector<uint8_t> project(
       ChunkReader& reader, const std::vector<Camera>& cameras, const std::string& camera_entity,
-      const std::string& image_topic, PJ::Timestamp time) const {
+      const std::string& image_topic, const Image& image) const {
     PJ::sdk::ImageAnnotations out;
     out.image_topic = image_topic;
-    out.timestamp_ns = time;
-    const Camera* camera = latestAt(cameras, time);
+    out.timestamp_ns = image.time;
+    const Camera* camera = latestAt(cameras, image.time);
     if (camera == nullptr || !camera->pinhole) {
       return PJ::serializeImageAnnotations(out);
     }
-    const auto above_camera = ancestorsOf(camera->frame, time);
-    size_t bytes_left = kMaxProjectedBytes;
+    const Pinhole pinhole = image.size ? scaledTo(*camera->pinhole, *image.size) : *camera->pinhole;
+    const auto above_camera = ancestorsOf(camera->frame, image.time);
+    const auto cameraFrom = [&](const std::string& frame) -> std::optional<Affine> {
+      for (const auto& [shared, shared_from_frame] : ancestorsOf(frame, image.time)) {
+        const auto it = std::find_if(
+            above_camera.begin(), above_camera.end(), [&id = shared](const Ancestor& a) { return a.first == id; });
+        if (it != above_camera.end()) {
+          return multiply(inverseRigid(it->second), shared_from_frame);
+        }
+      }
+      return std::nullopt;
+    };
+    std::map<std::string, std::optional<Affine>> camera_from;  // by frame: many entities can share one
+    size_t shape_bytes_left = kMaxProjectedBytes;
+    size_t line_bytes_left = kMaxProjectedBytes;
     for (const auto& [path, entity] : entities) {
-      const Shapes* shapes = latestAt(entity.changes, time);
+      constexpr size_t kFewShapes = 1024;
+      if (std::min(shape_bytes_left, line_bytes_left) < kFewShapes) {
+        break;
+      }
+      const Shapes* shapes = latestAt(entity.changes, image.time);
       if (shapes == nullptr || isWithin(path, camera_entity)) {
         continue;
       }
-      const auto above_shapes = ancestorsOf(shapes->frame, time);
-      const auto common = std::find_if(above_shapes.begin(), above_shapes.end(), [&](const auto& ancestor) {
-        return above_camera.count(ancestor.first) > 0;
-      });
-      if (common == above_shapes.end()) {
+      auto placed = camera_from.find(shapes->frame);
+      if (placed == camera_from.end()) {
+        placed = camera_from.emplace(shapes->frame, cameraFrom(shapes->frame)).first;
+      }
+      if (!placed->second) {
         continue;
       }
       const auto located = readRows(reader, *shapes->locations, isProjected);
       if (!located) {
         return {};
       }
-      const auto scene = makeSceneEntities(located->rows, *entity.classes, path, shapes->frame, bytes_left);
-      addProjection(
-          scene.entities.front(), multiply(inverseRigid(above_camera.at(common->first)), common->second),
-          *camera->pinhole, bytes_left, out);
+      const auto scene = makeSceneEntities(located->rows, *entity.classes, path, shapes->frame, shape_bytes_left);
+      addProjection(scene.entities.front(), *placed->second, pinhole, line_bytes_left, out);
     }
     return PJ::serializeImageAnnotations(out);
   }
@@ -318,12 +349,10 @@ class RerunSource : public PJ::FileSourceBase {
       parents_.clear();
       named_frames_.clear();
       implicit_frames_.clear();
-      image_times_.clear();
-      history_ = std::make_shared<SceneHistory>();
-      history_->prefix = prefix_;
       static_time_ = startOf(recording);
       relations_ = Relations(recording, *index_->reader, timeline_, static_time_);
       nameImageTopics(recording);
+      startHistory(recording);
       for (const auto& [path, entity] : recording.entities) {
         if (auto status = importEntity(path, entity); !status) {
           return status;
@@ -404,6 +433,7 @@ class RerunSource : public PJ::FileSourceBase {
     std::optional<DepthSource> depth_source;  ///< Of the last depth image pushed.
     bool has_depth_cloud = false;             ///< The last cloud pushed has points.
     LatestComponents transform;
+    std::string placed_frame;  ///< The one that the transform places.
     std::optional<PJ::ParserBindingHandle> video_binding;
     std::map<std::string_view, PJ::sdk::ObjectTopicHandle> object_topics;  ///< By suffix of the kind.
     std::map<std::string_view, std::string> topic_names;                   ///< Likewise.
@@ -655,7 +685,10 @@ class RerunSource : public PJ::FileSourceBase {
           &state.segmentation_format}) {
       latest->clear();
     }
-    std::erase_if(state.transform, [](auto& entry) { return entry.second.clear(); });
+    const auto cleared_transform = std::erase_if(state.transform, [](auto& entry) { return entry.second.clear(); });
+    if (history_ != nullptr && cleared_transform > 0 && state.transform.empty() && !state.placed_frame.empty()) {
+      history_->edges[state.placed_frame].push_back({.time = time, .parent = nullptr, .parent_from_frame = {}});
+    }
     if (state.depth.clear()) {
       state.depth_source.reset();
       if (auto status = pushDepthCloud(state, time); !status) {
@@ -825,12 +858,17 @@ class RerunSource : public PJ::FileSourceBase {
     if (!topic) {
       return PJ::unexpected(topic.error());
     }
-    if (kind.suffix == kImages.suffix) {
-      auto& [name, times] = image_times_[state.path];
-      name = topicName(state, kind);
-      times.push_back(time);
-    }
     return objectWriteHost()->pushLazy(*topic, time, std::forward<Fetch>(fetch));
+  }
+
+  template <typename Fetch>
+  PJ::Status pushImage(EntityState& state, const SceneHistory::Image& image, Fetch&& fetch) {
+    if (history_ != nullptr) {
+      auto& [name, images] = images_[state.path];
+      name = topicName(state, kImages);
+      images.push_back(image);
+    }
+    return pushLater(state, kImages, image.time, std::forward<Fetch>(fetch));
   }
 
   PJ::Status importTransform(EntityState& state, const RowView& view) {
@@ -854,9 +892,12 @@ class RerunSource : public PJ::FileSourceBase {
       warn("frame " + edge.child_frame_id + " changes its parent: PlotJuggler keeps the first, " + parent);
     }
     const auto transform = readTransform(rows);
-    history_->edges[edge.child_frame_id].push_back(
-        {view.time, edge.parent_frame_id,
-         transform ? std::optional(Affine{toMatrix(transform->rotation), transform->translation}) : std::nullopt});
+    if (history_ != nullptr) {
+      state.placed_frame = edge.child_frame_id;
+      history_->edges[edge.child_frame_id].push_back(
+          {view.time, &*history_->parents.insert(edge.parent_frame_id).first,
+           transform ? std::optional(Affine{toMatrix(transform->rotation), transform->translation}) : std::nullopt});
+    }
     if (!transform) {
       return PJ::okStatus();  // Rerun leaves the frame unrelated to its parent
     }
@@ -891,8 +932,9 @@ class RerunSource : public PJ::FileSourceBase {
       const auto pixels = readBlob(state.image.column("Image:buffer"), state.image.index());
       const auto format = readImageFormat(state.image_format.column("Image:format"), state.image_format.index());
       if (pixels && format && isImageSupported(*format, pixels->size())) {
-        return pushLater(
-            state, kImages, view.time,
+        const std::array<double, 2> size = {static_cast<double>(format->width), static_cast<double>(format->height)};
+        return pushImage(
+            state, {view.time, size},
             [reader = index_->reader, at = Location::of(state.image), format = *format, time = view.time,
              frame = frameOf(state)]() -> std::vector<uint8_t> {
               const auto chunk = reader->readRow(at.ref, at.row);
@@ -916,8 +958,8 @@ class RerunSource : public PJ::FileSourceBase {
       const auto bytes = readBlob(state.encoded_image.column("EncodedImage:blob"), view.row);
       const auto encoding = bytes ? sniffImageEncoding(*bytes) : std::nullopt;
       if (encoding) {
-        return pushLater(
-            state, kImages, view.time,
+        return pushImage(
+            state, {view.time, std::nullopt},
             [reader = index_->reader, at = Location::of(state.encoded_image), encoding = *encoding, time = view.time,
              frame = frameOf(state)]() -> std::vector<uint8_t> {
               const auto chunk = reader->readRow(at.ref, at.row);
@@ -1133,13 +1175,11 @@ class RerunSource : public PJ::FileSourceBase {
   PJ::Status pushSnapshot(EntityState& state, Snapshot& object, PJ::Timestamp time) {
     object.frame = frameOf(state);
     auto located = std::make_shared<Locations>();
-    bool has_lines = false;
     for (const auto& [component, latest] : object.latest) {
       located->emplace_back(component, Location::of(latest));
-      has_lines = has_lines || (isProjected(component) && object.components.role(component) == ComponentRole::kPrimary);
     }
     const std::shared_ptr<const Locations> locations = std::move(located);
-    if (object.kind.type == ObjectType::kSceneEntities && (has_lines || history_->entities.count(state.path) > 0)) {
+    if (history_ != nullptr && object.kind.type == ObjectType::kSceneEntities && line_entities_.count(state.path) > 0) {
       auto& entity = history_->entities[state.path];
       entity.classes = state.classes;
       entity.changes.push_back({time, object.frame, locations});
@@ -1158,7 +1198,8 @@ class RerunSource : public PJ::FileSourceBase {
             return PJ::serializeImageAnnotations(makeImageAnnotations(rows, *classes, image_topic, time));
           }
           if (type == ObjectType::kSceneEntities) {
-            return PJ::serializeSceneEntities(makeSceneEntities(rows, *classes, id, frame));
+            size_t bytes_left = kMaxSceneBytes;
+            return PJ::serializeSceneEntities(makeSceneEntities(rows, *classes, id, frame, bytes_left));
           }
           std::vector<uint8_t> storage;
           return serializeCloud(makePointCloud(rows, *classes, storage, fields), frame);
@@ -1281,40 +1322,71 @@ class RerunSource : public PJ::FileSourceBase {
     return objectWriteHost()->pushOwned(*topic, static_time_, PJ::Span<const uint8_t>(payload.data(), payload.size()));
   }
 
+  /// Whether the camera of the images of an entity can see a 3D shape.
+  [[nodiscard]] bool seesShapes(const std::string& image_path) const {
+    const auto* pinholes = relations_.pinholesOf(image_path);
+    return pinholes != nullptr &&
+           std::any_of(
+               pinholes->begin(), pinholes->end(), [](const auto& c) { return c.pinhole && c.pinhole->resolution; }) &&
+           std::any_of(line_entities_.begin(), line_entities_.end(), [&](const std::string& path) {
+             return !isWithin(path, pinholes->front().entity);
+           });
+  }
+
+  /// Starts a history if the recording needs one: it holds every transform in memory, which a long one has millions of.
+  void startHistory(const RecordingInfo& recording) {
+    images_.clear();
+    line_entities_.clear();
+    history_.reset();
+    for (const auto& [path, entity] : recording.entities) {
+      if (std::any_of(entity.components.begin(), entity.components.end(), [](const auto& component) {
+            const auto& [name, info] = component;
+            return info.max_instances > 0 && isProjected(name) &&
+                   sceneComponents().role(name) == ComponentRole::kPrimary;
+          })) {
+        line_entities_.insert(path);
+      }
+    }
+    if (std::any_of(image_topics_.begin(), image_topics_.end(), [&](const auto& image) {
+          const ObjectKind* kind = image.second.kind;  // null when there are several
+          return (kind == nullptr || kind == &kImages) && seesShapes(image.first);
+        })) {
+      history_ = std::make_shared<SceneHistory>();
+      history_->prefix = prefix_;
+    }
+  }
+
   /// Gives each image seen by a camera a topic with the 3D shapes that the camera sees.
   PJ::Status pushProjections() {
+    if (history_ == nullptr || history_->entities.empty()) {
+      return PJ::okStatus();
+    }
     // Several entities can place the same frame.
     for (auto& [frame, edges] : history_->edges) {
       std::stable_sort(edges.begin(), edges.end(), [](const auto& a, const auto& b) { return a.time < b.time; });
     }
-    for (const auto& [path, images] : image_times_) {
-      const auto* pinholes = relations_.pinholesOf(path);
-      if (pinholes == nullptr) {
-        continue;
+    std::map<std::string, std::vector<SceneHistory::Camera>> cameras_of;  // by entity path of the image
+    for (const auto& [path, images] : images_) {
+      if (seesShapes(path)) {
+        for (const auto& change : *relations_.pinholesOf(path)) {
+          cameras_of[path].push_back({change.time, frameId(change.frame, change.entity), change.pinhole});
+        }
       }
-      const std::string camera_entity = pinholes->front().entity;
-      const bool sees_shapes =
-          std::any_of(
-              pinholes->begin(), pinholes->end(), [](const auto& c) { return c.pinhole && c.pinhole->resolution; }) &&
-          std::any_of(history_->entities.begin(), history_->entities.end(), [&](const auto& entity) {
-            return !isWithin(entity.first, camera_entity);
-          });
-      if (!sees_shapes) {
-        continue;
-      }
-      std::vector<SceneHistory::Camera> changes;
-      for (const auto& change : *pinholes) {
-        changes.push_back({change.time, frameId(change.frame, change.entity), change.pinhole});
-      }
+    }
+    // Complete only now. From the first push on the history is read, by other threads too.
+    history_->named_frames = named_frames_;
+    for (auto& [path, changes] : cameras_of) {
       const auto cameras = std::make_shared<const std::vector<SceneHistory::Camera>>(std::move(changes));
-      const std::string& image_topic = images.first;
+      const std::string& camera_entity = relations_.pinholesOf(path)->front().entity;
+      const auto& [image_topic, images] = images_.at(path);
       EntityState state;
       state.topic_names[kProjections.suffix] = uniqueTopicName(image_topic, kProjections.suffix, true);
-      for (const PJ::Timestamp time : images.second) {
+      for (const SceneHistory::Image& image : images) {
         auto status = pushLater(
-            state, kProjections, time,
-            [reader = index_->reader, history = std::shared_ptr<const SceneHistory>(history_), cameras, camera_entity,
-             image_topic, time] { return history->project(*reader, *cameras, camera_entity, image_topic, time); });
+            state, kProjections, image.time,
+            [reader = index_->reader, history = std::shared_ptr<const SceneHistory>(history_), cameras,
+             entity = camera_entity, topic = image_topic,
+             image] { return history->project(*reader, *cameras, entity, topic, image); });
         if (!status) {
           return status;
         }
@@ -1334,9 +1406,10 @@ class RerunSource : public PJ::FileSourceBase {
   Relations relations_;                    ///< Of the current recording, as the two below.
   std::map<std::string, ImageTopic> image_topics_;  ///< By entity path.
   std::set<std::string> cameras_;                   ///< The entities with a Pinhole.
-  /// By entity path: the name of its topic of kImages and the times of the entries.
-  std::map<std::string, std::pair<std::string, std::vector<PJ::Timestamp>>> image_times_;
-  std::shared_ptr<SceneHistory> history_;
+  std::set<std::string> line_entities_;             ///< Those that log 3D shapes made of lines.
+  std::shared_ptr<SceneHistory> history_;           ///< Null when no camera can see a shape.
+  /// By entity path, while there is a history: the name of its topic of kImages and the entries.
+  std::map<std::string, std::pair<std::string, std::vector<SceneHistory::Image>>> images_;
   std::set<std::string> object_topic_names_;
   std::map<std::string, uint64_t> warnings_;
   std::map<std::string_view, std::pair<uint64_t, std::string>> not_shown_;  ///< Per archetype: entities, first topic.

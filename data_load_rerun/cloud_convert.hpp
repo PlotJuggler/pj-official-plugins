@@ -48,6 +48,8 @@ struct Pinhole {
 [[nodiscard]] bool isPinholeComponent(std::string_view component);
 /// nullopt when the components make up no usable one.
 [[nodiscard]] std::optional<Pinhole> readPinhole(const ComponentRows& rows);
+/// The camera for an image of `size`: it can be calibrated at another resolution. Without a resolution it is as given.
+[[nodiscard]] Pinhole scaledTo(Pinhole pinhole, const std::array<double, 2>& size);
 /// Takes the camera's 3D frame to x right, y down, z forward.
 [[nodiscard]] Matrix3 rdfFromCamera(const Pinhole& pinhole);
 

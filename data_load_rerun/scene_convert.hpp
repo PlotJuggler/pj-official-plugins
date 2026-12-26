@@ -22,9 +22,8 @@ inline constexpr size_t kMaxSceneBytes = size_t{512} << 20U;
 
 /// Everything an entity shows, as one scene entity in `frame`. It is there even when nothing is drawn: it replaces what
 /// was drawn before. Without a color of its own, a shape has that of its class. What does not fit
-/// in `max_bytes` is left out.
+/// in `bytes_left`, which it reduces, is left out.
 [[nodiscard]] PJ::sdk::SceneEntities makeSceneEntities(
-    const ComponentRows& rows, const ClassTable& classes, std::string id, std::string frame,
-    size_t max_bytes = kMaxSceneBytes);
+    const ComponentRows& rows, const ClassTable& classes, std::string id, std::string frame, size_t& bytes_left);
 
 }  // namespace pj_rerun
