@@ -9,6 +9,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <pj_base/builtin/frame_transforms_codec.hpp>
 #include <pj_base/builtin/log_codec.hpp>
 #include <pj_base/sdk/data_source_patterns.hpp>
 #include <set>
@@ -229,14 +230,146 @@ std::string sampleList(const std::vector<std::string>& names, size_t max_shown) 
   return out;
 }
 
+/// The vehicle pose as frame transforms on the `_tf` object topic, for the 3D view, with MAVROS frame names:
+///   map (ENU, z up) -> map_ned (static) -> base_link_ned (vehicle_local_position x, y, z) -> base_link_frd
+///   (vehicle_attitude q) -> base_link (FLU, static).
+/// Each edge comes at its own topic's rate; only instance 0 is used. An invalid position (`xy_valid` or `z_valid`
+/// false) or a non-finite sample writes no transform.
+class VehiclePoseTransforms {
+ public:
+  /// `host` null (no object store) writes nothing.
+  explicit VehiclePoseTransforms(const PJ::sdk::SourceObjectWriteHostView* host) : host_(host) {}
+
+  void openTopic(uint16_t msg_id, const ulog_cpp::AddLoggedMessage& added, const ulog_cpp::MessageFormat& format) {
+    if (host_ == nullptr || added.multiId() != 0) {
+      return;
+    }
+    using Type = ulog_cpp::Field::BasicType;
+    const auto field = [&](const std::string& name, Type type,
+                           int array_length = -1) -> std::shared_ptr<ulog_cpp::Field> {
+      const auto it = format.fieldMap().find(name);
+      if (it == format.fieldMap().end() || it->second->type().type != type ||
+          it->second->arrayLength() != array_length) {
+        return nullptr;
+      }
+      return it->second;
+    };
+    if (added.messageName() == "vehicle_local_position") {
+      x_ = field("x", Type::FLOAT);
+      y_ = field("y", Type::FLOAT);
+      z_ = field("z", Type::FLOAT);
+      xy_valid_ = field("xy_valid", Type::BOOL);
+      z_valid_ = field("z_valid", Type::BOOL);
+      if (x_ && y_ && z_) {
+        position_id_ = msg_id;
+      }
+    } else if (added.messageName() == "vehicle_attitude") {
+      q_ = field("q", Type::FLOAT, 4);
+      if (q_) {
+        attitude_id_ = msg_id;
+      }
+    }
+  }
+
+  /// `data` is a record of an opened topic, at least as long as its format.
+  void record(const ulog_cpp::Data& data, PJ::Timestamp ts) {
+    const auto value = [&](const ulog_cpp::Field& field, int index = -1) {
+      return ulog_cpp::Value(field, data.data(), index).as<double>();
+    };
+    // A missing valid flag counts as valid.
+    const auto valid = [&](const std::shared_ptr<ulog_cpp::Field>& flag) { return !flag || value(*flag) != 0.0; };
+    if (data.msgId() == position_id_) {
+      if (!valid(xy_valid_) || !valid(z_valid_)) {
+        return;
+      }
+      push({
+          .timestamp_ns = ts,
+          .parent_frame_id = "map_ned",
+          .child_frame_id = "base_link_ned",
+          .translation = {.x = value(*x_), .y = value(*y_), .z = value(*z_)},
+          .rotation = {},
+      });
+    } else if (data.msgId() == attitude_id_) {
+      // PX4 orders the quaternion w, x, y, z.
+      push({
+          .timestamp_ns = ts,
+          .parent_frame_id = "base_link_ned",
+          .child_frame_id = "base_link_frd",
+          .translation = {},
+          .rotation = {.x = value(*q_, 1), .y = value(*q_, 2), .z = value(*q_, 3), .w = value(*q_, 0)},
+      });
+    }
+  }
+
+  /// Writes the static edges `map` -> `map_ned` and `base_link_frd` -> `base_link` at `ts` (the start of the log)
+  /// when any pose was written.
+  /// Returns the first host error, empty when none.
+  const std::string& finish(PJ::Timestamp ts) {
+    if (topic_) {
+      // ENU <- NED: a half turn about the (1, 1, 0) axis swaps x and y and flips z.
+      constexpr double kHalfSqrt2 = 0.70710678118654752;
+      push({
+          .timestamp_ns = ts,
+          .parent_frame_id = "map",
+          .child_frame_id = "map_ned",
+          .translation = {},
+          .rotation = {.x = kHalfSqrt2, .y = kHalfSqrt2, .z = 0.0, .w = 0.0},
+      });
+      // FRD <- FLU (ROS body axes): a half turn about x.
+      push({
+          .timestamp_ns = ts,
+          .parent_frame_id = "base_link_frd",
+          .child_frame_id = "base_link",
+          .translation = {},
+          .rotation = {.x = 1.0, .y = 0.0, .z = 0.0, .w = 0.0},
+      });
+    }
+    return error_;
+  }
+
+ private:
+  void push(const PJ::sdk::FrameTransform& tf) {
+    const auto& t = tf.translation;
+    const auto& r = tf.rotation;
+    // The sum of finite floats is finite; a NaN or infinity anywhere makes it non-finite.
+    if (!error_.empty() || !std::isfinite(t.x + t.y + t.z + r.x + r.y + r.z + r.w)) {
+      return;
+    }
+    if (!topic_) {
+      auto topic = host_->registerTopic("_tf", PJ::sdk::BuiltinObjectType::kFrameTransforms);
+      if (!topic) {
+        error_ = topic.error();
+        return;
+      }
+      topic_ = *topic;
+    }
+    PJ::sdk::FrameTransforms batch;
+    batch.transforms.push_back(tf);
+    const auto payload = PJ::serializeFrameTransforms(batch);
+    if (auto status =
+            host_->pushOwned(*topic_, tf.timestamp_ns, PJ::Span<const uint8_t>(payload.data(), payload.size()));
+        !status) {
+      error_ = status.error();
+    }
+  }
+
+  const PJ::sdk::SourceObjectWriteHostView* host_;
+  std::optional<PJ::sdk::ObjectTopicHandle> topic_;  // registered on the first transform
+  std::string error_;
+  std::optional<uint16_t> position_id_;
+  std::optional<uint16_t> attitude_id_;
+  std::shared_ptr<ulog_cpp::Field> x_, y_, z_, xy_valid_, z_valid_, q_;
+};
+
 /// Writes each data record to the host as the reader hands it over; only the record being decoded is held, so peak
 /// memory does not grow with the file.
 class StreamingContainer : public ulog_container::ULogContainer {
  public:
   /// `multi_instance`: the message names whose topics carry a `.NN` instance suffix. Known before the first record is
   /// written, hence the first pass.
-  StreamingContainer(PJ::sdk::SourceWriteHostView write_host, std::set<std::string> multi_instance)
-      : ULogContainer(false), write_host_(write_host), multi_instance_(std::move(multi_instance)) {}
+  StreamingContainer(
+      PJ::sdk::SourceWriteHostView write_host, VehiclePoseTransforms& pose_tf, std::set<std::string> multi_instance)
+      : ULogContainer(false), write_host_(write_host), pose_tf_(pose_tf), multi_instance_(std::move(multi_instance)) {}
 
   void data(const ulog_cpp::Data& data_msg) override {
     // Advances the parameter clock, and throws on an unknown subscription.
@@ -295,7 +428,9 @@ class StreamingContainer : public ulog_container::ULogContainer {
     if (!host.vtable->append_bound_record(
             host.ctx, topic.handle, ts_ns, topic.plan.row.data(), topic.plan.row.size(), &host_error_)) {
       result.write_error = PJ::sdk::errorToString(host_error_);
+      return;
     }
+    pose_tf_.record(data_msg, ts_ns);
   }
 
   struct Result {
@@ -389,12 +524,14 @@ class StreamingContainer : public ulog_container::ULogContainer {
     if (topic->ts_offset) {
       topic->min_size = std::max(topic->min_size, *topic->ts_offset + sizeof(uint64_t));
     }
+    pose_tf_.openTopic(msg_id, added, format);
     topic->usable = true;
     result.series_count += field_names.size();
     return topic;
   }
 
   PJ::sdk::SourceWriteHostView write_host_;
+  VehiclePoseTransforms& pose_tf_;
   std::set<std::string> multi_instance_;
   std::vector<std::unique_ptr<Topic>> topics_;  // indexed by msg_id
   PJ_error_t host_error_{};                     // a member: zeroing it per record would cost more than the decode
@@ -465,7 +602,8 @@ class ULogSource : public PJ::FileSourceBase {
     // Second pass: decode and write each record as it is read. A stop request ends the read; everything written up to
     // there is already with the host ("Stop and Keep" flushes it, Discard evicts the dataset host-side). A stop during
     // the first pass keeps the part of the file read by then.
-    auto data_container = std::make_shared<StreamingContainer>(writeHost(), std::move(multi_instance));
+    VehiclePoseTransforms pose_tf(objectWriteHost());
+    auto data_container = std::make_shared<StreamingContainer>(writeHost(), pose_tf, std::move(multi_instance));
     const auto& result = data_container->result;
     const auto read = ulog_container::readLog(filepath_, data_container, [&](uint64_t bytes_read) {
       if (!result.write_error.empty()) {
@@ -521,6 +659,10 @@ class ULogSource : public PJ::FileSourceBase {
       if (log.timestamp() <= ulog_container::kMaxTimestampUs) {
         snapshot_time_us = std::min(snapshot_time_us, log.timestamp());
       }
+    }
+    if (const auto& error = pose_tf.finish(fromMicros(snapshot_time_us)); !error.empty()) {
+      runtimeHost().reportMessage(
+          PJ::DataSourceMessageLevel::kWarning, "ULog: vehicle pose frame transforms incomplete: " + error);
     }
 
     if (!result.topics_without_timestamp.empty()) {
