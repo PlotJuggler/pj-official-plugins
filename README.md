@@ -12,18 +12,20 @@
 | [![parser_ros](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/parser_ros.json)](parser_ros/) | MessageParser | ROS 1/2 message parsing |
 | [![parser_data_tamer](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/parser_data_tamer.json)](parser_data_tamer/) | MessageParser | DataTamer schema/snapshot parsing |
 | [![parser_influx](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/parser_influx.json)](parser_influx/) | MessageParser | InfluxDB line protocol parsing (Telegraf) |
+| [![parser_navmap](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/parser_navmap.json)](parser_navmap/) | MessageParser | EasyNavigation NavMap maps and layer updates in the 3D scene |
 | [![parser_arrow](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/parser_arrow.json)](parser_arrow/) | MessageParser | Arrow IPC stream parsing |
 | [![data_load_csv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_csv.json)](data_load_csv/) | DataSource | CSV file loading |
 | [![data_load_mcap](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_mcap.json)](data_load_mcap/) | DataSource | MCAP file loading |
 | [![data_load_parquet](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_parquet.json)](data_load_parquet/) | DataSource | Parquet file loading |
+| [![data_load_rerun](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_rerun.json)](data_load_rerun/) | DataSource | Rerun recording (`.rrd`) loading |
 | [![data_load_ulog](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_ulog.json)](data_load_ulog/) | DataSource | ULog file loading |
 | [![data_load_lerobot](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_lerobot.json)](data_load_lerobot/) | DataSource | LeRobot v2.1 dataset loading |
 | [![data_load_mp4](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_mp4.json)](data_load_mp4/) | DataSource | MP4 video loading |
-| [![data_load_3d](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_3d.json)](data_load_3d/) | DataSource | PLY/PCD point cloud & mesh loading |
+| [![data_load_3d](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_3d.json)](data_load_3d/) | DataSource | PLY/PCD/LAS point cloud & mesh loading |
 | [![data_load_mf4](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_mf4.json)](data_load_mf4/) | DataSource | ASAM MF4/MDF loading (+ DBC CAN decode) |
 | [![data_load_blf](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_blf.json)](data_load_blf/) | DataSource | Vector BLF CAN-log loading (DBC decode) |
-| [data_load_candump](data_load_candump/) | DataSource | Linux SocketCAN `candump` log/screen capture loading (DBC or ARUS-CSV decode) |
-| [data_stream_can](data_stream_can/) | DataSource | Live CAN / CAN FD streaming through Qt Serial Bus: SocketCAN, PEAK, Vector, ... (DBC or ARUS-CSV decode; links Qt; Linux x86_64 and Windows x64 only) |
+| [![data_load_candump](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_load_candump.json)](data_load_candump/) | DataSource | Linux SocketCAN `candump` log/screen capture loading (DBC or ARUS-CSV decode) |
+| [![data_stream_can](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_stream_can.json)](data_stream_can/) | DataSource | Live CAN / CAN FD streaming through Qt Serial Bus: SocketCAN, PEAK, Vector, ... (DBC or ARUS-CSV decode; links Qt; Linux x86_64 and Windows x64 only) |
 | [![data_stream_zmq](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_stream_zmq.json)](data_stream_zmq/) | DataSource | ZeroMQ streaming |
 | [![data_stream_mqtt](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_stream_mqtt.json)](data_stream_mqtt/) | DataSource | MQTT streaming |
 | [![data_stream_foxglove_bridge](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/data_stream_foxglove_bridge.json)](data_stream_foxglove_bridge/) | DataSource | Foxglove WebSocket bridge |
@@ -38,29 +40,27 @@
 | [![toolbox_data_exporter](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/toolbox_data_exporter.json)](toolbox_data_exporter/) | Toolbox | Export selected series to CSV or Parquet |
 | [![toolbox_mosaico](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/toolbox_mosaico.json)](toolbox_mosaico/) | Toolbox | Mosaico cloud server browsing (Arrow Flight) |
 | [![toolbox_transform_editor](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/toolbox_transform_editor.json)](toolbox_transform_editor/) | Toolbox | Lua-based editor for derived series and 2D/3D objects |
-| [toolbox_anomaly_detector](toolbox_anomaly_detector/) | Toolbox | Lua anomaly detection → plot markers (shares its engine with the headless runner) |
-| [toolbox_assistant_agent](toolbox_assistant_agent/) | Toolbox | LLM assistant driving PlotJuggler's own MCP tools through your Claude Code / Codex CLI (Linux/macOS runtime; PlotJuggler 4.2+) |
-| [widget_basic](widget_basic/) | Widget | Gauge, numeric indicator, traffic light and value table dock widgets (links Qt; Linux x86_64 and Windows x64 only) |
+| [![toolbox_anomaly_detector](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/toolbox_anomaly_detector.json)](toolbox_anomaly_detector/) | Toolbox | Marker Editor: Lua rules → plot markers (anomalies, phases, color by value; shares its engine with the headless runner) |
+| [![toolbox_assistant_agent](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/toolbox_assistant_agent.json)](toolbox_assistant_agent/) | Toolbox | LLM assistant driving PlotJuggler's own MCP tools through your Claude Code / Codex CLI (Linux/macOS runtime; PlotJuggler 4.2+) |
+| [![widget_basic](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/PlotJuggler/pj-official-plugins/badges/widget_basic.json)](widget_basic/) | Widget | Gauge, numeric indicator, traffic light and value table dock widgets (links Qt; Linux x86_64 and Windows x64 only) |
 
-In addition to the plugins above, [`tools/anomaly_runner`](tools/anomaly_runner/) is a
-standalone **headless CLI** that runs the same anomaly-detection rules without a GUI (CSV/MCAP
-in, JSON report + exit code out) for CI and data pipelines. It can also **notify** on a bad log
-(webhook / email / command via `--notify`), and a bundled watcher screens every upload
-automatically — see its [README](tools/anomaly_runner/README.md).
+[`tools/anomaly_runner`](tools/anomaly_runner/) is a standalone headless CLI that runs the same
+anomaly-detection rules without a GUI (CSV/MCAP in, JSON report + exit code out), with optional
+webhook/email/command notification; see its [README](tools/anomaly_runner/README.md).
 
 ## Building
 
 ### Standalone (requires Conan 2.x)
 
-Configure the shared PlotJuggler JFrog Conan remote once per machine. Keeping
-it at index 0 lets Conan try cached PlotJuggler and third-party binaries before
-falling back to ConanCenter:
+Configure the shared PlotJuggler JFrog Conan remote once per machine. It goes
+after ConanCenter: Conan asks ConanCenter first and takes from JFrog only what
+ConanCenter lacks (`plotjuggler_sdk` and the binaries CI built from source).
+Reading is anonymous; only uploading needs a login:
 
 ```bash
+conan remote remove plotjuggler-conan 2>/dev/null || true
 conan remote add plotjuggler-conan \
-  https://plotjuggler.jfrog.io/artifactory/api/conan/plotjuggler-conan \
-  --force --index=0
-conan remote login plotjuggler-conan <user> -p <access-token>
+  https://plotjuggler.jfrog.io/artifactory/api/conan/plotjuggler-conan
 ```
 
 Then build:
@@ -104,43 +104,53 @@ cd /path/to/plotjuggler_sdk
 ### Per-plugin status badges
 
 Each plugin badge is a [shields.io endpoint badge](https://shields.io/badges/endpoint-badge)
-backed by a small JSON file on the orphan `badges` branch — one
-`<plugin>.json` per plugin holding `{ label, message: version, color }`. A
-native GitHub Actions badge can only report pass/fail for a whole workflow, so
-this scheme is what lets a single badge carry both the version and the build
-color.
+backed by `<plugin>.json` (`{ label, message: version, color }`) on the orphan `badges` branch, so one
+badge carries both the version and the build color. CI publishes them on pushes to `main`:
 
-CI publishes them on pushes to `main`:
+- The CI Linux `per-plugin-build` matrix emits one badge JSON per leg (version from `manifest.json`,
+  color from the leg's outcome); the `update-badges` job commits them to `badges` in one push.
+- `data_stream_ros2` is built only by CI ROS2, and `widget_basic` only by CI Widgets: each writes its own
+  badge from its `update-badge` job.
 
-- The CI Linux `per-plugin-build` matrix builds each plugin in isolation;
-  every leg emits its badge JSON (version from `manifest.json`, color from that
-  leg's outcome) as an artifact, and the `update-badges` job commits all of
-  them to the `badges` branch in one push.
-- `data_stream_ros2` is built only by CI ROS2, so that workflow owns its badge
-  and writes it from its own `update-badge` job (color aggregated from the
-  distro matrix and the proxy build).
-
-Both writers share a `badges-branch` concurrency group and resync-on-conflict
-(see `scripts/publish_badges.sh`), so their pushes never clobber each other.
-Badges first appear after the feature's initial run on `main`; until then
-shields renders them as `invalid` because the `badges` branch does not yet
-exist.
+The writers share a `badges-branch` concurrency group and resync on conflict
+(`scripts/publish_badges.sh`).
 
 ## Plugin architecture
 
-Both plugin families in this repo follow a **declarative** style on top of
-the `plotjuggler_sdk` SDK: a DataSource hands the host a deferred byte
-fetcher per message, and a MessageParser declares a table of schema
-handlers that produce **canonical objects** (`sdk::Image`,
-`sdk::PointCloud`, and related builtin types) plus scalar columns. The host
-chooses eager vs lazy materialization per message without either plugin
-caring.
+Plugins are **declarative** on top of the `plotjuggler_sdk` SDK: a DataSource hands the host a
+deferred byte fetcher per message, and a MessageParser declares a table of schema handlers that
+produce canonical objects (`sdk::Image`, `sdk::PointCloud`, ...) plus scalar columns. The host
+chooses eager vs lazy materialization per message.
 
-See [`PLUGIN_DEVELOPMENT.md`](PLUGIN_DEVELOPMENT.md) for the full
-developer guide: the canonical-object vocabulary, the DataSource and
-MessageParser shapes, end-to-end dispatch flow, authoring checklists,
-and pointers to `data_load_mcap` and `parser_ros` as reference
-implementations.
+See [`PLUGIN_DEVELOPMENT.md`](PLUGIN_DEVELOPMENT.md) for the developer guide.
+
+## WebAssembly build
+
+PlotJuggler's browser build cannot load plugins at run time, so it compiles the plugins it ships
+into its own module, from a pinned commit of this repository. Each such plugin carries a
+`wasm.cmake` that declares that build with one `pj_wasm_official_plugin()` call (sources,
+manifest, `.ui` files, exported plugin and dialog symbols, links) plus any browser-only quirk;
+shared `common/` libraries come from their native CMakeLists through `pj_wasm_common_library()`.
+The native and Conan builds never read these files.
+[`cmake/PjWasmPlugin.cmake`](cmake/PjWasmPlugin.cmake) states the contract with the host build:
+the dependency targets it provides and how registrations reach it.
+
+To make a plugin available in the browser:
+
+1. Write its `wasm.cmake` (copy a similar plugin's, such as
+   [`parser_json/wasm.cmake`](parser_json/wasm.cmake)).
+   It needs no raw sockets, child processes or native middleware, and its export macros
+   must name an unqualified class (or use the `_NAMED` variants).
+2. In PlotJuggler, add its directory to `PJ_WASM_OFFICIAL_PLUGIN_DIRS`
+   (`cmake/PjWasmOfficialPlugins.cmake`) and pin a commit of this repository that has it
+   (`cmake/PjWasmDependencies.cmake`); try it before pinning with
+   `-DFETCHCONTENT_SOURCE_DIR_PJ_OFFICIAL_PLUGINS=<this checkout>`. A dependency the host
+   does not provide yet goes into its `PjWasmDependencies.cmake`, and every new static
+   archive needs the symbol-collision audit and notice entry PlotJuggler's `CLAUDE.md` asks for.
+
+This repository's CI does not build the browser app: PlotJuggler's WASM CI does, on the
+PR that moves its pin. A change to a browser-built plugin or to `common/` should therefore
+be built once with the override above before it merges here.
 
 ## Development Checklist
 
@@ -154,32 +164,17 @@ When adding or changing a plugin:
 
 ## Releasing Extensions
 
-Each plugin is independently versioned and released. The release pipeline builds the tagged plugin on **6 platforms** (Linux x86_64/aarch64, macOS Intel/ARM, Windows x64/ARM64), creates plugin-scoped release notes, and can automatically submit to the extension registry.
-
-### Quick Start (Recommended)
+Each plugin is independently versioned and released. Pushing a tag builds that plugin on 6 platforms
+(Linux x86_64/aarch64, macOS Intel/ARM, Windows x64/ARM64), creates a GitHub Release with the
+plugin's notes, and can open a `pj-plugin-registry` PR for the tagged version.
 
 ```bash
-# One command: bump version, commit, tag, push, build, submit to registry
+# Bump manifest.json, commit, push, tag; CI builds and submits to the registry
 python3 scripts/release_extension.py foxglove-bridge --bump minor --submit-to-registry
-```
 
-This will:
-1. Update `manifest.json` with new version
-2. Commit and push the change
-3. Create annotated tag → triggers CI
-4. CI installs that plugin's Conan recipe, builds it on all 6 platforms, and creates a GitHub Release with notes from that plugin's directory
-5. Automatically creates a `pj-plugin-registry` PR for the exact version in the triggering tag
-
-### Tag-Only (Manifest Already Updated)
-
-When manifest already has the correct version (e.g., bumped in a previous commit):
-
-```bash
-# No --bump or --version: reads version from manifest, creates tag only
+# Manifest already at the target version: tag only
 python3 scripts/release_extension.py foxglove-bridge --submit-to-registry
 ```
-
-Useful for batch releases or re-creating tags after cleanup.
 
 ### Tag Convention
 
@@ -189,11 +184,9 @@ Useful for batch releases or re-creating tags after cleanup.
 
 Examples: `data_load_csv/v1.0.6`, `parser_ros/v2.1.0`
 
-The source directory before `/v` controls the CI build scope. A
-`data_load_csv/v1.0.6` tag installs `data_load_csv/conanfile.py` and configures
-CMake with `-DPJ_BUILD_PLUGIN=data_load_csv`; it does not install or compile
-dependencies for unrelated plugins. CI uses the same `build.sh` entry point as
-local standalone builds.
+The directory before `/v` sets the CI build scope: a `data_load_csv/v1.0.6` tag installs
+`data_load_csv/conanfile.py` and configures CMake with `-DPJ_BUILD_PLUGIN=data_load_csv`, through the
+same `build.sh` entry point as local builds.
 
 ### Available Scripts
 
@@ -209,45 +202,36 @@ local standalone builds.
 
 ### Via Conan
 
-`plotjuggler_sdk` is consumed as a Conan package from the plotjuggler
-cloudsmith remote — no CPM source clone, no SSH deploy key, no
-subdirectory-mode fallback for standalone builds. Every per-plugin
-`conanfile.py` also lists it so single-plugin builds resolve it the same way.
-The version is pinned in one place — the top-level `SDK_VERSION` file — and CI
-clones and builds the matching `v<SDK_VERSION>` tag when no prebuilt package
-is available (`scripts/ensure_core.sh`).
-
-> **Repository & package rename:** the SDK source now lives in the
-> [**plotjuggler_sdk**](https://github.com/PlotJuggler/plotjuggler_sdk)
-> repository (formerly `plotjuggler_core`), and the Conan package and CMake
-> targets are renamed to match — recipes require `plotjuggler_sdk/<version>` and
-> link `plotjuggler_sdk::plugin_sdk` / `::plugin_host`.
+[`plotjuggler_sdk`](https://github.com/PlotJuggler/plotjuggler_sdk) is consumed as a Conan package;
+every per-plugin `conanfile.py` lists it too. The version is pinned in the top-level `SDK_VERSION`
+file, and CI clones and builds the matching `v<SDK_VERSION>` tag when no prebuilt package is
+available (`scripts/ensure_core.sh`).
 
 | Package | Version | Used by |
 |---------|---------|---------|
 | **plotjuggler_sdk** (cloudsmith) | pinned via `SDK_VERSION` (exact) | **SDK + host loaders** (`plotjuggler_sdk::plugin_sdk`, `::plugin_host`) |
 | nlohmann_json | 3.12.0 | Most plugins |
-| arrow + parquet | 23.0.1 | data_load_parquet, data_load_rerun, parser_arrow, toolbox_mosaico |
-| nanoarrow | 0.7.0 | parser_arrow (C Data column shaping) |
-| paho-mqtt-cpp | 1.5.3 | data_stream_mqtt |
+| arrow + parquet | 26.0.1 | data_load_parquet, data_load_lerobot, data_load_rerun, parser_arrow, toolbox_data_exporter, toolbox_mosaico |
+| nanoarrow | 0.9.0 (fetched by `cmake/Nanoarrow.cmake` until ConanCenter has it) | parser_arrow (C Data column shaping) |
+| paho-mqtt-cpp | 1.6.0 | data_stream_mqtt |
 | cppzmq | 4.11.0 | data_stream_zmq |
 | protobuf | 6.33.5 | parser_protobuf |
 | zstd | 1.5.7 | data_load_mcap, data_stream_pj_bridge |
 | lz4 | 1.10.0 | data_load_mcap |
 | date | 3.0.4 | data_load_csv, data_load_mp4, data_load_parquet |
-| ffmpeg | 8.1 | data_load_lerobot, data_load_mp4 |
-| ixwebsocket | 11.4.6 | data_stream_foxglove_bridge, data_stream_pj_bridge |
+| ffmpeg | 8.1.2 | data_load_lerobot, data_load_mp4 |
+| ixwebsocket | 13.0.0 (vendored recipe, `recipes/ixwebsocket`) | data_stream_foxglove_bridge, data_stream_pj_bridge, data_stream_webrtc |
 | asio | 1.28.2 | data_stream_udp |
 | liblsl | 1.16.2 | data_stream_lsl |
-| kissfft | 131.1.0 | toolbox_fft |
+| pocketfft | 0.0.0.cci.20240801 | toolbox_fft |
 | lua | 5.4.6 | toolbox_mosaico |
 | sol2 | 3.5.0 | toolbox_mosaico |
 | libdatachannel | 0.24.0 | data_stream_webrtc |
 | fmt | 12.1.0 | data_load_mp4, toolbox_mosaico |
-| zlib | 1.3.1 | data_load_mf4 (mdflib; matches arrow's pin) |
-| expat | 2.6.4 | data_load_mf4 (mdflib) |
+| zlib | 1.3.2 | data_load_mf4 (mdflib), data_load_blf |
+| expat | 2.10.0 | data_load_mf4 (mdflib) |
 | gtest | 1.17.0 | All plugin tests |
-| libcurl | 8.10.1 | tools/anomaly_runner (webhook/email notifications) |
+| libcurl | 8.23.0 | tools/anomaly_runner (webhook/email notifications) |
 | pj_scripting_core | 0.1.0 | tools/anomaly_runner — shared Luau marker engine (carries Luau + kissfft) |
 
 ### Via CPM (plugin-private deps only)
@@ -265,5 +249,5 @@ is available (`scripts/ensure_core.sh`).
 
 | Package | Version | Reason |
 |---------|---------|--------|
-| libsodium | 1.0.20 | 1.0.21 has broken ARM NEON code that fails with GCC on aarch64 |
-| lz4 (root aggregate build only) | 1.9.4 | Must equal arrow/23.0.1's own lz4 pin on Linux (Flight build), or Conan splits Arrow into a second build; data_load_mcap's own standalone recipe still pins lz4/1.10.0 unaffected |
+| libsodium | 1.0.22 | Not 1.0.21: its ARM NEON code fails with GCC on aarch64 |
+| lz4 (root aggregate build only) | 1.9.4 | Must equal arrow/26.0.1's own lz4 pin on Linux (Flight build), or Conan splits Arrow into a second build; data_load_mcap's own standalone recipe still pins lz4/1.10.0 unaffected |

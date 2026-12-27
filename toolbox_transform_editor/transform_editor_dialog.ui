@@ -186,6 +186,26 @@
                  </widget>
                 </item>
                 <item>
+                 <widget class="QCheckBox" name="textOutputCheck">
+                  <property name="text">
+                   <string>Text output</string>
+                  </property>
+                  <property name="toolTip">
+                   <string>The function returns text, a label per sample such as &quot;walking&quot; or &quot;standing&quot; (nil skips the sample). The State Transitions panel shows it; plots do not. Fixed once the series exists: to change it, remove the series and create it again.</string>
+                  </property>
+                 </widget>
+                </item>
+                <item>
+                 <widget class="QCheckBox" name="holdJoinCheck">
+                  <property name="text">
+                   <string>Hold other inputs</string>
+                  </property>
+                  <property name="toolTip">
+                   <string>The function runs at every sample of value, with v1, v2... at their newest sample at or before it. Unchecked, it runs only at the timestamps all the inputs share, so series sampled at different times give no samples. Needs PlotJuggler 4.2.3 or later.</string>
+                  </property>
+                 </widget>
+                </item>
+                <item>
                  <widget class="QPushButton" name="buttonAdvanced">
                   <property name="flat">
                    <bool>true</bool>

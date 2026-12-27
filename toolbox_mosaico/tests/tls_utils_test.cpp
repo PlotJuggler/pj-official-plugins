@@ -41,7 +41,7 @@ TEST(TlsUtils, ApiKeyBadFingerprint) {
   EXPECT_FALSE(isValidApiKey("msco_" + kBody + "_" + std::string(8, 'z')));
 }
 
-// --- isPrintableAscii (connect-path control-byte gate, gap #1) ---
+// --- isPrintableAscii (connect-path control-byte gate) ---
 
 TEST(TlsUtils, PrintableAsciiAcceptsTypicalUri) {
   EXPECT_TRUE(isPrintableAscii("grpc+tls://demo.mosaico.dev:6726"));
@@ -66,6 +66,22 @@ TEST(TlsUtils, PrintableAsciiRejectsNonAscii) {
   // High-bit / multibyte UTF-8 bytes are not printable ASCII.
   EXPECT_FALSE(isPrintableAscii("hÃ¶st:6726"));  // contains 0xC3-prefixed bytes
   EXPECT_FALSE(isPrintableAscii("\x7f"));        // DEL is excluded (> 0x7E)
+}
+
+// --- hasNoControlChars (the cert path: a file name, so non-ASCII is fine) ---
+
+TEST(TlsUtils, NoControlCharsAcceptsNonAsciiPaths) {
+  EXPECT_TRUE(hasNoControlChars(""));
+  EXPECT_TRUE(hasNoControlChars("/home/user/cert.pem"));
+  const std::u8string windows_path = u8"C:\\Users\\\u0418\u0432\u0430\u043d\\\u8bc1\u4e66\\caf\u00e9.pem";
+  EXPECT_TRUE(hasNoControlChars(std::string(windows_path.begin(), windows_path.end())));
+}
+
+TEST(TlsUtils, NoControlCharsRejectsControlBytes) {
+  EXPECT_FALSE(hasNoControlChars("cert\r\n.pem"));
+  EXPECT_FALSE(hasNoControlChars(std::string("cert\0.pem", 9)));
+  EXPECT_FALSE(hasNoControlChars("cert\t.pem"));
+  EXPECT_FALSE(hasNoControlChars("cert\x7f.pem"));
 }
 
 TEST(TlsUtils, PrintableAsciiBoundaryBytes) {

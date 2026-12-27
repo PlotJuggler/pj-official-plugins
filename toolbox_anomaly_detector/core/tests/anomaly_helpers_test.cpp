@@ -1,14 +1,10 @@
 // Copyright 2026 Davide Faconti
 // SPDX-License-Identifier: Apache-2.0
 //
-// Unit tests for the Luau-FREE half of the Anomaly Detector core. This layer is
-// shared verbatim by the GUI toolbox and the headless runner, so a regression here
-// shows up in both at once — and unlike the runner's notify_test (gated behind
-// PJ_BUILD_ANOMALY_RUNNER), this target builds with the plugin and therefore runs in CI.
-//
-// What is pinned here is the *contract* the two consumers rely on: the portable rule
-// file survives a save/load round-trip, the report's pass/fail verdict and summary
-// counts, and the "--SOURCE--" substitution the editor performs on every builtin.
+// Unit tests for the Luau-free layer shared by the GUI toolbox and the headless runner. Unlike the
+// runner's notify_test (gated behind PJ_BUILD_ANOMALY_RUNNER), this target builds with the plugin, so CI
+// runs it. Pins the contract both consumers rely on: rule-file round-trip, the report's verdict and
+// summary counts, and the "--SOURCE--" substitution.
 
 #include <gtest/gtest.h>
 
@@ -38,10 +34,6 @@ PlotMarker makeMarker(MarkerSeverity severity, MarkerStatus status) {
   m.label = "m";
   return m;
 }
-
-// ---------------------------------------------------------------------------
-// Portable rule file — the artifact the GUI saves and the runner consumes
-// ---------------------------------------------------------------------------
 
 TEST(RuleJson, RoundTripPreservesEveryField) {
   Rule original;
@@ -110,10 +102,6 @@ TEST(Severity, FromStringKnowsExactlyTheFourNames) {
   EXPECT_FALSE(anomaly_core::severityFromString("fatal").has_value());
 }
 
-// ---------------------------------------------------------------------------
-// "--SOURCE--" substitution — applied to every builtin when the user picks a series
-// ---------------------------------------------------------------------------
-
 TEST(SubstituteSource, ReplacesEveryOccurrenceNotJustTheFirst) {
   const std::string tmpl = "a = series('--SOURCE--'); b = series('--SOURCE--')";
   EXPECT_EQ(anomaly_core::substituteSource(tmpl, "t/f"), "a = series('t/f'); b = series('t/f')");
@@ -131,17 +119,19 @@ TEST(SubstituteSource, DoesNotRescanInsertedTextAndTerminates) {
   EXPECT_EQ(anomaly_core::substituteSource("x=--SOURCE--", "--SOURCE--"), "x=--SOURCE--");
 }
 
-// ---------------------------------------------------------------------------
-// JSON report — the CI-facing artifact (verdict + summary + anomaly list)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// parseSeriesRefs — what the GUI declares as generator inputs
-// ---------------------------------------------------------------------------
-
 TEST(ParseSeriesRefs, FindsLiteralCallsInOrderWithoutDuplicates) {
   const std::string code = "local a = series(\"x/1\")\nlocal b = series( 'y/2' )\nlocal c = series(\"x/1\")\n";
   EXPECT_EQ(anomaly_core::parseSeriesRefs(code), (std::vector<std::string>{"x/1", "y/2"}));
+}
+
+// when("name", ...) reads the series by name, so its literal first argument is an input too.
+TEST(ParseSeriesRefs, CountsWhenNameArguments) {
+  const std::string code =
+      "when(\"mode/state\"):backgroundColor({ [0] = \"gray\" })\n"
+      "local s = series(\"speed/v\")\n"
+      "when(s, below(1)):backgroundColor(\"green\")\n"
+      "when( 'mode/state', above(2)):event()\n";
+  EXPECT_EQ(anomaly_core::parseSeriesRefs(code), (std::vector<std::string>{"mode/state", "speed/v"}));
 }
 
 TEST(ParseSeriesRefs, IgnoresNonLiteralArguments) {
@@ -150,9 +140,8 @@ TEST(ParseSeriesRefs, IgnoresNonLiteralArguments) {
 }
 
 TEST(ParseSeriesRefs, SkipsLineComments) {
-  // A help comment with an example call, and a line the user commented out to try
-  // something else: neither is read by the rule, so neither may be declared — the host
-  // rejects the whole rule when a declared input does not exist.
+  // A help comment with an example call and a commented-out line are not read by the rule, so neither may
+  // be declared: the host rejects the whole rule when a declared input does not exist.
   const std::string code =
       "-- series(\"topic/field\"):size() / :at(i)\n"
       "-- local old = series(\"gone/away\")\n"
@@ -197,6 +186,14 @@ TEST(ParseSeriesRefs, NoBuiltinDeclaresAnythingButItsSource) {
   }
   const std::string blank = anomaly_core::substituteSource(anomaly_core::builtinFunctions().front().code, "ds/src");
   EXPECT_EQ(anomaly_core::parseSeriesRefs(blank), (std::vector<std::string>{"ds/src"}));
+}
+
+// A rule of fixed lines reads no series: it declares its source, so the host can tell which dataset it belongs to.
+TEST(RuleInputs, ARuleReadingNoSeriesDeclaresItsSource) {
+  const std::string lines = "createHorizontalMarker(0.5, {label=\"max\"})\n";
+  EXPECT_EQ(anomaly_core::ruleInputs(lines, "ds/src"), (std::vector<std::string>{"ds/src"}));
+  EXPECT_TRUE(anomaly_core::ruleInputs(lines, "").empty());
+  EXPECT_EQ(anomaly_core::ruleInputs("when(\"a/b\", above(1)):event()", "ds/src"), (std::vector<std::string>{"a/b"}));
 }
 
 TEST(MarkersToReport, CountsBySeverityAndStatus) {
@@ -276,10 +273,6 @@ TEST(MarkersToReport, EmptyMarkerSetPasses) {
   EXPECT_FALSE(report.failed);
   EXPECT_EQ(nlohmann::json::parse(report.json)["status"], "pass");
 }
-
-// ---------------------------------------------------------------------------
-// Builtin library — shared by the GUI dropdown and `--list-functions`
-// ---------------------------------------------------------------------------
 
 TEST(Builtins, AreWellFormedAndUniquelyNamed) {
   const std::vector<anomaly_core::NamedFunction>& builtins = anomaly_core::builtinFunctions();

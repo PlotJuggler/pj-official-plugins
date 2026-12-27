@@ -49,9 +49,29 @@ Source layout in this repository:
         src/
         datastream_ros2.ui
         package.xml
-      docker/                   ← build helpers (see "Docker" below)
+      docker/                   ← build helpers (see "Building" below)
       manifest.json             ← marketplace manifest
       CMakeLists.txt            ← proxy always; inner only with PJ_BUILD_ROS2_DISTRO=ON
+
+## Topic selection
+
+The dialog lists the discovered topics under a filter (case-insensitive, on the name).
+**Select All** (Ctrl+A) selects the topics the filter shows; **Deselect All** (Ctrl+Shift+A)
+clears every selection, also those the filter hides.
+
+Above the list, **Use the timestamp in the message (if present)** reads `header.stamp`, and
+**When an array size exceeds** a limit, an array is clamped to it (**Clamp**) or skipped (**Skip**).
+The Advanced Options tab holds the string-parsing switches.
+
+Transform topics are every discovered topic of type `tf2_msgs/msg/TFMessage`. Their rows are
+locked, and the selection never filters them out; the rule, shared with the MCAP loader and the
+other streamers, is in
+[`always_included.hpp`](../common/always_included/include/pj_always_included/always_included.hpp).
+
+To try it with a sourced ROS 2:
+
+    ros2 run tf2_ros static_transform_publisher --x 1 --frame-id map --child-frame-id base_link   # /tf_static
+    ros2 topic pub -r 10 /tf tf2_msgs/msg/TFMessage "{transforms: [{header: {frame_id: odom}, child_frame_id: base_link, transform: {rotation: {w: 1.0}}}]}"
 
 ## Optional ROS runtime at startup
 
@@ -69,9 +89,8 @@ workspace overlays. Missing payloads, unsupported distros, missing installed
 dependencies, corrupt libraries, symbol/version errors and RoboStack loader faults
 remain startup errors.
 
-The unavailable subscriber uses the existing DataSource lifecycle: capability
-probing succeeds, and an explicit Start fails at `bind()` with the setup instruction.
-No host-side diagnostic filtering or SDK ABI extension is needed.
+The unavailable subscriber is an ordinary DataSource: capability probing
+succeeds, and an explicit Start fails at `bind()` with the setup instruction.
 
 ## Building
 
@@ -90,62 +109,17 @@ The active distro is exposed to the inner as a compile definition
 API differences between distros (e.g. the rosbag2 → rclcpp typesupport
 migration).
 
-In practice you will rarely run those commands by hand — the Docker
-helpers under [`docker/`](docker/) wrap them.
+The [`docker/`](docker/) helpers wrap these commands:
 
-## Docker — the two roles
+- **Release builds** (CI and packagers): the proxy is built in a plain Ubuntu 22.04 image with no ROS, so it cannot
+  pick up `librclcpp` symbols and its glibc is old enough to run on any host; each inner is built in an
+  `ros:<distro>-ros-base` image; `--bundle` iterates every entry in `distros.env` and assembles the marketplace
+  zip. CI calls the same `run-local.sh` developers use.
+- **Smoke testing**: `./run-local.sh --distro <distro> --with-pj-app --pj4 <path>` also builds `pj_app` and
+  assembles a single-distro marketplace layout under `build_ros2_<distro>/Release/test_extensions/`, to run in a
+  ROS-aware container with real topics.
 
-This plugin's `docker/` directory exists because two very different
-audiences need a reproducible ROS 2 build environment:
-
-### Role 1 — Reproducible release builds (CI and packagers)
-
-The marketplace artifact must contain the proxy plus one inner per
-supported distro, all built reproducibly against the canonical ROS 2
-images and bundled with the layout PlotJuggler expects. The Docker
-images guarantee that:
-
-- The proxy is built in a **plain Ubuntu 22.04** image with no ROS
-  installed, so it physically cannot pick up `librclcpp` symbols and the
-  resulting binary uses an old-enough glibc to run on any host.
-- Each inner is built in an `osrf/ros:<distro>-desktop` image with that
-  distro's `rclcpp` available on `CMAKE_PREFIX_PATH`.
-- A single `--bundle` invocation iterates every entry in `distros.env`,
-  produces every inner, copies in the proxy, and assembles the
-  marketplace zip.
-
-CI on `linux-x86_64` and `linux-arm64` calls the same `run-local.sh`
-entry point that developers use locally, so the local artifact is
-bit-for-bit the one shipped from CI.
-
-### Role 2 — End-to-end smoke testing (ROS developers)
-
-Beyond producing release artifacts, the same `docker/distro/` image can
-spin up `pj_app` itself inside a ROS-aware container, with a known-good
-ROS 2 distro already sourced and the freshly-built plugin pre-installed
-in the right marketplace layout. This is what `--with-pj-app` enables.
-
-Concretely, `./run-local.sh --distro <distro> --with-pj-app --pj4 <path>`:
-
-- Extends the per-distro builder image with Qt 6.8.3 (via `aqtinstall`,
-  matching `pj4/build.sh`) plus the GL/X runtime libs Qt apps need. The
-  Qt layer is gated by an `ARG`, so the lean CI image used by Role 1 is
-  unchanged.
-- Builds the plugin against `/opt/ros/<distro>` exactly as in Role 1.
-- Builds `pj_app` from your `pj4` super-repo into `<pj4>/build/` so a
-  fresh container start does not have to recompile the host app.
-- Assembles a single-distro marketplace layout under
-  `build_ros2_<distro>/Release/test_extensions/ros2-topic-subscriber/`
-  ready to be bind-mounted as the container's PlotJuggler 4 extensions
-  directory.
-
-The intended flow for a ROS developer is then to launch the resulting
-image, source `setup.bash` for the chosen distro, and run `pj_app` with
-real ROS topics on the network — without polluting the host or worrying
-about which Qt, glibc or ROS version it has installed.
-
-End-to-end recipe and headless variants are documented in
-[`docker/README.md`](docker/README.md).
+Recipes and headless variants: [`docker/README.md`](docker/README.md).
 
 ## Testing the plugin without Docker
 
@@ -240,15 +214,25 @@ Single source of truth: [`docker/distros.env`](docker/distros.env).
 When PlotJuggler itself is installed from conda into a
 [RoboStack](https://robostack.github.io) environment, the proxy loads
 `dist/<distro>-robostack/` instead: RoboStack's `rclcpp` is a different
-build from `/opt/ros`'s. Supported: **jazzy** and **kilted**, on
-linux-x86_64 and linux-arm64 (the environments in
-[`robostack/pixi.toml`](robostack/pixi.toml)).
+build from `/opt/ros`'s. Shipped: **jazzy**, **kilted** and **lyrical**, on
+linux-x86_64 and linux-arm64. `robostack/build.sh` and CI also build
+macos-arm64 payloads (the environments in
+[`robostack/pixi.toml`](robostack/pixi.toml)), but no macOS package ships yet.
 
-These payloads carry no RPATH: their ROS libraries resolve through the
-conda-installed `plotjuggler4` executable's own (`$ORIGIN/../lib`). So they
-load only when PlotJuggler runs from the environment that holds `rclcpp`,
-which is exactly when the proxy picks them. Build one with
-`robostack/build.sh <distro>`.
+The payloads' ROS libraries resolve through the environment of the
+conda-installed `plotjuggler4` executable. Linux payloads carry no RPATH and use
+the executable's `$ORIGIN/../lib`. macOS payloads carry only
+`@executable_path/../lib`, which names the same directory. So they load only
+when PlotJuggler runs from the environment that holds `rclcpp`, which is exactly
+when the proxy picks them. Build one with `robostack/build.sh <distro>`.
 
-Windows is a follow-up — Chocolatey-based ROS 2 installs require a
-different bootstrap path and are not covered yet.
+A RoboStack package can ship the extension itself, installed at
+`<env>/lib/plotjuggler/plugins/ros2-topic-subscriber/` (with its payload under
+`dist/<distro>-robostack/`). PlotJuggler copies bundled plugins from there into the
+per-user extensions folder, which every environment on the machine shares, so the
+proxy loads the payload from the running environment's copy when it exists: a
+Humble and a Jazzy environment each get their own payload, whichever copied the
+extension first.
+
+Windows is not covered: Chocolatey-based ROS 2 installs require a
+different bootstrap path.

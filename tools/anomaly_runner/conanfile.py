@@ -18,16 +18,15 @@ class AnomalyRunnerConan(ConanFile):
     version = "0"
     settings = "os", "compiler", "build_type", "arch"
     generators = "CMakeDeps", "CMakeToolchain"
-    # The runner compiles anomaly_core, which delegates detection to the shared Luau
-    # engine pj_scripting_core (Luau/kissfft are absorbed into it, not direct deps).
-    # libcurl powers the opt-in notification sinks (webhook HTTP POST + email SMTP);
-    # gtest builds the notify unit tests.
+    # anomaly_core delegates detection to the shared Luau engine pj_scripting_core (it carries Luau and
+    # kissfft). libcurl powers the opt-in notification sinks (webhook POST + email SMTP); gtest builds the
+    # notify tests.
     requires = (
         f"plotjuggler_sdk/{_SDK_VERSION}",
         "pj_scripting_core/0.2.0",
         "nlohmann_json/3.12.0",
-        "libcurl/8.10.1",
-        "gtest/1.17.0",
+        "libcurl/8.23.0",
+        "gtest/1.18.0",
     )
     default_options = {
         "*:shared": False,

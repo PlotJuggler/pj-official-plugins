@@ -14,13 +14,13 @@ class DataLoadMf4Conan(ConanFile):
     version = "0"
     settings = "os", "compiler", "build_type", "arch"
     generators = "CMakeDeps", "CMakeToolchain"
-    # mdflib itself is vendored via CPM (no Conan recipe); it needs zlib + expat,
-    # which we provide from Conan so mdflib reuses them via find_package.
+    # mdflib is vendored via CPM (no Conan recipe); zlib + expat come from Conan so mdflib finds them via
+    # find_package.
     requires = (
         f"plotjuggler_sdk/{_SDK_VERSION}",
-        "gtest/1.17.0",
+        "gtest/1.18.0",
         "nlohmann_json/3.12.0",
-        "zlib/1.3.1",
-        "expat/2.6.4",
+        "zlib/1.3.2",
+        "expat/2.10.0",
     )
     default_options = {"*:shared": False}

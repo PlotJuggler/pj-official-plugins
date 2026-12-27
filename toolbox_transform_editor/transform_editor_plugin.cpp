@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //
-// Transform Editor toolbox plugin for PlotJuggler 4.
-// One editor for derived series and 2D/3D objects (the PJ3 "Custom Series" editor, extended): the user
-// drops series or object topics as inputs, writes a Luau or Python function, previews it and creates it.
-// A recipe over series installs a per-sample transform; one with object inputs installs an on-demand
-// recipe whose outputs a trial run infers. Both go through pj.data_processors.v1, so the plugin carries no
-// script runtime; previews are EPHEMERAL recipes the host removes with the panel. Series need SDK >= 0.28,
-// object inputs the 0.37 and 0.38 surfaces (typed requests, catalog snapshot v2).
+// Transform Editor toolbox: one editor for derived series and 2D/3D objects. The user drops series or object
+// topics as inputs, writes a Luau or Python function, previews it and creates it. A recipe over series
+// installs a per-sample transform; one with object inputs installs an on-demand recipe whose outputs a trial
+// run infers. Both go through pj.data_processors.v1, so the plugin carries no script runtime; previews are
+// EPHEMERAL recipes the host removes with the panel. Series need SDK >= 0.28, object inputs the 0.37 and 0.38
+// surfaces (typed requests, catalog snapshot v2).
 
 #include <algorithm>
 #include <cctype>
@@ -20,12 +19,14 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <pj_base/builtin/builtin_object.hpp>
+#include <pj_base/sdk/dataset_qualified_name.hpp>
 #include <pj_base/sdk/platform.hpp>
 #include <pj_base/sdk/plugin_data_api.hpp>
 #include <pj_base/sdk/service_traits.hpp>
 #include <pj_base/sdk/toolbox_plugin_base.hpp>
 #include <pj_plugins/sdk/dialog_plugin_typed.hpp>
 #include <pj_plugins/sdk/widget_data.hpp>
+#include <pj_utf8_path/utf8_path.hpp>
 #include <set>
 #include <sstream>
 #include <string>
@@ -52,10 +53,6 @@
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// Snippet
-// ---------------------------------------------------------------------------
-
 // One input a library function expects: the variable its body reads and the builtin object type
 // ("kPointCloud", ...) that variable holds.
 struct SnippetInput {
@@ -71,6 +68,7 @@ struct Snippet {
   std::string kind = "series";    // "series" (time, value, v1..) | "object" (one variable per input)
   std::vector<SnippetInput> inputs = {};
   std::string description = {};
+  bool text_output = false;  // a series function that returns labels (persisted only when set)
 };
 
 std::filesystem::path snippetLibraryPath() {
@@ -89,9 +87,13 @@ nlohmann::json snippetToJson(const Snippet& s) {
   for (const auto& input : s.inputs) {
     inputs.push_back({{"var", input.var}, {"type", input.type}});
   }
-  return {
+  nlohmann::json j = {
       {"name", s.name}, {"global_code", s.global_code}, {"function_body", s.function_body}, {"language", s.language},
       {"kind", s.kind}, {"inputs", std::move(inputs)},  {"description", s.description}};
+  if (s.text_output) {
+    j["text_output"] = true;
+  }
+  return j;
 }
 
 // Tolerant of older libraries: the kind, inputs and description default when absent or malformed.
@@ -103,6 +105,9 @@ Snippet snippetFromJson(const nlohmann::json& item) {
   s.language = jsonString(item, "language", "luau");
   s.kind = jsonString(item, "kind", "series") == "object" ? "object" : "series";
   s.description = jsonString(item, "description");
+  if (const auto text = item.find("text_output"); text != item.end() && text->is_boolean()) {
+    s.text_output = text->get<bool>();
+  }
   const auto inputs = item.find("inputs");
   if (inputs != item.end() && inputs->is_array()) {
     for (const auto& input : *inputs) {
@@ -114,10 +119,9 @@ Snippet snippetFromJson(const nlohmann::json& item) {
   return s;
 }
 
-// Write the snippet library as a JSON array to `path`, creating parent dirs.
-// Returns false if the directory can't be created or the file can't be written
-// (callers that surface Export feedback rely on this; autosave ignores it).
-// Shared by the fixed-location persistence and the user-chosen Export target.
+// Write the snippet library as a JSON array to `path`, creating parent dirs. False if the directory can't be
+// created or the file can't be written (Export feedback relies on this; autosave ignores it). Shared by the
+// fixed-location persistence and the Export target.
 bool saveSnippetsToPath(const std::vector<Snippet>& snippets, const std::filesystem::path& path) {
   try {
     std::filesystem::create_directories(path.parent_path());
@@ -251,7 +255,7 @@ return depth:to_point_cloud(camera_info, {step = step, max_depth = max_depth}))l
   };
 }
 
-// Default snippets ported from PJ3's default.snippets.xml, then the object ones.
+// Default snippets (PJ3's default.snippets.xml), then the object ones.
 std::vector<Snippet> defaultSnippets() {
   std::vector<Snippet> snippets = {
       {"backward_difference_derivative", "prevX = 0\nprevY = 0\nis_first = true",
@@ -284,11 +288,9 @@ std::vector<Snippet> defaultSnippets() {
   return snippets;
 }
 
-// Read a snippet library (JSON array) from `path`. Returns the parsed snippets
-// (possibly empty, for a "[]" library), or nullopt when the file cannot be
-// opened or does not hold a JSON array. The nullopt vs empty distinction lets
-// callers tell "no readable library" apart from "an explicitly empty one".
-// Shared by the fixed-location load and the user-chosen Import source.
+// Read a snippet library (JSON array) from `path`: the parsed snippets (empty for "[]"), or nullopt when the
+// file cannot be opened or does not hold a JSON array, so callers can tell "no readable library" from "an
+// explicitly empty one". Shared by the fixed-location load and the Import source.
 std::optional<std::vector<Snippet>> loadSnippetsFromPath(const std::filesystem::path& path) {
   std::ifstream in(path);
   if (!in) {
@@ -310,10 +312,9 @@ std::optional<std::vector<Snippet>> loadSnippetsFromPath(const std::filesystem::
   return result;
 }
 
-// The persisted library, or the built-in defaults when none can be read yet —
-// a missing, unreadable, or corrupt file all fall back to the defaults (so a
-// transient read failure never silently presents an empty library). A persisted library
-// written before the object functions existed gets the ones it lacks appended by name.
+// The persisted library, or the built-in defaults when none can be read yet (a missing, unreadable or corrupt
+// file all fall back, so a transient read failure never presents an empty library). Object functions missing
+// from a persisted library are appended by name.
 std::vector<Snippet> loadSnippetsFromDisk() {
   if (auto loaded = loadSnippetsFromPath(snippetLibraryPath())) {
     for (auto& builtin : objectDefaultSnippets()) {
@@ -435,10 +436,6 @@ std::string paramsError(const std::string& text) {
   }
   return {};
 }
-
-// ---------------------------------------------------------------------------
-// Readable summary of an on-demand evaluation report
-// ---------------------------------------------------------------------------
 
 std::string groupDigits(std::uint64_t value) {
   std::string digits = std::to_string(value);
@@ -609,12 +606,81 @@ std::string snippetInputsText(const std::vector<SnippetInput>& inputs) {
   return text;
 }
 
-// ---------------------------------------------------------------------------
-// Preview chart
-// ---------------------------------------------------------------------------
-
 // (absolute ns, value) samples of one preview curve.
 using RawSamples = std::vector<std::pair<std::int64_t, double>>;
+
+// A preview curve keeps one row in every `previewStep(rows)`, so it has about 2000 points.
+std::size_t previewStep(std::size_t rows) {
+  return rows > 2000 ? rows / 2000 : 1;
+}
+
+// A text output as a preview curve: each sample at the index of its label in order of first appearance, with the
+// labels in that order. The curve keeps one point in every previewStep; the labels come from every row, so a rare
+// one is still named.
+struct LabelStates {
+  RawSamples curve;
+  std::vector<std::string> labels;
+  bool text_column = false;  // false: the output was not a text column (a host without text outputs)
+};
+
+// The rows of a series read through read_series_arrow (children[0] the int64 timestamps, children[1] the values)
+// whose value column is text: Arrow "u", int32 offsets into the bytes. Null rows are skipped; a value column of
+// another type gives no rows. One pass over the Arrow buffers: a label is copied only the first time it appears.
+LabelStates labelStates(const ArrowSchema& schema, const ArrowArray& array) {
+  LabelStates out;
+  if (schema.n_children < 2 || array.n_children < 2 || schema.children[1] == nullptr ||
+      schema.children[1]->format == nullptr || std::string_view(schema.children[1]->format) != "u") {
+    return out;
+  }
+  out.text_column = true;
+  const ArrowArray* ts = array.children[0];
+  const ArrowArray* col = array.children[1];
+  if (ts == nullptr || col == nullptr || ts->n_buffers < 2 || col->n_buffers < 3) {
+    return out;
+  }
+  const auto* times = static_cast<const std::int64_t*>(ts->buffers[1]);
+  const auto* validity = static_cast<const std::uint8_t*>(col->buffers[0]);
+  const auto* offsets = static_cast<const std::int32_t*>(col->buffers[1]);
+  const auto* chars = static_cast<const char*>(col->buffers[2]);
+  if (times == nullptr || offsets == nullptr || col->length <= 0) {
+    return out;
+  }
+  std::map<std::string, double, std::less<>> index;
+  const std::size_t step = previewStep(static_cast<std::size_t>(col->length));
+  out.curve.reserve(static_cast<std::size_t>(col->length) / step + 1);
+  for (std::int64_t i = 0; i < col->length; ++i) {
+    const std::int64_t at = col->offset + i;
+    if (validity != nullptr && ((validity[at / 8] >> (at % 8)) & 1) == 0) {
+      continue;
+    }
+    const auto begin = offsets[at];
+    const std::string_view label =
+        chars == nullptr ? std::string_view{}
+                         : std::string_view(chars + begin, static_cast<std::size_t>(offsets[at + 1] - begin));
+    auto it = index.find(label);
+    if (it == index.end()) {
+      it = index.emplace(std::string(label), static_cast<double>(out.labels.size())).first;
+      out.labels.emplace_back(label);
+    }
+    if (static_cast<std::size_t>(i) % step == 0) {
+      out.curve.emplace_back(times[ts->offset + i], it->second);
+    }
+  }
+  return out;
+}
+
+// "gait: 0 = walking, 1 = standing": what each level of a text output's preview curve means.
+std::string labelLegend(const std::string& output, const std::vector<std::string>& labels) {
+  constexpr std::size_t kMaxNamedLabels = 8;
+  std::string text = output + ":";
+  for (std::size_t k = 0; k < labels.size() && k < kMaxNamedLabels; ++k) {
+    text += (k == 0 ? " " : ", ") + std::to_string(k) + " = " + labels[k];
+  }
+  if (labels.size() > kMaxNamedLabels) {
+    text += ", ... (" + std::to_string(labels.size()) + " labels)";
+  }
+  return text;
+}
 
 // TODO(theme): These data-series colors are a deliberate color-as-data exception to the theme palette: a
 // curve's identity is carried by its color here. Use renderer-selected colors once the chart protocol
@@ -656,10 +722,6 @@ std::vector<PJ::ChartSeries> toChartSeries(
   }
   return series;
 }
-
-// ---------------------------------------------------------------------------
-// TransformEditorDialog
-// ---------------------------------------------------------------------------
 
 class TransformEditorDialog : public PJ::DialogPluginTyped {
   using PJ::DialogPluginTyped::onValueChanged;
@@ -749,9 +811,17 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     const std::string& params_error = derived().params_error;
     wd.setFieldValid("paramsLineEdit", params_error.empty(), params_error);
     wd.setChecked("pinCurrentTimeCheck", pin_current_);
+    // Text or numbers, for a series recipe (an object recipe's outputs are inferred). The host keeps an existing
+    // series' output kind, so Modify cannot switch it.
+    wd.setVisible("textOutputCheck", !on_demand);
+    wd.setChecked("textOutputCheck", text_output_);
+    wd.setEnabled("textOutputCheck", !edit_mode_);
+    // How a series recipe with more than one input joins them. Modify can switch it: the host replays the series.
+    wd.setVisible("holdJoinCheck", !on_demand && sources_.size() > 1);
+    wd.setChecked("holdJoinCheck", hold_join_);
+    wd.setEnabled("holdJoinCheck", true);  // a view's read-only pass, after this, disables it
 
-    // Function Library sub-panel (cloned from PJ3's buttonLibraryBox dialog).
-    // One-shot open/close commands, then live population while it is open.
+    // Function Library sub-panel: one-shot open/close commands, then live population while it is open.
     if (emit_open_library_) {
       wd.requestSubPanel(kFunctionLibraryUi);
       emit_open_library_ = false;
@@ -760,8 +830,8 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
       wd.closeSubPanel();
       emit_close_library_ = false;
     }
-    // Save-current-function dialogs (PJ3 parity). Name prompt is prefilled with the
-    // current name; the overwrite warning only appears for an existing name.
+    // Save-current-function dialogs: the name prompt is prefilled with the current name; the overwrite
+    // warning only appears for an existing name.
     if (emit_save_name_dialog_) {
       wd.setText("saveFunctionName", pending_save_name_);
       wd.requestSubDialog(kSaveNameUi);
@@ -805,9 +875,8 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
       wd.setCodeContent("previewPlainText", combinedSnippetText(library_selected_))
           .setCodeLanguage("previewPlainText", "lua");
     }
-    // Import / Export library buttons: the host drives the native file choosers.
-    // Import opens an "open" dialog and Export a "save as"; both report back via
-    // onFileSelected, routed by widget name. Complements the library browser above.
+    // Import / Export library buttons: the host drives the native file choosers and reports back via
+    // onFileSelected, routed by widget name.
     wd.setFilePicker("buttonLoadFunctions", "", "Snippet library (*.json)", "Import snippet library");
     wd.setSaveFilePicker("buttonSaveFunctions", "", "Snippet library (*.json)", "Export snippet library", "json");
 
@@ -860,7 +929,9 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     // The one-line status: the result of the last trial, else why Create is disabled.
     const std::string reason = canCreateReason();
     std::string status = status_text_;
-    if (!needs_note_.empty()) {
+    if (!drop_note_.empty()) {
+      status = drop_note_;
+    } else if (!needs_note_.empty()) {
       status = needs_note_;
     } else if (status.empty() || (!reason.empty() && !validation_error_.empty())) {
       status = reason;
@@ -906,7 +977,11 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     if (!batch_validation_error_.empty()) {
       batch_term += batch_validation_error_ + "\n";
     }
-    wd.setChartPlaceholder("framePlotPreviewBatch", batch_term.empty() ? batch_script_note_ : batch_term);
+    std::string batch_placeholder = batch_term.empty() ? batch_script_note_ : batch_term;
+    if (!batch_drop_note_.empty()) {
+      batch_placeholder = batch_drop_note_ + (batch_placeholder.empty() ? "" : "\n" + batch_placeholder);
+    }
+    wd.setChartPlaceholder("framePlotPreviewBatch", batch_placeholder);
 
     // Each tab owns its Create action and validation gate. The reason a disabled Create is disabled goes
     // on the status line and, where the host shows it, on the button.
@@ -916,9 +991,8 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     // Missing affix and empty inputs gate via the disabled button, not the overlay.
     wd.setEnabled("pushButtonCreateBatch", batch_term.empty() && !batch_sources_.empty() && !batch_suffix_.empty());
     wd.setButtonText("pushButtonCreateBatch", edit_mode_ ? "Modify Time Series" : "Create New Time Series");
-    // Lock the identity while editing so a rename can't fork a new series (PJ3
-    // parity). Batch: the sources + prefix/suffix that form the name. setEnabled(false) is
-    // cosmetic for drops — see onItemsDropped.
+    // Lock the identity while editing so a rename can't fork a new series. Batch: the sources + prefix/suffix
+    // that form the name. setEnabled(false) is cosmetic for drops, see onItemsDropped.
     wd.setEnabled("tableBatchSources", !edit_mode_);
     // Each Clear tracks its own list: nothing to clear, nothing to press. Batch
     // also follows the edit lock, matching its per-row trash.
@@ -928,10 +1002,20 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     wd.setEnabled("radioButtonPrefix", !edit_mode_);
     wd.setEnabled("radioButtonSuffix", !edit_mode_);
 
+    if (view_) {
+      applyViewOnly(wd);
+    }
     return wd;
   }
 
+  bool viewOnly() const {
+    return view_.has_value();
+  }
+
   bool onTextChanged(std::string_view name, std::string_view text) override {
+    if (viewBlocks(name)) {
+      return true;
+    }
     // Live search filter in the function library box.
     if (name == "searchLineEdit") {
       library_search_ = std::string(text);
@@ -965,6 +1049,9 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   }
 
   bool onCodeChanged(std::string_view name, std::string_view text) override {
+    if (viewBlocks(name)) {
+      return true;
+    }
     if (name == "globalVarsText") {
       global_code_ = std::string(text);
       formChanged();
@@ -995,6 +1082,9 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   }
 
   bool onClicked(std::string_view name) override {
+    if (viewBlocks(name)) {
+      return true;
+    }
     if (name == "pushButtonCreate") {
       // Modify keeps the name (locked) and asks nothing; Create asks for the name first.
       if (edit_mode_) {
@@ -1030,7 +1120,7 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
       batch_dirty_ = true;
       return true;
     }
-    // Function library box (PJ3's buttonLibraryBox): open the interactive sub-panel.
+    // Function library box: open the interactive sub-panel.
     if (name == "buttonLibraryBox") {
       library_open_ = true;
       emit_open_library_ = true;
@@ -1051,9 +1141,8 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
       library_open_ = false;
       return true;
     }
-    // Save current function (PJ3 parity): prompt for a name (prefilled with the
-    // current one), then warn before overwriting an existing entry. Opens the
-    // name-prompt modal; the actual save happens on subDialogAccepted.
+    // Save current function: prompt for a name (prefilled with the current one), then warn before overwriting
+    // an existing entry. The actual save happens on subDialogAccepted.
     if (name == "buttonSaveCurrent") {
       pending_save_name_ = output_name_;
       prompt_ = Prompt::SaveName;
@@ -1096,6 +1185,9 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   }
 
   bool onItemDeleteRequested(std::string_view name, int index) override {
+    if (viewBlocks(name)) {
+      return true;
+    }
     if (name == "tableBatchSources") {
       // edit_mode_ locks the input set (see onItemsDropped). Belt-and-braces here:
       // list_deletable already hides the trash button, so this only fires if that
@@ -1140,11 +1232,15 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
         on_save_batch_();
       }
     }
-    // Rebuild immediately after an editor change. Browser builds sample an
-    // otherwise-live source at 1 Hz instead of replaying the complete Luau
-    // transform on every 20 Hz panel tick; native builds retain their existing
-    // every-tick live preview. Streaming output still advances in the host on
-    // every source commit—this cadence only rebuilds the preview snapshot.
+    // A create that succeeded closes the editor: a preview rebuilt (or a batch re-validated) now
+    // would replay the whole source again, in the same main-thread task, for a panel about to go.
+    if (action != PendingCreate::None && pending_close_) {
+      return true;
+    }
+    // Rebuild immediately after an editor change. Browser builds sample an otherwise-live source at 1 Hz
+    // instead of replaying the complete Luau transform on every 20 Hz panel tick; native builds rebuild every
+    // tick. Streaming output still advances in the host on every source commit: this cadence only rebuilds
+    // the preview snapshot.
     ++preview_refresh_ticks_;
     if (preview_dirty_ || preview_refresh_ticks_ >= kPreviewRefreshTickInterval) {
       preview_dirty_ = false;
@@ -1153,8 +1249,9 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
         on_refresh_preview_();
       }
     }
-    // Re-validate the batch function only when its fields changed (not every tick).
-    if (batch_dirty_) {
+    // Re-validate the batch function only when its fields changed (not every tick). A view has no batch function
+    // to check and reaches the host with nothing: the flag stays set for the editable form that replaces it.
+    if (batch_dirty_ && !view_) {
       batch_dirty_ = false;
       if (on_validate_batch_) {
         on_validate_batch_();
@@ -1189,6 +1286,9 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
 
   // Radio in the sources table: make `row` the series that provides `value`.
   bool onTableRadioSelected(std::string_view name, int row) override {
+    if (viewBlocks(name)) {
+      return true;
+    }
     if (name == "tableSources" && row >= 0 && row < static_cast<int>(sources_.size())) {
       primary_index_ = row;
       formChanged();
@@ -1198,6 +1298,9 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   }
 
   bool onToggled(std::string_view name, bool checked) override {
+    if (viewBlocks(name)) {
+      return true;
+    }
     if (name == "radioButtonPrefix") {
       batch_use_prefix_ = checked;
       return true;
@@ -1208,6 +1311,19 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     }
     if (name == "pinCurrentTimeCheck") {
       pin_current_ = checked;
+      return true;
+    }
+    if (name == "textOutputCheck") {
+      if (edit_mode_) {
+        return true;  // locked in Modify: the host refuses to switch a series between text and numbers
+      }
+      text_output_ = checked;
+      formChanged();
+      return true;
+    }
+    if (name == "holdJoinCheck") {
+      hold_join_ = checked;
+      formChanged();
       return true;
     }
     // Single-tab script language (Lua / Python); the preview re-runs so the host's verdict on the
@@ -1244,6 +1360,9 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   }
 
   bool onItemsDropped(std::string_view widget_name, const std::vector<std::string>& items) override {
+    if (viewBlocks(widget_name)) {
+      return true;
+    }
     if (widget_name == "tableSources") {
       for (const auto& item : items) {
         addSource(item);
@@ -1270,7 +1389,38 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     return false;
   }
 
+  // A name several data sources carry is added qualified with the one it was dragged from, which the host
+  // resolves inside that source; a bare one would read whichever source the host finds first.
+  bool onDroppedItems(std::string_view widget_name, const std::vector<DroppedItem>& items) override {
+    const bool batch = widget_name == "tableBatchSources";
+    if ((widget_name != "tableSources" && !batch) || viewBlocks(widget_name) || (batch && edit_mode_)) {
+      return DialogPluginTyped::onDroppedItems(widget_name, items);
+    }
+    std::vector<DropInput> inputs;
+    if (drop_inputs_of_) {
+      inputs = drop_inputs_of_(items);
+    } else {
+      for (const DroppedItem& item : items) {
+        inputs.push_back({item.name, {}});
+      }
+    }
+    std::vector<std::string> names;
+    std::string refusals;
+    for (DropInput& input : inputs) {
+      if (input.refusal.empty()) {
+        names.push_back(std::move(input.name));
+      } else {
+        refusals += (refusals.empty() ? "" : "\n") + input.refusal;
+      }
+    }
+    (batch ? batch_drop_note_ : drop_note_) = std::move(refusals);
+    return names.empty() || onItemsDropped(widget_name, names);
+  }
+
   bool onItemDoubleClicked(std::string_view name, int index) override {
+    if (viewBlocks(name)) {
+      return true;
+    }
     // Double-click in the library box: load the current selection (or the
     // double-clicked row if nothing is selected yet) and dismiss the box. The
     // index is into the FILTERED list shown in the table, not into snippets_.
@@ -1313,10 +1463,13 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   // dialog for one and a "save as" for the other, per the widget's action). Each
   // sets io_status_, a one-shot line the next widget_data() shows then clears.
   bool onFileSelected(std::string_view widget_name, std::string_view path) override {
+    if (viewBlocks(widget_name)) {
+      return true;
+    }
     if (widget_name == "buttonLoadFunctions") {
       // Import: merge the chosen library into the current one (additive, so the
       // user's other snippets survive) and persist so it outlives a restart.
-      if (auto loaded = loadSnippetsFromPath(std::filesystem::path(path))) {
+      if (auto loaded = loadSnippetsFromPath(PJ::utf8_path::pathFromUtf8(path))) {
         if (loaded->empty()) {
           io_status_ = "The selected file contains no functions.";
         } else {
@@ -1330,8 +1483,7 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
       return true;
     }
     if (widget_name == "buttonSaveFunctions") {
-      // Export: write the current library to the chosen file.
-      const bool ok = saveSnippetsToPath(snippets_, std::filesystem::path(path));
+      const bool ok = saveSnippetsToPath(snippets_, PJ::utf8_path::pathFromUtf8(path));
       io_status_ =
           ok ? "Exported " + std::to_string(snippets_.size()) + " function(s)." : "Could not write the selected file.";
       return true;
@@ -1342,6 +1494,9 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   void onAccepted(std::string_view /*json*/) override {}
 
   std::string saveConfig() const override {
+    if (view_) {
+      return view_->config.dump();  // reopened, it is a view again
+    }
     nlohmann::json cfg;
     cfg["output_name"] = output_name_;
     cfg["global_code"] = global_code_;
@@ -1349,13 +1504,19 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     cfg["sources"] = sources_;
     cfg["primary_index"] = primaryIndex();
     cfg["language"] = language_;  // restore the Lua/Python radio on Modify
-    cfg["mode"] = "single";       // reopen on the Single tab when modified (PJ3 parity)
+    cfg["mode"] = "single";       // reopen on the Single tab when modified
     // Back-compat mirror: an older editor reads source_series + extra_sources, so
     // expose the primary as the source and the rest as extras in order.
     cfg["source_series"] = primarySource();
     cfg["extra_sources"] = orderedExtras();
-    // The on-demand form fields ride along only for that kind, so a transform's saved state
-    // keeps exactly today's shape.
+    if (textOutput()) {
+      cfg["text_output"] = true;  // absent = numbers
+    }
+    if (holdJoin()) {
+      cfg["hold_join"] = true;  // absent = the inputs' shared timestamps only
+    }
+    // The on-demand form fields ride along only for that kind, so a transform's saved state keeps the shape
+    // older editors read.
     if (isOnDemand()) {
       cfg["kind"] = "on_demand";
       cfg["vars"] = variableNames();
@@ -1365,9 +1526,8 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     return cfg.dump();
   }
 
-  // Build the editor config for ONE batch-created series so that editing it later
-  // reopens the BATCH tab (PJ3 parity), repopulated with this series' source,
-  // prefix/suffix, global, body and language.
+  // Build the editor config for ONE batch-created series so that editing it later reopens the BATCH tab,
+  // repopulated with this series' source, prefix/suffix, global, body and language.
   static std::string makeBatchConfig(
       const std::string& name, const std::string& global, const std::string& body, const std::string& source,
       const std::string& language, const std::string& suffix, bool use_prefix) {
@@ -1388,6 +1548,13 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     if (cfg.is_discarded() || !cfg.is_object()) {
       return false;
     }
+    view_.reset();
+    // An on-demand recipe's params are the user's own, and may hold a "view" key: only a config without the
+    // editor's "__editor" state is the host's view of another owner's recipe.
+    if (const auto view = cfg.find("view"); view != cfg.end() && view->is_object() && !cfg.contains(kEditorParamsKey)) {
+      loadView(cfg);
+      return true;
+    }
     // An on-demand recipe stores the user's params object plus "__editor", the editor's own
     // state; a transform (and any older state) stores the editor state as the whole document.
     std::string user_params_text;
@@ -1398,8 +1565,8 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
       nlohmann::json state = cfg[kEditorParamsKey];
       cfg = std::move(state);
     }
-    // A batch-created series reopens the BATCH tab (PJ3 parity), repopulated with
-    // its source, prefix/suffix, global, body and language.
+    // A batch-created series reopens the BATCH tab, repopulated with its source, prefix/suffix, global, body
+    // and language.
     if (cfg.value("mode", std::string{}) == "batch") {
       batch_global_code_ = cfg.value("global_code", std::string{});
       batch_function_body_ = cfg.value("function_body", std::string{});
@@ -1421,6 +1588,8 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     function_body_ = cfg.value("function_body", std::string{});
     auto_body_.clear();
     language_ = cfg.value("language", std::string{"luau"});
+    text_output_ = cfg.value("text_output", false);
+    hold_join_ = cfg.value("hold_join", false);
     loadKindState(cfg, user_params_text);
     current_tab_ = 0;             // open on the Single tab
     pending_tab_restore_ = true;  // one-shot: push the tab to the UI
@@ -1454,12 +1623,59 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
         }
       }
     }
-    // Loading a populated config = editing an existing series → MODIFY mode: the
-    // button reads "Modify" and the name is locked so the user can't accidentally
-    // fork a new series (PJ3 parity: editExistingPlot disables nameLineEdit).
+    // Loading a populated config means editing an existing series: MODIFY mode, where the button reads
+    // "Modify" and the name is locked so the user can't accidentally fork a new series.
     edit_mode_ = !output_name_.empty();
     ++form_revision_;  // the sources, Vars, body and params were all replaced
     return true;
+  }
+
+  // The host's view of a recipe another owner made (`{"view": {owner, name, kind, language, script, inputs,
+  // outputs, params}}`, the host's contract). A Luau transform written by buildTransformScript shows its global
+  // section and function body as the editor does, and can be saved to the library as a template; any other
+  // script goes whole into the function pane, as it runs.
+  void loadView(const nlohmann::json& config) {
+    const nlohmann::json& view = config["view"];
+    loadKindState(nlohmann::json::object(), std::string{});
+    prompt_ = Prompt::None;
+    ViewState state;
+    state.owner = view.value("owner", std::string{});
+    state.kind = view.value("kind", std::string{}) == "on_demand" ? RecipeKind::kOnDemand : RecipeKind::kTransform;
+    state.config = config;
+    output_name_ = view.value("name", std::string{});
+    global_code_.clear();
+    function_body_ = view.value("script", std::string{});
+    auto_body_.clear();
+    language_ = view.value("language", std::string{}) == "python" ? "python" : "luau";
+    text_output_ = false;
+    hold_join_ = false;
+    if (language_ == "luau" && state.kind == RecipeKind::kTransform) {
+      if (auto parts = derived_recipes::parseTransformScript(function_body_)) {
+        global_code_ = std::move(parts->global_code);
+        function_body_ = std::move(parts->body);
+        text_output_ = parts->text_output;
+        hold_join_ = parts->hold_join;
+        state.is_template = true;
+      }
+    }
+    const std::string params = view.value("params", std::string{});
+    params_text_ = params == "{}" ? std::string{} : params;
+    advanced_open_ = !params_text_.empty();
+    sources_.clear();
+    if (const auto inputs = view.find("inputs"); inputs != view.end() && inputs->is_array()) {
+      for (const nlohmann::json& input : *inputs) {
+        if (input.is_string()) {
+          sources_.push_back(input.get<std::string>());
+        }
+      }
+    }
+    primary_index_ = sources_.empty() ? -1 : 0;
+    var_overrides_.assign(sources_.size(), std::string{});
+    current_tab_ = 0;
+    pending_tab_restore_ = true;
+    edit_mode_ = true;
+    view_ = std::move(state);
+    ++form_revision_;
   }
 
   void setOnSave(std::function<void()> cb) {
@@ -1467,6 +1683,14 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   }
   void setInputTypeResolver(std::function<std::string(const std::string&)> cb) {
     input_type_of_ = std::move(cb);
+  }
+  // The input name a dropped item adds, or, when `refusal` is set, why it is left out.
+  struct DropInput {
+    std::string name;
+    std::string refusal;
+  };
+  void setDropResolver(std::function<std::vector<DropInput>(const std::vector<DroppedItem>&)> cb) {
+    drop_inputs_of_ = std::move(cb);
   }
   void setOnSaveBatch(std::function<void()> cb) {
     on_save_batch_ = std::move(cb);
@@ -1485,16 +1709,16 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     return std::any_of(snippets_.begin(), snippets_.end(), [&](const Snippet& s) { return s.name == snippet_name; });
   }
 
-  // Save the current editor contents under `snippet_name` (insert or overwrite),
-  // then persist the library to disk. The name prompt + overwrite warning are
-  // handled by the caller (the save state machine), mirroring PJ3. A function that reads objects
-  // is saved as an object function with the Var and type of each object input.
+  // Save the current editor contents under `snippet_name` (insert or overwrite), then persist the library to
+  // disk. The name prompt and overwrite warning are the caller's (the save state machine). A function that
+  // reads objects is saved as an object function with the Var and type of each object input.
   Snippet currentAsSnippet(const std::string& snippet_name) const {
     Snippet sn;
     sn.name = snippet_name;
     sn.global_code = global_code_;
     sn.function_body = function_body_;
     sn.language = language_;
+    sn.text_output = textOutput();
     if (isOnDemand()) {
       sn.kind = "object";
       const std::vector<std::string> vars = variableNames();
@@ -1540,9 +1764,8 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     return out;
   }
 
-  // Render the combined code of the given library functions (globals first, then
-  // the function body) — used both for the box preview and for what Use loads.
-  // Multiple selections are concatenated in order, mirroring PJ3's combine.
+  // Render the combined code of the given library functions (globals first, then the function body), used
+  // both for the box preview and for what Use loads. Multiple selections are concatenated in order.
   std::string combinedSnippetText(const std::vector<std::string>& names) const {
     std::string globals;
     std::string body;
@@ -1584,11 +1807,10 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     return {};
   }
 
-  // Load the selected library function(s) into the Single-tab editor (combined
-  // globals + body), then re-validate. Mirrors PJ3's "Use" / double-click. For a function that
-  // reads objects, each input it declares is matched with the first input of that type not yet bound and the
-  // function's text is rewritten to read that input's Var (the Vars stay as they are); an input with no match is
-  // named on the status line.
+  // Load the selected library function(s) into the Single-tab editor (combined globals + body), then
+  // re-validate. For a function that reads objects, each input it declares is matched with the first input of
+  // that type not yet bound and the function's text is rewritten to read that input's Var (the Vars stay as
+  // they are); an input with no match is named on the status line.
   void loadSnippetsIntoEditor(const std::vector<std::string>& names) {
     if (names.empty()) {
       return;
@@ -1606,6 +1828,9 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
       // (and flips the Lua/Python radio). A multi-select combine uses the first.
       if (!language_set) {
         language_ = it->language.empty() ? "luau" : it->language;
+        if (!edit_mode_) {  // Modify keeps the series' kind: the host refuses a switch
+          text_output_ = it->kind != "object" && it->text_output;
+        }
         language_set = true;
       }
       if (!it->global_code.empty()) {
@@ -1760,6 +1985,10 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
 
   /// Why Create is disabled, or empty when it is enabled.
   std::string canCreateReason() const {
+    if (view_) {
+      return "Read-only" + (view_->owner.empty() ? std::string{} : ": created by " + view_->owner) +
+             ". It cannot be changed here.";
+    }
     if (const auto& problems = formProblems(); !problems.empty()) {
       return problems.front();
     }
@@ -1786,7 +2015,7 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   std::string createSummary() const {
     if (!isOnDemand()) {
       const std::string name = create_name_.empty() ? std::string("result") : create_name_;
-      return "series `" + name + "`; computed per sample";
+      return std::string(textOutput() ? "text series `" : "series `") + name + "`; computed per sample";
     }
     std::string text;
     for (const auto& output : inferredOutputs()) {
@@ -1844,8 +2073,7 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   void setCreateError(std::string error) {
     create_error_ = std::move(error);
   }
-  /// Ask the host to close this panel (e.g. after a successful Create — matches PJ3,
-  /// where creating the series closes the editor). Honoured on the next widget_data().
+  /// Ask the host to close this panel (e.g. after a successful Create). Honoured on the next widget_data().
   void requestClose() {
     pending_close_ = true;
   }
@@ -1882,7 +2110,6 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   bool batchUsePrefix() const {
     return batch_use_prefix_;
   }
-  // --- on-demand form ---
   RecipeKind kind() const {
     return derived().kind;
   }
@@ -2005,12 +2232,62 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   const std::string& batchLanguage() const {
     return batch_language_;
   }
+  // Whether the series recipe returns text (output = "string"); never for an object recipe.
+  bool textOutput() const {
+    return text_output_ && !isOnDemand();
+  }
+  // Whether a series recipe with more than one input declares join = "hold"; one input has nothing to join.
+  bool holdJoin() const {
+    return hold_join_ && !isOnDemand() && sources_.size() > 1;
+  }
+  bool editMode() const {
+    return edit_mode_;
+  }
   // The v1, v2, ... inputs (non-primary rows, in row order).
   std::vector<std::string> extraSources() const {
     return orderedExtras();
   }
 
  private:
+  // A view of a recipe another owner made: everything is shown, nothing edits the form or reaches the host. The
+  // handlers refuse the edits too (viewBlocks): a disabled widget still receives drops (see onItemsDropped).
+  void applyViewOnly(PJ::WidgetData& wd) const {
+    wd.setDropTarget("tableSources", false);
+    wd.setListItemsDeletable("tableSources", false);
+    for (const char* name : {"globalVarsText", "functionText", "paramsLineEdit"}) {
+      wd.setReadOnly(name, true);
+    }
+    for (const char* name :
+         {"luaButton", "pythonButton", "pinCurrentTimeCheck", "textOutputCheck", "holdJoinCheck", "buttonClearSources",
+          "buttonLibraryBox", "buttonLoadFunctions", "buttonSaveFunctions", "tab_2"}) {
+      wd.setEnabled(name, false);
+    }
+    if (!view_->is_template) {
+      wd.setVisible("holdJoinCheck", false);  // an unread script may declare either join
+    }
+    wd.setEnabled("buttonSaveCurrent", view_->is_template);
+    wd.setVisible("pushButtonCreate", false);  // disabled already: canCreateReason() is the read-only notice
+    if (!view_->is_template) {
+      wd.setText("functionTitle", "Script");  // the whole chunk, not a function body
+    }
+    wd.clearChart("framePlotPreview");
+    wd.setVisible("framePlotPreview", true);
+    wd.setVisible("frameScenePreview", false);
+    wd.setChartPlaceholder("framePlotPreview", "Read-only view: no preview");
+  }
+
+  // Events a view still takes: help, the params disclosure, closing the library panel, and the save-to-library
+  // flow when the view shows a function body (is_template). The prompts of that flow are the only ones a view
+  // opens (loadView clears a pending one), so OK there reaches nothing but SaveName / SaveOverwrite.
+  bool viewBlocks(std::string_view name) const {
+    if (!view_ || name == "pushButtonHelp" || name == "buttonAdvanced" || name == "subPanelClosed") {
+      return false;
+    }
+    return !(
+        view_->is_template &&
+        (name == "buttonSaveCurrent" || name == "subDialogAccepted" || name == "saveFunctionName"));
+  }
+
   // One edit of the form (inputs, body, globals, Var, params, language): the preview runs again, and
   // Create waits for it (the last trial no longer describes what is on screen).
   void formChanged() {
@@ -2069,7 +2346,7 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
     for (const std::string& source : sources_) {
       input_types.push_back(inputTypeOf(source));
     }
-    d.kind = deduceEngine(input_types, kind_hint_on_demand_);
+    d.kind = view_ ? view_->kind : deduceEngine(input_types, kind_hint_on_demand_);
     if (d.kind == RecipeKind::kOnDemand) {
       d.vars = onDemandVariableNames(var_overrides_);
     } else {
@@ -2297,6 +2574,8 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   // v1, v2, ... in row order.
   std::string language_ = "luau";        // single-tab script language: "luau" | "python" (radios)
   std::string batch_language_ = "luau";  // batch-tab script language (radios)
+  bool text_output_ = false;             // the Text output check: the series recipe returns labels
+  bool hold_join_ = false;               // the Hold other inputs check: v1..vN at their newest sample
   std::string output_name_;
   std::string global_code_;
   std::string function_body_ = "return value";
@@ -2322,12 +2601,23 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   std::string series_note_;
   std::string readout_;
   std::string needs_note_;        // "needs: cloud (point cloud)" after a library function found no input for a variable
+  std::string drop_note_;         // why the last drop on the inputs left items out; the next drop replaces it
+  std::string batch_drop_note_;   // the same for the batch inputs
   std::string scene_embed_kind_;  // the embedded scene view of the preview; empty = none
   std::vector<PJ::SceneTopic> scene_embed_topics_;
   bool preview_has_numbers_ = true;
   std::function<std::string(const std::string&)> input_type_of_;
+  std::function<std::vector<DropInput>(const std::vector<DroppedItem>&)> drop_inputs_of_;
   std::function<bool(const std::string&)> own_recipe_exists_;
-  bool edit_mode_ = false;                      // opened to modify an existing series (locks the name, button = Modify)
+  bool edit_mode_ = false;  // opened to modify an existing series (locks the name, button = Modify)
+  struct ViewState {
+    std::string owner;  // its owner's display name, from the host
+    RecipeKind kind = RecipeKind::kTransform;
+    // The view shows a function body (a recognised generated chunk), not a whole chunk: it can be saved to the library.
+    bool is_template = false;
+    nlohmann::json config;  // the config the view was loaded from, saved back as is
+  };
+  std::optional<ViewState> view_;               // a view of another owner's recipe (see loadView); empty in the form
   std::string validation_error_;                // host's rejection message for the current script (empty = OK)
   std::string preview_error_;                   // why the preview recipe cannot be shown (see setPreviewError)
   std::vector<std::string> scene_view_errors_;  // the host's refusals of the current scene request
@@ -2373,7 +2663,7 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   std::string library_search_;                 // current search-filter text
   std::vector<std::string> library_selected_;  // names of the rows selected in the box
 
-  // "Save current function" flow (PJ3 parity): name prompt -> overwrite warning.
+  // "Save current function" flow: name prompt, then overwrite warning.
   std::string pending_save_name_;          // name being saved (from the prompt)
   bool emit_save_name_dialog_ = false;     // one-shot: open the name prompt
   bool emit_save_confirm_dialog_ = false;  // one-shot: open the overwrite warning
@@ -2398,14 +2688,11 @@ class TransformEditorDialog : public PJ::DialogPluginTyped {
   std::vector<PJ::ChartSeries> preview_series_;
 };
 
-// ---------------------------------------------------------------------------
-// TransformEditorToolbox
-// ---------------------------------------------------------------------------
-
 class TransformEditorToolbox : public PJ::ToolboxPluginBase {
  public:
   TransformEditorToolbox() {
     dialog_.setInputTypeResolver([this](const std::string& source) { return inputTypeOf(source); });
+    dialog_.setDropResolver([this](const auto& items) { return dropInputs(items); });
     dialog_.setOwnRecipeLookup([this](const std::string& name) { return ownRecipeExists(name); });
   }
 
@@ -2513,9 +2800,10 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     // samples arrive — so a streaming source produces a streaming output that
     // survives the plugin/panel closing.
     const std::string id = output_names.front();  // host namespaces it under the plugin id
-    const std::string script =
-        derived_recipes::buildTransformScript(id, output_names.front(), global, body, num_extra, dialog_.language())
-            .script;
+    const std::string script = derived_recipes::buildTransformScript(
+                                   id, output_names.front(), global, body, num_extra, dialog_.language(),
+                                   dialog_.textOutput(), dialog_.holdJoin())
+                                   .script;
 
     std::vector<std::string_view> inputs(input_topics.begin(), input_topics.end());
     std::vector<std::string_view> outputs(output_names.begin(), output_names.end());
@@ -2536,7 +2824,7 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     if (runtimeHostBound()) {
       runtimeHost().notifyDataChanged();
     }
-    dialog_.requestClose();  // PJ3 parity: creating the series closes the editor.
+    dialog_.requestClose();  // creating the series closes the editor.
   }
 
   // True when `name` is already one of the editor's OWN recipes (installed with its state in the
@@ -2600,27 +2888,96 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     dialog_.catalogChanged();  // the input types, and so the build, may differ
   }
 
-  // Calls fn(topic, path, field) for every field of the v1 catalog snapshot, `path` being the "topic/field"
-  // name with a ROS leaf's leading '/' dropped (matching the host's joinTopicField; a naive
+  // Calls fn(topic_index, topic, path, field) for every field of the v1 catalog snapshot, `path` being the
+  // "topic/field" name with a ROS leaf's leading '/' dropped (matching the host's joinTopicField; a naive
   // `topic + "/" + field` would rebuild "topic//field"), and once per topic with a null `field` first.
   // fn returns false to stop the walk.
   template <class Fn>
   static void forEachScalarPath(const PJ::sdk::CatalogSnapshot& catalog, Fn&& fn) {
     const auto fields = catalog.fields();
-    for (const auto& t : catalog.topics()) {
+    const auto topics = catalog.topics();
+    for (uint32_t ti = 0; ti < topics.size(); ++ti) {
+      const auto& t = topics[ti];
       const std::string tname(t.name.data, t.name.size);
-      if (!fn(tname, tname, static_cast<const PJ_field_info_t*>(nullptr))) {
+      if (!fn(ti, tname, tname, static_cast<const PJ_field_info_t*>(nullptr))) {
         return;
       }
       const uint32_t end = t.first_field + t.field_count;
       for (uint32_t fi = t.first_field; fi < end && fi < fields.size(); ++fi) {
         const std::string fname(fields[fi].name.data, fields[fi].name.size);
         const std::string leaf = (!fname.empty() && fname.front() == '/') ? fname.substr(1) : fname;
-        if (!fn(tname, tname.empty() ? leaf : tname + "/" + leaf, &fields[fi])) {
+        if (!fn(ti, tname, tname.empty() ? leaf : tname + "/" + leaf, &fields[fi])) {
           return;
         }
       }
     }
+  }
+
+  // Whether a catalog topic or its "topic/field" path names `series`, as written or canonicalised (`path`).
+  static bool namesSeries(
+      const std::string& topic, const std::string& full, const std::string& series, const std::string& path) {
+    return topic == path || full == path || topic == series || full == series;
+  }
+
+  // The input name of each dropped item, or why it is left out. A name several data sources carry becomes
+  // "source:name" for the one it was dragged from, which the host resolves inside that source; a bare one
+  // would read whichever source the host finds first. The qualified name only addresses its source while
+  // no other source has the same name and none claims a longer prefix of it. One snapshot and one catalog
+  // pass serve the whole drop.
+  std::vector<TransformEditorDialog::DropInput> dropInputs(
+      const std::vector<PJ::DialogPluginTyped::DroppedItem>& items) const {
+    std::vector<TransformEditorDialog::DropInput> out;
+    out.reserve(items.size());
+    for (const auto& item : items) {
+      out.push_back({item.name, {}});
+    }
+    auto catalog = catalogHost().catalogSnapshot();
+    if (!catalog || catalog->dataSources().size() < 2) {
+      return out;
+    }
+    const auto sources = catalog->dataSources();
+    const auto topics = catalog->topics();
+    std::vector<std::string> paths;
+    paths.reserve(items.size());
+    for (const auto& item : items) {
+      paths.push_back(derived_recipes::canonicalSeriesPath(item.name));
+    }
+    // Per item, the sources carrying its name: id -> source name.
+    std::vector<std::map<uint32_t, std::string>> carriers(items.size());
+    forEachScalarPath(
+        *catalog, [&](uint32_t ti, const std::string& topic, const std::string& full, const PJ_field_info_t*) {
+          const PJ_data_source_handle_t source = topics[ti].source;
+          for (std::size_t i = 0; i < items.size(); ++i) {
+            if (!carriers[i].contains(source.id) && namesSeries(topic, full, items[i].name, paths[i])) {
+              carriers[i].emplace(source.id, derived_recipes::objectTopicDatasetName(sources, source));
+            }
+          }
+          return true;
+        });
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      const auto& item = items[i];
+      if (carriers[i].size() < 2 || derived_recipes::matchDatasetQualifier(*catalog, item.name).bare != item.name) {
+        continue;  // one carrier, or already qualified
+      }
+      const std::string ambiguous = "'" + item.name + "' is in several recordings, and ";
+      if (item.data_source_id == 0) {
+        out[i].refusal = ambiguous + "this PlotJuggler does not say which one you dragged";
+        continue;
+      }
+      const auto dragged = carriers[i].find(item.data_source_id);
+      if (dragged != carriers[i].end() && !dragged->second.empty() &&
+          std::count_if(sources.begin(), sources.end(), [&](const auto& source) {
+            return PJ::sdk::toStringView(source.name) == dragged->second;
+          }) == 1) {
+        std::string qualified = PJ::sdk::qualifiedSeriesName(dragged->second, item.name);
+        if (derived_recipes::matchDatasetQualifier(*catalog, qualified).bare == item.name) {
+          out[i].name = std::move(qualified);
+          continue;
+        }
+      }
+      out[i].refusal = ambiguous + "the name of the one you dragged does not tell it apart";
+    }
+    return out;
   }
 
   // Whether `source` names a scalar topic or `topic/field` of the host's v1 catalog snapshot.
@@ -2629,12 +2986,15 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     if (!catalog) {
       return false;
     }
-    const std::string path = derived_recipes::canonicalSeriesPath(source);
+    // A "dataset:" qualifier narrows the search to that source's topics.
+    const auto match = derived_recipes::matchDatasetQualifier(*catalog, source);
+    const std::string path = derived_recipes::canonicalSeriesPath(match.bare);
     bool found = false;
-    forEachScalarPath(*catalog, [&](const std::string& topic, const std::string& full, const PJ_field_info_t*) {
-      found = topic == path || full == path || topic == source || full == source;
-      return !found;
-    });
+    forEachScalarPath(
+        *catalog, [&](uint32_t ti, const std::string& topic, const std::string& full, const PJ_field_info_t*) {
+          found = ti >= match.topic_lo && ti < match.topic_hi && namesSeries(topic, full, match.bare, path);
+          return !found;
+        });
     return found;
   }
 
@@ -2879,9 +3239,8 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     return targets;
   }
 
-  // Batch create: apply the batch function to EVERY input series, naming each
-  // output with the prefix/suffix (mirrors the native panel's batch path). One
-  // transform per source; each output is surfaced in Custom Series via on_data_changed.
+  // Batch create: apply the batch function to EVERY input series, naming each output with the prefix/suffix.
+  // One transform per source; each output is surfaced in Custom Series via on_data_changed.
   void onSaveBatch() {
     const std::string& body = dialog_.batchFunctionBody();
     const std::string& global = dialog_.batchGlobalCode();
@@ -2916,8 +3275,8 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
           derived_recipes::buildTransformScript(name, name, global, body, 0, dialog_.batchLanguage()).script;
       std::vector<std::string_view> ins{source_display};
       std::vector<std::string_view> outs{name};
-      // Persist this series' editor state (single-tab shape) so the Edit (pencil)
-      // button can Modify it just like a single-created series — PJ3 parity.
+      // Persist this series' editor state (single-tab shape) so the Edit (pencil) button can Modify it just
+      // like a single-created series.
       const std::string editor_params = TransformEditorDialog::makeBatchConfig(
           name, global, body, source_display, dialog_.batchLanguage(), suffix, use_prefix);
       auto status = dp_view_.createTransform(
@@ -2935,7 +3294,7 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     if (runtimeHostBound()) {
       runtimeHost().notifyDataChanged();
     }
-    dialog_.requestClose();  // PJ3 parity: creating the series closes the editor.
+    dialog_.requestClose();  // creating the series closes the editor.
   }
 
   // The preview recipe of a trial that inferred its outputs: an EPHEMERAL on_demand recipe (it evaluates at
@@ -2997,8 +3356,8 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     showSeriesOrReadout(preview_recipe_outputs_, build);
   }
 
-  // The object outputs of the installed preview recipe in the scene view embedded in the editor. One view
-  // for now, of the kind collectSceneTargets picks.
+  // The object outputs of the installed preview recipe in the scene view embedded in the editor. One view, of
+  // the kind collectSceneTargets picks.
   void showEmbeddedScene(
       const PJ::sdk::DataProcessorRequest& request, const std::vector<std::string>& created,
       std::optional<PJ::sdk::DataSourceHandle> anchor) {
@@ -3230,7 +3589,7 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     const auto ts = read->timestamps();
     const double* vals = read->valuesAsFloat64();
     const size_t n = read->rowCount();
-    const size_t step = (n > 2000) ? (n / 2000) : 1;
+    const size_t step = previewStep(n);
     out.reserve(n / step + 1);
     for (size_t i = 0; i < n; i += step) {
       out.emplace_back(ts[i], vals[i]);
@@ -3238,36 +3597,59 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     return out;
   }
 
-  // Resolve several "topic/field" names (or a bare topic) against ONE catalog snapshot in a single pass,
-  // returning decimated samples per name (empty if a name did not resolve). The MIMO preview reads the
-  // source ghost + M outputs every tick; a per-name read would re-acquire the snapshot and re-scan the
-  // whole catalog M+1 times.
-  std::vector<std::vector<std::pair<int64_t, double>>> readManyRawSamples(const std::vector<std::string>& names) {
-    std::vector<std::vector<std::pair<int64_t, double>>> out(names.size());
+  // One text field as label states (see labelStates); empty when it is not text or cannot be read. The holders
+  // keep the host's buffers alive while labelStates reads them.
+  LabelStates labelStatesFromHandle(PJ::sdk::FieldHandle handle) {
+    PJ::sdk::ArrowSchemaHolder schema;
+    PJ::sdk::ArrowArrayHolder array;
+    if (!catalogHost().readSeriesArrow(handle, schema.out(), array.out())) {
+      return {};
+    }
+    return labelStates(*schema.get(), *array.get());
+  }
+
+  // Resolve several "topic/field" names (or a bare topic) against ONE catalog snapshot in a single pass
+  // (empty where a name did not resolve). The MIMO preview reads the source ghost + M outputs every tick; a
+  // per-name read would re-acquire the snapshot and re-scan the whole catalog M+1 times.
+  std::vector<std::optional<PJ::sdk::FieldHandle>> resolveFieldHandles(const std::vector<std::string>& names) {
+    std::vector<std::optional<PJ::sdk::FieldHandle>> handles(names.size());
     auto catalog = catalogHost().catalogSnapshot();
     if (!catalog) {
-      return out;
+      return handles;
     }
-    std::vector<PJ::sdk::FieldHandle> handles(names.size());
-    std::vector<bool> found(names.size(), false);
+    // A "dataset:" qualifier narrows a name to that source's topics.
+    std::vector<derived_recipes::QualifierMatch> matches;
+    matches.reserve(names.size());
+    for (const std::string& name : names) {
+      matches.push_back(derived_recipes::matchDatasetQualifier(*catalog, name));
+    }
     std::size_t remaining = names.size();
-    forEachScalarPath(*catalog, [&](const std::string& tname, const std::string& full, const PJ_field_info_t* f) {
-      if (f == nullptr) {
-        return remaining != 0;
-      }
-      for (std::size_t i = 0; i < names.size(); ++i) {
-        if (found[i] || names[i].empty() || (tname != names[i] && full != names[i])) {
-          continue;
-        }
-        handles[i] = PJ::sdk::FieldHandle{f->handle};
-        found[i] = true;
-        --remaining;
-      }
-      return remaining != 0;
-    });
+    forEachScalarPath(
+        *catalog, [&](uint32_t ti, const std::string& tname, const std::string& full, const PJ_field_info_t* f) {
+          if (f == nullptr) {
+            return remaining != 0;
+          }
+          for (std::size_t i = 0; i < names.size(); ++i) {
+            const auto& match = matches[i];
+            if (handles[i] || names[i].empty() || ti < match.topic_lo || ti >= match.topic_hi ||
+                (tname != match.bare && full != match.bare)) {
+              continue;
+            }
+            handles[i] = PJ::sdk::FieldHandle{f->handle};
+            --remaining;
+          }
+          return remaining != 0;
+        });
+    return handles;
+  }
+
+  // Decimated samples per name (see resolveFieldHandles), empty where a name did not resolve.
+  std::vector<std::vector<std::pair<int64_t, double>>> readManyRawSamples(const std::vector<std::string>& names) {
+    std::vector<std::vector<std::pair<int64_t, double>>> out(names.size());
+    const auto handles = resolveFieldHandles(names);
     for (std::size_t i = 0; i < names.size(); ++i) {
-      if (found[i]) {
-        out[i] = samplesFromHandle(handles[i]);
+      if (handles[i]) {
+        out[i] = samplesFromHandle(*handles[i]);
       }
     }
     return out;
@@ -3513,7 +3895,10 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
   }
 
   void refreshPreview() {
-    refreshOnDemandSupport();
+    refreshOnDemandSupport();  // a view shows the input types the catalog gives
+    if (dialog_.viewOnly()) {
+      return;  // the view's script is a whole recipe, not a body the preview could wrap
+    }
     // The live preview belongs to the Single Function tab only. On the Batch tab
     // tear it down so its ephemeral node can never coexist with / leak into a
     // batch Create (and to avoid needless per-tick churn).
@@ -3598,8 +3983,10 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     for (std::size_t k = 0; k < num_outputs; ++k) {
       preview_outputs.push_back(preview_id + "_" + std::to_string(k));
     }
-    const derived_recipes::BuiltScript built =
-        derived_recipes::buildTransformScript(preview_id, preview_id, global, body, num_extra, dialog_.language());
+    const bool text = dialog_.textOutput();
+    const bool hold = dialog_.holdJoin();
+    const derived_recipes::BuiltScript built = derived_recipes::buildTransformScript(
+        preview_id, preview_id, global, body, num_extra, dialog_.language(), text, hold);
     const std::string& script = built.script;
 
     // Evaluate the code FIRST via the SDK (cheap: compile + one test point, no node).
@@ -3610,7 +3997,7 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     // An unchecked script goes on: installing the preview compiles it, and its refusal is the verdict.
     const ScriptVerdict& verdict = scriptVerdict("transform", dialog_.language(), [&] {
       return derived_recipes::buildTransformScript(
-          "__validate__", "__validate__", global, body, num_extra, dialog_.language());
+          "__validate__", "__validate__", global, body, num_extra, dialog_.language(), text, hold);
     });
     const auto& invalid = verdict.error;
     dialog_.setValidationError(invalid.value_or(""));
@@ -3637,14 +4024,44 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
 
     // Read the source (ghost) and each materialised output back from the datastore,
     // and hand the host explicit points to plot. Resolve all of them in ONE catalog
-    // pass (readManyRawSamples) — a per-series read would re-scan the whole catalog
+    // pass (resolveFieldHandles) — a per-series read would re-scan the whole catalog
     // M+1 times per tick. All share a common t0 (the earliest sample across ghost +
     // outputs) so they align on the time axis.
     std::vector<std::string> read_names;
     read_names.reserve(1 + preview_outputs.size());
     read_names.push_back(source);
     read_names.insert(read_names.end(), preview_outputs.begin(), preview_outputs.end());
-    auto samples = readManyRawSamples(read_names);
+    std::vector<std::string> labels;
+    for (std::size_t k = 0; k + 1 < read_names.size(); ++k) {
+      if (k < output_names.size() && !output_names[k].empty()) {
+        labels.push_back(output_names[k]);
+      } else {
+        labels.push_back(read_names.size() > 2 ? ("result" + std::to_string(k)) : std::string("result"));
+      }
+    }
+    // A text output plots each label at its index (labelStates); the status line names the levels.
+    std::vector<RawSamples> samples(read_names.size());
+    std::string legend;
+    bool numbers_from_text = false;  // a host without text outputs runs the class as numbers
+    const auto handles = resolveFieldHandles(read_names);
+    for (std::size_t i = 0; i < handles.size(); ++i) {
+      if (!handles[i]) {
+        continue;
+      }
+      if (i == 0 || !text) {
+        samples[i] = samplesFromHandle(*handles[i]);
+        continue;
+      }
+      LabelStates states = labelStatesFromHandle(*handles[i]);
+      numbers_from_text = numbers_from_text || !states.text_column;
+      samples[i] = std::move(states.curve);
+      if (!states.labels.empty()) {
+        legend += labelLegend(labels[i - 1], states.labels) + "\n";
+      }
+    }
+    if (text) {
+      dialog_.setStatus(std::move(legend));
+    }
 
     const std::int64_t t0 = earliestTimestamp(samples);  // before the ghost is moved out
     auto ghost_raw = std::move(samples[0]);
@@ -3668,22 +4085,19 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
       // than a misleading "must return a number" (the user may have returned several).
       const std::string n = std::to_string(num_outputs);
       const std::string plural = num_outputs == 1 ? "" : "s";
-      const std::string msg = "function produced no output: it must return exactly " + n + " value" + plural +
-                              " per point (counted from its return statements)";
+      const std::string msg =
+          numbers_from_text
+              ? std::string("this PlotJuggler cannot run text outputs: update it to use Text output")
+              : "function produced no output: it must return exactly " + n + (text ? " string" : " value") + plural +
+                    " per point (counted from its return statements)" +
+                    (num_extra > 0 && !hold ? "; it runs only where all the inputs share a timestamp: check Hold "
+                                              "other inputs to run it at every sample of value"
+                                            : "") +
+                    (text || dialog_.editMode() ? "" : "; check Text output to return labels");
       dialog_.setValidationError(msg);
     }
 
-    std::vector<std::string> labels;
-    for (std::size_t k = 0; k < results.size(); ++k) {
-      if (k < output_names.size() && !output_names[k].empty()) {
-        labels.push_back(output_names[k]);
-      } else {
-        labels.push_back(results.size() > 1 ? ("result" + std::to_string(k)) : std::string("result"));
-      }
-    }
-
-    // Ghost (original): faded blue + dashed, distinct from the solid result curves
-    // — same styling as the native TransformEditorPanel. Color hex is #AARRGGBB.
+    // Ghost (original): faded blue + dashed, distinct from the solid result curves. Color hex is #AARRGGBB.
     std::vector<PJ::ChartSeries> series;
     series.push_back({source, toChartPoints(ghost_raw, t0), "#5A4488ff", /*dashed=*/true});
     // One solid curve per declared output, cycling the palette so parallel MIMO outputs stay visually
@@ -3694,11 +4108,10 @@ class TransformEditorToolbox : public PJ::ToolboxPluginBase {
     dialog_.setPreviewSeries(std::move(series));
   }
 
-  // Check the BATCH function via the SDK's checkScript — the host compiles
-  // it and runs a synthetic test point, with NO node/topic created (unlike the old
-  // throwaway-transform approach). Drives the source-list error overlay; called
-  // only when the batch fields changed, not every tick. An unchecked function is
-  // only noted: Create compiles it again and reports a refusal.
+  // Check the BATCH function via the SDK's checkScript: the host compiles it and runs a synthetic test point,
+  // with NO node/topic created. Drives the source-list error overlay; called only when the batch fields
+  // changed, not every tick. An unchecked function is only noted: Create compiles it again and reports a
+  // refusal.
   void validateBatch() {
     if (!dp_view_.valid()) {
       return;

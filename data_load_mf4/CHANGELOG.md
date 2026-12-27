@@ -3,6 +3,30 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `data_load_mf4/`.
 
+## [0.2.1] - 2026-12-08
+
+### Changed
+- Updated the bundled mdflib (commit `30c2f15`), picking up upstream bug fixes.
+
+### Fixed
+- Standard CAN frames in CANedge logs that store standard and extended frames in separate groups are decoded with the DBC. They used to be read as extended IDs, so most messages did not match.
+- A frame shorter than its DBC message decodes the signals it carries, as the candump loader does, instead of being counted as "could not be decoded".
+
+## [0.2.0] - 2026-11-26
+
+### Added
+- CAN FD frames (payloads longer than 8 bytes) are decoded with the DBC, including signals past byte 7. They used to be counted as "could not be decoded".
+
+### Fixed
+- A signed 64-bit DBC signal is read as two's complement. A negative value used to show as a huge positive one.
+- A file in a folder or with a name that has non-ASCII characters (Cyrillic, Chinese, accents) opens instead of failing with "cannot open MDF file", on Windows and on the Linux release builds.
+
+## [0.1.5] - 2026-11-09
+
+### Changed
+- Updated the bundled Expat from 2.6.4 to 2.10.0, picking up upstream bug and security fixes.
+- Updated the bundled zlib from 1.3.1 to 1.3.2, picking up upstream bug and security fixes.
+
 ## [0.1.4] - 2026-10-19
 
 ### Fixed

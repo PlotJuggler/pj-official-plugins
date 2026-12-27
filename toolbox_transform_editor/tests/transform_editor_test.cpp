@@ -6,19 +6,24 @@
 // runs a script: the recording host proves WHAT the editor asked the host to run or install.
 #include <gtest/gtest.h>
 
+#include <array>
 #include <filesystem>
+#include <memory>
 #include <pj_plugins/testing/toolbox_test_store.hpp>
 
 #include "../transform_editor_plugin.cpp"
 #include "test_support/fake_catalog_host.hpp"
 #include "test_support/fake_playback_viewport_hosts.hpp"
 #include "test_support/recording_dp_host.hpp"
+#include "test_support/scoped_env.hpp"
 
 namespace {
 
 using toolbox_testing::FakeCatalogHost;
 using toolbox_testing::FakePlaybackHost;
+using toolbox_testing::makeTempDir;
 using toolbox_testing::RecordingDpHost;
+using toolbox_testing::ScopedEnv;
 
 class TransformEditorPreviewTestPeer {
  public:
@@ -117,6 +122,12 @@ class TransformEditorPreviewTestPeer {
   static void validateBatch(TransformEditorToolbox& editor) {
     editor.validateBatch();
   }
+  // The callbacks of the dialog's tick that getDialog wires in production and bind() leaves out: the preview
+  // refresh and the batch re-validation.
+  static void wireTickCallbacks(TransformEditorToolbox& editor) {
+    editor.dialog_.setOnRefreshPreview([&editor]() { editor.refreshPreview(); });
+    editor.dialog_.setOnValidateBatch([&editor]() { editor.validateBatch(); });
+  }
   static bool pending(const TransformEditorToolbox& editor) {
     return editor.pending_preview_.has_value();
   }
@@ -203,6 +214,9 @@ class TransformEditorPreviewTestPeer {
   }
   static std::string createReason(TransformEditorToolbox& editor) {
     return editor.dialog_.canCreateReason();
+  }
+  static void bindHost(TransformEditorToolbox& editor, PJ_toolbox_host_t host) {
+    editor.test_catalog_host_ = PJ::sdk::ToolboxHostView(host);
   }
 };
 
@@ -319,10 +333,6 @@ nlohmann::json renameVar(Rig& rig, int row, const std::string& text, bool press_
 }
 
 }  // namespace
-
-// ---------------------------------------------------------------------------
-// The trial run
-// ---------------------------------------------------------------------------
 
 TEST(TransformEditorTrial, SubmitsEphemeralWithNoOutputsAndParsesTheReport) {
   Rig rig;
@@ -549,10 +559,6 @@ TEST(TransformEditorTrial, StatusReadsUnavailableWithItsReason) {
   EXPECT_EQ(parseTrialReport(kUnavailableReport).readout, "") << "an unknown-typed output is not a number output";
 }
 
-// ---------------------------------------------------------------------------
-// Create
-// ---------------------------------------------------------------------------
-
 TEST(TransformEditorCreate, ModifySendsTheInferFlagTheInferredOutputsParamsEditorStateAndInstant) {
   Rig rig;
   rig.load(onDemandConfig("my_filter", "{\"k\":2}", /*pin=*/true));
@@ -708,6 +714,35 @@ TEST(TransformEditorCreate, ASeriesRecipeStillGoesThroughCreateTransform) {
   EXPECT_EQ(rig.dp.submit_calls, 0);
 }
 
+// The tick that creates also closes the editor: it must not replay the whole source into a preview
+// nobody will see. (Native builds refresh on every tick, so without the guard this tick would.)
+TEST(TransformEditorCreate, TheCreatingTickRebuildsNoPreview) {
+  Rig rig;
+  rig.refresh();
+  rig.dialog().onItemsDropped("tableSources", {"a/x"});
+  rig.dialog().onCodeChanged("functionText", "return value*2");
+  rig.refresh();
+  int refreshes = 0;
+  rig.dialog().setOnRefreshPreview([&refreshes]() { ++refreshes; });
+  rig.createNamed("dbl");
+  EXPECT_EQ(rig.dp.last_id, "dbl");
+  EXPECT_EQ(refreshes, 0);
+}
+
+// A create the host refuses leaves the editor open, so that tick still refreshes the preview.
+TEST(TransformEditorCreate, AFailedCreateStillRefreshesThePreview) {
+  Rig rig;
+  rig.refresh();
+  rig.dialog().onItemsDropped("tableSources", {"a/x"});
+  rig.dialog().onCodeChanged("functionText", "return value*2");
+  rig.refresh();
+  int refreshes = 0;
+  rig.dialog().setOnRefreshPreview([&refreshes]() { ++refreshes; });
+  rig.dp.fail_create = true;
+  rig.createNamed("dbl");
+  EXPECT_EQ(refreshes, 1);
+}
+
 TEST(TransformEditorCreate, SeveralReturnedSeriesAreNamedNameSlashA) {
   Rig rig;
   rig.refresh();
@@ -836,10 +871,6 @@ TEST(TransformEditorCreate, PreviewTicksReuseTheResolvedBuild) {
   EXPECT_EQ(TransformEditorPreviewTestPeer::builds(rig.editor), after_first + 2);
 }
 
-// ---------------------------------------------------------------------------
-// Saved states keep loading
-// ---------------------------------------------------------------------------
-
 TEST(TransformEditorSavedState, AV10TransformStateLoadsAndKeepsItsShape) {
   Rig rig;
   rig.load(
@@ -902,10 +933,6 @@ TEST(TransformEditorSavedState, AStateSavedByThisEditorLoadsBackWithItsVars) {
   other.refresh();
   EXPECT_EQ(other.dialog().variableNames(), (std::vector<std::string>{"b_cloud", "lidar"}));
 }
-
-// ---------------------------------------------------------------------------
-// Layout and variables
-// ---------------------------------------------------------------------------
 
 TEST(TransformEditorLayout, TheRemovedWidgetsAreGone) {
   Rig rig;
@@ -972,7 +999,7 @@ TEST(TransformEditorLayout, ObjectTopicsDroppedFromTheDatasetsTreeAreTheOnlyWayT
   EXPECT_EQ(rows[0][3], "image");
   EXPECT_EQ(rows[1][3], "point cloud");
   EXPECT_EQ(rig.dialog().variableNames(), (std::vector<std::string>{"img", "a"}));
-  // The removed button is not a click target any more.
+  // The removed button is not a click target.
   EXPECT_FALSE(rig.dialog().onClicked("buttonAddObjectTopic"));
 }
 
@@ -1137,10 +1164,6 @@ TEST(TransformEditorVars, PythonRecipesRunThePythonChunk) {
   EXPECT_NE(rig.dp.submits.back().script.find("def evaluate"), std::string::npos);
   EXPECT_EQ(rig.dialog().canCreateReason(), "");
 }
-
-// ---------------------------------------------------------------------------
-// The preview of the outputs
-// ---------------------------------------------------------------------------
 
 TEST(TransformEditorPreview, ObjectOutputsPreviewInAnEphemeralRecipeShownInTheEmbeddedSceneView) {
   Rig rig;
@@ -1466,10 +1489,6 @@ TEST(TransformEditorPreview, SummaryReadsAPointCloudReport) {
       "o: unavailable (no frame)");
 }
 
-// ---------------------------------------------------------------------------
-// The Function Library
-// ---------------------------------------------------------------------------
-
 TEST(TransformEditorLibrary, TheNewFieldsRoundTripAndAnOldLibraryStillLoads) {
   const auto dir = std::filesystem::temp_directory_path() / "te_snippets_test";
   std::filesystem::create_directories(dir);
@@ -1496,7 +1515,7 @@ TEST(TransformEditorLibrary, TheNewFieldsRoundTripAndAnOldLibraryStillLoads) {
   EXPECT_EQ((*loaded)[1].kind, "series");
   EXPECT_TRUE((*loaded)[1].inputs.empty());
 
-  // A library written by v1.0.x has none of the fields; a hand-edited one may have them malformed.
+  // An older library has none of the fields; a hand-edited one may have them malformed.
   {
     std::ofstream out(path);
     out << R"([{"name":"old","global_code":"g","function_body":"return value","language":"python"},)"
@@ -1514,6 +1533,28 @@ TEST(TransformEditorLibrary, TheNewFieldsRoundTripAndAnOldLibraryStillLoads) {
   EXPECT_EQ((*old)[1].kind, "series") << "a malformed kind falls back";
   EXPECT_TRUE((*old)[1].inputs.empty());
   EXPECT_EQ((*old)[2].inputs.size(), 1u) << "only the well-formed input is kept";
+  std::filesystem::remove_all(dir);
+}
+
+// The host hands the Export target over as UTF-8; on Windows a narrow conversion reads it in the ANSI code page.
+TEST(TransformEditorLibrary, ExportWritesToAFileUnderANonAsciiPath) {
+  Rig rig;
+  Snippet twice;
+  twice.name = "twice";
+  twice.function_body = "return value*2";
+  rig.dialog().setSnippets({twice});
+
+  const auto dir = std::filesystem::temp_directory_path() /
+                   std::filesystem::path(u8"te_snippets_utf8_\u043f\u0443\u0442\u044c_\u98db\u884c");
+  std::filesystem::create_directories(dir);
+  const std::string path = PJ::utf8_path::pathToUtf8(
+      dir / std::filesystem::path(u8"\u0444\u0443\u043d\u043a\u0446\u0438\u0438_\u95a2\u6570.json"));
+
+  EXPECT_TRUE(rig.dialog().onFileSelected("buttonSaveFunctions", path));
+  const auto loaded = loadSnippetsFromPath(PJ::utf8_path::pathFromUtf8(path));
+  ASSERT_TRUE(loaded);
+  ASSERT_EQ(loaded->size(), 1u);
+  EXPECT_EQ((*loaded)[0].name, "twice");
   std::filesystem::remove_all(dir);
 }
 
@@ -1646,10 +1687,6 @@ TEST(TransformEditorLibrary, SavingAnObjectFunctionRecordsItsInputs) {
   EXPECT_EQ(saved.function_body, "return cloud:count()");
 }
 
-// ---------------------------------------------------------------------------
-// The asynchronous preview and its teardown
-// ---------------------------------------------------------------------------
-
 TEST(TransformEditorPreview, PendingYieldsThenCompletesAndReleasesOnce) {
   Host host;
   host.pending_polls = 2;
@@ -1741,7 +1778,7 @@ TEST(TransformEditorPreview, AnEditWaitsForTheDebounceAndDropsTheRunInFlight) {
 TEST(TransformEditorPreview, TheSeriesPreviewReadsExactlyTheNameTheHostReturned) {
   const std::string real = "toolbox-transform-editor/__te_obj_preview__/value";
   // The real series: topic `<owner>/<id>`, one column per output. Decoys: a topic whose column leaf is also
-  // `value`, one at the name the editor used to guess, and one with the same leaf under another topic.
+  // `value`, one at a guessed name, and one with the same leaf under another topic.
   auto build = [&](bool with_real) {
     auto store = std::make_unique<PJ::testing::ToolboxTestStore>();
     if (with_real) {
@@ -1832,10 +1869,6 @@ TEST(TransformEditorPreview, ClearingBodyOrInputClearsCompletedAndPendingReports
     EXPECT_FALSE(TransformEditorPreviewTestPeer::showsReport(editor));
   }
 }
-
-// ---------------------------------------------------------------------------
-// The preview series while the host replays it
-// ---------------------------------------------------------------------------
 
 namespace {
 
@@ -1987,10 +2020,6 @@ TEST(TransformEditorSeries, TheHostsFirstSeriesErrorIsOnTheStatusLine) {
       << statusOf(rig) << " (the chunk line is the user's line)";
 }
 
-// ---------------------------------------------------------------------------
-// A cursor before the first sample, errors that survive, errors in the user's own lines
-// ---------------------------------------------------------------------------
-
 TEST(TransformEditorTrial, ACursorBeforeTheFirstEntryRunsThereAndSaysSoInDisplaySeconds) {
   Rig rig;
   rig.playback.display_offset_ns = 1000000000000;  // display 0 s is raw 1000 s
@@ -2126,12 +2155,8 @@ TEST(TransformEditorTrial, ASeriesFunctionErrorIsRemappedToTheUsersLine) {
   EXPECT_EQ(rig.dialog().canCreateReason(), "test: line 2: unknown global 'yy'");
 }
 
-// ---------------------------------------------------------------------------
-// The preview's zoom, and renaming a Var
-// ---------------------------------------------------------------------------
-
-// The editor turns the preview's zoom on every tick, also while the banner covers the plot; with a curve
-// it sends the series and chart_auto_zoom, as before the zoom. There is no Fit button.
+// The editor turns the preview's zoom on every tick, also while the banner covers the plot; with a curve it
+// sends the series and chart_auto_zoom. There is no Fit button.
 TEST(TransformEditorChart, ThePreviewZoomsAndSendsTheSeriesWithAutoZoom) {
   {
     Rig empty;
@@ -2260,9 +2285,627 @@ TEST(TransformEditorVars, AnAbandonedRenamePromptDoesNotHijackTheCreatePrompt) {
   EXPECT_EQ(rig.dialog().variableNames(), std::vector<std::string>{"cloud"});
 }
 
-// ---------------------------------------------------------------------------
-// Floor host: no typed requests, no catalog v2
-// ---------------------------------------------------------------------------
+namespace {
+
+// FakeCatalogHost's catalog plus read_series_arrow: each field answers the rows given for it, as numbers or as text.
+// Add one field per topic, in order: FakeCatalogHost numbers the fields 1, 2, ... in topic order, and a field id
+// picks its column here. The Arrow structs a read hands out point into this host, which outlives every read.
+class SeriesCatalogHost : public FakeCatalogHost {
+ public:
+  SeriesCatalogHost& numbers(
+      const std::string& topic, const std::string& field, std::vector<std::int64_t> ts, std::vector<double> values,
+      const std::string& dataset = {}) {
+    addTopic(topic, dataset).addField(topic, field);
+    auto& c = *columns_.emplace_back(std::make_unique<Column>());
+    c.ts = std::move(ts);
+    c.numbers = std::move(values);
+    return *this;
+  }
+  SeriesCatalogHost& texts(
+      const std::string& topic, const std::string& field, std::vector<std::int64_t> ts,
+      const std::vector<std::string>& values, const std::vector<bool>& nulls = {}) {
+    addTopic(topic).addField(topic, field, PJ_PRIMITIVE_TYPE_STRING);
+    auto& c = *columns_.emplace_back(std::make_unique<Column>());
+    c.ts = std::move(ts);
+    c.text = true;
+    c.offsets.push_back(0);
+    for (const std::string& value : values) {
+      c.chars += value;
+      c.offsets.push_back(static_cast<std::int32_t>(c.chars.size()));
+    }
+    if (!nulls.empty()) {
+      c.validity.assign((values.size() + 7) / 8, 0);
+      for (std::size_t i = 0; i < values.size(); ++i) {
+        if (i >= nulls.size() || !nulls[i]) {
+          c.validity[i / 8] |= static_cast<std::uint8_t>(1u << (i % 8));
+        }
+      }
+    }
+    return *this;
+  }
+  PJ_toolbox_host_t makeHost() {
+    const PJ_toolbox_host_t host = FakeCatalogHost::makeHost();
+    vtable_ = *host.vtable;
+    vtable_.read_series_arrow = &tRead;
+    return PJ_toolbox_host_t{host.ctx, &vtable_};
+  }
+
+ private:
+  struct Column {
+    std::vector<std::int64_t> ts;
+    std::vector<double> numbers;
+    bool text = false;
+    std::vector<std::int32_t> offsets;
+    std::string chars;
+    std::vector<std::uint8_t> validity;  // empty: every row valid
+    ArrowSchema ts_schema{};
+    ArrowSchema value_schema{};
+    std::array<ArrowSchema*, 2> schema_children{};
+    ArrowArray ts_array{};
+    ArrowArray value_array{};
+    std::array<ArrowArray*, 2> array_children{};
+    std::array<const void*, 2> ts_buffers{};
+    std::array<const void*, 3> value_buffers{};
+    std::array<const void*, 1> struct_buffers{};
+  };
+
+  static void noRelease(ArrowSchema* schema) {
+    schema->release = nullptr;
+  }
+  static void noRelease(ArrowArray* array) {
+    array->release = nullptr;
+  }
+
+  static bool tRead(
+      void* ctx, PJ_field_handle_t field, ArrowSchema* out_schema, ArrowArray* out_array, PJ_error_t*) noexcept {
+    auto* self = static_cast<SeriesCatalogHost*>(static_cast<FakeCatalogHost*>(ctx));
+    if (field.id == 0 || field.id > self->columns_.size()) {
+      return false;
+    }
+    Column& c = *self->columns_[field.id - 1];
+    const auto rows = static_cast<std::int64_t>(c.ts.size());
+    c.ts_schema = ArrowSchema{};
+    c.ts_schema.format = "l";
+    c.ts_schema.release = &noRelease;
+    c.value_schema = ArrowSchema{};
+    c.value_schema.format = c.text ? "u" : "g";
+    c.value_schema.release = &noRelease;
+    c.schema_children = {&c.ts_schema, &c.value_schema};
+    *out_schema = ArrowSchema{};
+    out_schema->format = "+s";
+    out_schema->n_children = 2;
+    out_schema->children = c.schema_children.data();
+    out_schema->release = &noRelease;
+
+    c.ts_buffers = {nullptr, c.ts.data()};
+    c.ts_array = ArrowArray{};
+    c.ts_array.length = rows;
+    c.ts_array.n_buffers = 2;
+    c.ts_array.buffers = c.ts_buffers.data();
+    c.ts_array.release = &noRelease;
+    c.value_buffers = {
+        c.validity.empty() ? nullptr : c.validity.data(),
+        c.text ? static_cast<const void*>(c.offsets.data()) : c.numbers.data(), c.chars.data()};
+    c.value_array = ArrowArray{};
+    c.value_array.length = rows;
+    c.value_array.n_buffers = c.text ? 3 : 2;
+    c.value_array.buffers = c.value_buffers.data();
+    c.value_array.release = &noRelease;
+    c.array_children = {&c.ts_array, &c.value_array};
+    *out_array = ArrowArray{};
+    out_array->length = rows;
+    out_array->n_buffers = 1;
+    out_array->buffers = c.struct_buffers.data();
+    out_array->n_children = 2;
+    out_array->children = c.array_children.data();
+    out_array->release = &noRelease;
+    return true;
+  }
+
+  std::vector<std::unique_ptr<Column>> columns_;
+  PJ_toolbox_host_vtable_t vtable_{};
+};
+
+// A series recipe on `a/x` whose body returns labels.
+void labelRecipe(Rig& rig) {
+  rig.refresh();
+  rig.dialog().onItemsDropped("tableSources", {"a/x"});
+  rig.dialog().onCodeChanged("functionText", "return value > 0 and \"walking\" or \"standing\"");
+}
+
+}  // namespace
+
+TEST(TransformEditorTextOutput, TheCheckboxDeclaresAStringOutputInThePreviewAndTheCreatedTransform) {
+  Rig rig;
+  labelRecipe(rig);
+  auto widgets = rig.widgets();
+  EXPECT_TRUE(widgets["textOutputCheck"]["visible"].get<bool>());
+  EXPECT_FALSE(widgets["textOutputCheck"]["checked"].get<bool>()) << "numbers unless asked";
+  rig.refresh();
+  EXPECT_NE(rig.dp.last_script.find("output = \"double\""), std::string::npos) << rig.dp.last_script;
+
+  EXPECT_TRUE(rig.dialog().onToggled("textOutputCheck", true));
+  rig.refresh();
+  EXPECT_NE(rig.dp.last_script.find("output = \"string\""), std::string::npos) << "the preview runs it as text";
+  EXPECT_NE(rig.dp.last_validate_script.find("output = \"string\""), std::string::npos) << "and checks it as text";
+  EXPECT_TRUE(rig.widgets()["textOutputCheck"]["checked"].get<bool>());
+
+  rig.dialog().onClicked("pushButtonCreate");
+  EXPECT_EQ(rig.widgets()["createRecipeSummary"]["label"], "text series `result`; computed per sample");
+  rig.createNamed("gait");
+  ASSERT_EQ(rig.dp.created.size(), 1u);
+  EXPECT_EQ(rig.dp.created[0].kind, "transform");
+  EXPECT_NE(rig.dp.created[0].script.find("output = \"string\""), std::string::npos) << rig.dp.created[0].script;
+  EXPECT_EQ(nlohmann::json::parse(rig.dialog().saveConfig()).value("text_output", false), true);
+}
+
+TEST(TransformEditorTextOutput, AReopenedSeriesKeepsItsOutputTypeAndCannotSwitchIt) {
+  Rig rig;
+  rig.load(R"({"output_name":"gait","function_body":"return \"walking\"","sources":["a/x"],"text_output":true})");
+  auto widgets = rig.widgets();
+  EXPECT_TRUE(widgets["textOutputCheck"]["checked"].get<bool>());
+  EXPECT_FALSE(widgets["textOutputCheck"]["enabled"].get<bool>()) << "the host refuses an edit that switches it";
+  TransformEditorPreviewTestPeer::save(rig.editor);
+  ASSERT_EQ(rig.dp.created.size(), 1u);
+  EXPECT_NE(rig.dp.created[0].script.find("output = \"string\""), std::string::npos);
+
+  Rig numbers;
+  numbers.load(R"({"output_name":"dbl","function_body":"return value*2","sources":["a/x"]})");
+  EXPECT_FALSE(numbers.widgets()["textOutputCheck"]["checked"].get<bool>()) << "absent = numbers";
+  EXPECT_FALSE(nlohmann::json::parse(numbers.dialog().saveConfig()).contains("text_output")) << "the shape is kept";
+  TransformEditorPreviewTestPeer::save(numbers.editor);
+  ASSERT_EQ(numbers.dp.created.size(), 1u);
+  EXPECT_NE(numbers.dp.created[0].script.find("output = \"double\""), std::string::npos);
+}
+
+TEST(TransformEditorTextOutput, ObjectRecipesInferTheirOutputsAndOfferNoTextChoice) {
+  Rig rig;
+  rig.dialog().onToggled("textOutputCheck", true);
+  rig.newObjectRecipe();
+  EXPECT_FALSE(rig.widgets()["textOutputCheck"]["visible"].get<bool>());
+  EXPECT_FALSE(nlohmann::json::parse(rig.dialog().saveConfig()).contains("text_output"));
+}
+
+TEST(TransformEditorTextOutput, ThePreviewPlotsTheLabelsAsStatesAndNamesThemOnTheStatusLine) {
+  Rig rig;
+  SeriesCatalogHost host;
+  host.numbers("a", "x", {0, 1000000000, 2000000000, 3000000000}, {1.0, -1.0, -2.0, 3.0})
+      .texts(
+          "__te_preview___0", "value", {0, 1000000000, 2000000000, 3000000000},
+          {"walking", "standing", "standing", "walking"});
+  TransformEditorPreviewTestPeer::bindHost(rig.editor, host.makeHost());
+  labelRecipe(rig);
+  rig.dialog().onToggled("textOutputCheck", true);
+  rig.refresh();
+
+  const auto widgets = rig.widgets();
+  EXPECT_EQ(widgets["framePlotPreview"]["chart_placeholder"], "") << "a text result is a result, not a missing one";
+  const auto series = widgets["framePlotPreview"]["chart_series"];
+  ASSERT_EQ(series.size(), 2u) << series.dump();
+  std::vector<double> states;
+  for (const auto& point : series[1]["points"]) {
+    states.push_back(point[1].get<double>());
+  }
+  EXPECT_EQ(states, (std::vector<double>{0, 1, 1, 0})) << "each label is its index in order of appearance";
+  const std::string status = statusOf(rig);
+  EXPECT_NE(status.find("0 = walking"), std::string::npos) << status;
+  EXPECT_NE(status.find("1 = standing"), std::string::npos) << status;
+}
+
+TEST(TransformEditorTextOutput, ThePreviewSkipsANullLabel) {
+  Rig rig;
+  SeriesCatalogHost host;
+  host.numbers("a", "x", {0, 1000000000, 2000000000}, {1.0, 0.0, -1.0})
+      .texts(
+          "__te_preview___0", "value", {0, 1000000000, 2000000000}, {"walking", "", "standing"}, {false, true, false});
+  TransformEditorPreviewTestPeer::bindHost(rig.editor, host.makeHost());
+  labelRecipe(rig);
+  rig.dialog().onToggled("textOutputCheck", true);
+  rig.refresh();
+
+  const auto series = rig.widgets()["framePlotPreview"]["chart_series"];
+  ASSERT_EQ(series.size(), 2u) << series.dump();
+  std::vector<double> states;
+  for (const auto& point : series[1]["points"]) {
+    states.push_back(point[1].get<double>());
+  }
+  EXPECT_EQ(states, (std::vector<double>{0, 1})) << "a null row is no label and no point";
+  const std::string status = statusOf(rig);
+  EXPECT_NE(status.find("1 = standing"), std::string::npos) << status;
+  EXPECT_EQ(status.find("= ,"), std::string::npos) << "the null is not an empty label: " << status;
+}
+
+TEST(TransformEditorTextOutput, NoOutputFromATextFunctionSaysItMustReturnStrings) {
+  Rig rig;
+  SeriesCatalogHost host;
+  host.numbers("a", "x", {0, 1000000000}, {1.0, -1.0});
+  TransformEditorPreviewTestPeer::bindHost(rig.editor, host.makeHost());
+  labelRecipe(rig);
+  rig.dialog().onToggled("textOutputCheck", true);
+  rig.refresh();
+  const std::string placeholder = rig.widgets()["framePlotPreview"]["chart_placeholder"];
+  EXPECT_NE(placeholder.find("1 string per point"), std::string::npos) << placeholder;
+
+  rig.dialog().onToggled("textOutputCheck", false);
+  rig.refresh();
+  const std::string numbers = rig.widgets()["framePlotPreview"]["chart_placeholder"];
+  EXPECT_NE(numbers.find("Text output"), std::string::npos) << "a label needs the text choice: " << numbers;
+}
+
+TEST(TransformEditorTextOutput, AHostWithoutTextOutputsIsNamedNotTheFunction) {
+  Rig rig;
+  SeriesCatalogHost host;
+  // A PlotJuggler without text outputs runs the class as numbers: the output is a number column with no rows.
+  host.numbers("a", "x", {0, 1000000000}, {1.0, -1.0}).numbers("__te_preview___0", "value", {}, {});
+  TransformEditorPreviewTestPeer::bindHost(rig.editor, host.makeHost());
+  labelRecipe(rig);
+  rig.dialog().onToggled("textOutputCheck", true);
+  rig.refresh();
+  const std::string placeholder = rig.widgets()["framePlotPreview"]["chart_placeholder"];
+  EXPECT_NE(placeholder.find("cannot run text outputs"), std::string::npos) << placeholder;
+}
+
+TEST(TransformEditorTextOutput, ModifyNeitherSwitchesTheKindNorSuggestsIt) {
+  Rig rig;
+  SeriesCatalogHost host;
+  host.numbers("a", "x", {0, 1000000000}, {1.0, -1.0});
+  TransformEditorPreviewTestPeer::bindHost(rig.editor, host.makeHost());
+  rig.load(R"({"output_name":"dbl","function_body":"return valu","sources":["a/x"]})");
+  rig.refresh();
+  const std::string placeholder = rig.widgets()["framePlotPreview"]["chart_placeholder"];
+  EXPECT_NE(placeholder.find("produced no output"), std::string::npos) << placeholder;
+  EXPECT_EQ(placeholder.find("Text output"), std::string::npos) << "the check is locked in Modify: " << placeholder;
+
+  Rig text;
+  text.load(R"({"output_name":"gait","function_body":"return \"walking\"","sources":["a/x"],"text_output":true})");
+  EXPECT_TRUE(text.dialog().onToggled("textOutputCheck", false));
+  EXPECT_TRUE(text.widgets()["textOutputCheck"]["checked"].get<bool>()) << "a toggle that reaches a locked check";
+  TransformEditorPreviewTestPeer::save(text.editor);
+  ASSERT_EQ(text.dp.created.size(), 1u);
+  EXPECT_NE(text.dp.created[0].script.find("output = \"string\""), std::string::npos);
+}
+
+TEST(TransformEditorTextOutput, ALibraryFunctionKeepsItsTextOutput) {
+  const auto dir = std::filesystem::temp_directory_path() / "te_snippets_text_test";
+  std::filesystem::create_directories(dir);
+  const auto path = dir / "snippets.json";
+  Snippet labels;
+  labels.name = "gait";
+  labels.function_body = "return \"walking\"";
+  labels.text_output = true;
+  Snippet numbers;
+  numbers.name = "twice";
+  numbers.function_body = "return value*2";
+  ASSERT_TRUE(saveSnippetsToPath({labels, numbers}, path));
+  const auto loaded = loadSnippetsFromPath(path);
+  ASSERT_TRUE(loaded);
+  ASSERT_EQ(loaded->size(), 2u);
+  EXPECT_TRUE((*loaded)[0].text_output);
+  EXPECT_FALSE((*loaded)[1].text_output);
+  std::filesystem::remove_all(dir);
+
+  Rig rig;
+  rig.dialog().setSnippets(*loaded);
+  rig.dialog().loadSnippetsIntoEditor({"gait"});
+  EXPECT_TRUE(rig.widgets()["textOutputCheck"]["checked"].get<bool>());
+  EXPECT_TRUE(rig.dialog().currentAsSnippet("again").text_output) << "saved back, it stays a text function";
+  rig.dialog().loadSnippetsIntoEditor({"twice"});
+  EXPECT_FALSE(rig.widgets()["textOutputCheck"]["checked"].get<bool>());
+}
+
+namespace {
+
+// A script the generator did not write: the view shows it whole and does not offer to save it.
+constexpr const char* kUnrecognisedScript = "-- pj-script: luau\nreturn agent_class\n";
+
+std::string generatedScript() {
+  return derived_recipes::buildTransformScript("speed", "speed", "local k = 2", "return value * k + v1", 1).script;
+}
+
+std::string viewConfig(
+    const std::string& kind, const std::string& language, const std::string& params,
+    const std::string& script = kUnrecognisedScript,
+    const nlohmann::json& inputs = nlohmann::json::array({"/odom/x", "/odom/y"})) {
+  return nlohmann::json{{"view",
+                         {{"owner", "AI agent (agent-claude-code)"},
+                          {"name", "speed"},
+                          {"kind", kind},
+                          {"language", language},
+                          {"script", script},
+                          {"inputs", inputs},
+                          {"outputs", {"speed"}},
+                          {"params", params}}}}
+      .dump();
+}
+
+}  // namespace
+
+TEST(TransformEditorView, ShowsTheScriptAndInputsReadOnlyWithTheOwner) {
+  Rig rig;
+  rig.load(viewConfig("transform", "luau", "{}"));
+  rig.refresh();
+  const auto widgets = rig.widgets();
+  EXPECT_EQ(widgets["functionText"]["code_content"], "-- pj-script: luau\nreturn agent_class\n");
+  EXPECT_EQ(widgets["functionText"]["read_only"], true);
+  EXPECT_EQ(widgets["globalVarsText"]["read_only"], true);
+  EXPECT_EQ(widgets["paramsLineEdit"]["read_only"], true);
+  ASSERT_EQ(widgets["tableSources"]["rows"].size(), 2u);
+  EXPECT_EQ(widgets["tableSources"]["rows"][0][1], "/odom/x");
+  EXPECT_EQ(widgets["tableSources"]["rows"][1][1], "/odom/y");
+  EXPECT_EQ(widgets["tableSources"]["list_deletable"], false);
+  EXPECT_EQ(widgets["tableSources"]["drop_target"], false);
+  EXPECT_EQ(widgets["pushButtonCreate"]["visible"], false);
+  EXPECT_EQ(widgets["pushButtonCreate"]["enabled"], false);
+  for (const char* name :
+       {"luaButton", "pythonButton", "pinCurrentTimeCheck", "buttonClearSources", "buttonLibraryBox",
+        "buttonSaveCurrent", "buttonLoadFunctions", "buttonSaveFunctions", "tab_2"}) {
+    EXPECT_EQ(widgets[name]["enabled"], false) << name;
+  }
+  const std::string status = widgets["statusLabel"]["label"];
+  EXPECT_NE(status.find("Read-only"), std::string::npos) << status;
+  EXPECT_NE(status.find("AI agent (agent-claude-code)"), std::string::npos) << status;
+  EXPECT_EQ(rig.dp.create_calls, 0) << "a view runs no preview";
+  EXPECT_EQ(rig.dp.submit_calls, 0);
+  EXPECT_EQ(rig.dp.validate_calls, 0) << "and checks no script";
+}
+
+TEST(TransformEditorView, ATickReachesNeitherTheHostNorACreate) {
+  for (const char* kind : {"transform", "on_demand"}) {
+    Rig rig;
+    TransformEditorPreviewTestPeer::wireTickCallbacks(rig.editor);
+    rig.load(viewConfig(kind, "luau", "{}", generatedScript()));
+    TransformEditorPreviewTestPeer::deliver(rig.editor);
+    TransformEditorPreviewTestPeer::deliver(rig.editor);
+    EXPECT_EQ(rig.dp.validate_calls, 0) << kind << ": the batch function is not the view's, nothing to check";
+    EXPECT_EQ(rig.dp.create_calls, 0) << kind;
+    EXPECT_EQ(rig.dp.submit_calls, 0) << kind;
+    EXPECT_EQ(rig.dp.persistent_creates, 0) << kind;
+  }
+}
+
+TEST(TransformEditorView, TheBatchFunctionIsStillCheckedOnceAnEditableFormReplacesTheView) {
+  Rig rig;
+  TransformEditorPreviewTestPeer::wireTickCallbacks(rig.editor);
+  rig.load(viewConfig("transform", "luau", "{}", generatedScript()));
+  TransformEditorPreviewTestPeer::deliver(rig.editor);
+  ASSERT_EQ(rig.dp.validate_calls, 0);
+  rig.load(onDemandConfig("f"));
+  TransformEditorPreviewTestPeer::deliver(rig.editor);
+  EXPECT_GT(rig.dp.validate_calls, 0) << "the view left the batch tab unchecked, not checked";
+}
+
+TEST(TransformEditorView, AnOnDemandViewShowsTheTypesOfItsInputsFromTheCatalog) {
+  Rig rig;
+  rig.load(viewConfig("on_demand", "luau", "{}", kUnrecognisedScript, nlohmann::json::array({"/cloud", "/odom/x"})));
+  rig.refresh();
+  const auto rows = rig.widgets()["tableSources"]["rows"];
+  ASSERT_EQ(rows.size(), 2u);
+  EXPECT_EQ(rows[0][3], "point cloud");
+  EXPECT_EQ(rows[1][3], "number");
+  EXPECT_EQ(rig.dp.create_calls, 0);
+  EXPECT_EQ(rig.dp.submit_calls, 0);
+  EXPECT_EQ(rig.dp.validate_calls, 0);
+}
+
+TEST(TransformEditorView, TheCreateReasonIsTheReadOnlyNoticeAndCreateReachesNothing) {
+  Rig rig;
+  rig.load(viewConfig("transform", "luau", "{}"));
+  rig.refresh();
+  EXPECT_EQ(
+      rig.dialog().canCreateReason(), "Read-only: created by AI agent (agent-claude-code). It cannot be changed here.");
+  TransformEditorPreviewTestPeer::saveAsIs(rig.editor);
+  EXPECT_EQ(rig.dp.create_calls, 0);
+  EXPECT_EQ(rig.dp.persistent_creates, 0);
+  EXPECT_EQ(rig.dp.submit_calls, 0);
+  EXPECT_EQ(rig.dp.create_v2_calls, 0);
+
+  // A view without an owner names none.
+  auto view = nlohmann::json::parse(viewConfig("transform", "luau", "{}"));
+  view["view"].erase("owner");
+  rig.load(view.dump());
+  EXPECT_EQ(rig.dialog().canCreateReason(), "Read-only. It cannot be changed here.");
+  EXPECT_EQ(TransformEditorPreviewTestPeer::status(rig.editor), "Read-only. It cannot be changed here.");
+}
+
+TEST(TransformEditorView, AnOwnOnDemandRecipeWhoseParamsHaveAViewKeyIsNotAView) {
+  Rig rig;
+  rig.load(
+      R"({"view":{"zoom":2},"__editor":{"output_name":"r","kind":"on_demand","sources":["/cloud"],)"
+      R"("function_body":"return {}"}})");
+  EXPECT_FALSE(rig.dialog().viewOnly());
+  EXPECT_EQ(rig.dialog().outputName(), "r");
+  const auto widgets = rig.widgets();
+  EXPECT_NE(widgets["functionText"]["read_only"], true);
+  EXPECT_NE(widgets["pushButtonCreate"]["visible"], false);
+  EXPECT_EQ(widgets["tableSources"]["rows"].size(), 1u);
+  // The user's params stay the user's.
+  EXPECT_EQ(widgets["paramsLineEdit"]["text"], R"({"view":{"zoom":2}})");
+}
+
+namespace {
+
+// Points PJ::sdk::userDataDir() (where the function library is written) into a fresh temp dir for the scope, so a
+// test that saves to the library never touches the developer's own.
+class ScopedUserDataDir {
+ public:
+  ScopedUserDataDir() = default;
+  ~ScopedUserDataDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+  }
+  ScopedUserDataDir(const ScopedUserDataDir&) = delete;
+  ScopedUserDataDir& operator=(const ScopedUserDataDir&) = delete;
+
+  const std::filesystem::path& dir() const {
+    return dir_;
+  }
+
+ private:
+  std::filesystem::path dir_ = makeTempDir("te_user_data_");
+  ScopedEnv xdg_data_home_{"XDG_DATA_HOME", dir_};
+  ScopedEnv home_{"HOME", dir_};
+  ScopedEnv local_app_data_{"LOCALAPPDATA", dir_};
+};
+
+}  // namespace
+
+TEST(TransformEditorView, ARecognisedFormulaShowsItsGlobalsAndBodySplitAndCanBeSaved) {
+  Rig rig;
+  rig.load(viewConfig("transform", "luau", "{}", generatedScript()));
+  rig.refresh();
+  const auto widgets = rig.widgets();
+  EXPECT_EQ(widgets["globalVarsText"]["code_content"], "local k = 2");
+  EXPECT_EQ(widgets["functionText"]["code_content"], "return value * k + v1");
+  EXPECT_EQ(widgets["functionText"]["read_only"], true);
+  EXPECT_EQ(widgets["globalVarsText"]["read_only"], true);
+  EXPECT_EQ(widgets["buttonSaveCurrent"]["enabled"], true);
+  for (const char* name : {"luaButton", "pythonButton", "buttonLibraryBox", "buttonLoadFunctions", "tab_2"}) {
+    EXPECT_EQ(widgets[name]["enabled"], false) << name;
+  }
+  EXPECT_EQ(widgets["pushButtonCreate"]["visible"], false);
+  EXPECT_EQ(rig.dp.validate_calls, 0);
+}
+
+TEST(TransformEditorView, ATextFormulaShowsTextOutputLockedOnAndSavesItToTheLibrary) {
+  const ScopedUserDataDir user_data;
+  Rig rig;
+  rig.dialog().setSnippets({});
+  rig.load(viewConfig(
+      "transform", "luau", "{}",
+      derived_recipes::buildTransformScript("gait", "gait", "", "return \"walking\"", 0, "luau", true).script));
+  rig.refresh();
+  auto widgets = rig.widgets();
+  EXPECT_TRUE(widgets["textOutputCheck"]["checked"].get<bool>());
+  EXPECT_FALSE(widgets["textOutputCheck"]["enabled"].get<bool>());
+  rig.dialog().onToggled("textOutputCheck", false);
+  EXPECT_TRUE(rig.widgets()["textOutputCheck"]["checked"].get<bool>()) << "a view takes no toggle";
+  EXPECT_EQ(rig.dialog().currentAsSnippet("gait_template").text_output, true);
+
+  rig.load(viewConfig("transform", "luau", "{}", generatedScript()));
+  rig.refresh();
+  EXPECT_FALSE(rig.widgets()["textOutputCheck"]["checked"].get<bool>()) << "a number formula after a text one";
+  EXPECT_EQ(rig.dp.validate_calls, 0);
+}
+
+TEST(TransformEditorView, AnUnrecognisedScriptCannotBeSaved) {
+  Rig rig;
+  rig.load(viewConfig("transform", "luau", "{}"));
+  rig.refresh();
+  EXPECT_EQ(rig.widgets()["buttonSaveCurrent"]["enabled"], false);
+  rig.dialog().onClicked("buttonSaveCurrent");
+  EXPECT_FALSE(rig.widgets().contains("__request_sub_dialog")) << "no name prompt";
+  EXPECT_EQ(rig.dp.validate_calls, 0);
+}
+
+TEST(TransformEditorView, SavingAViewToTheLibraryAddsTheTemplateAndCreatesNothing) {
+  const ScopedUserDataDir user_data;
+  ASSERT_EQ(snippetLibraryPath().string().rfind(user_data.dir().string(), 0), 0u)
+      << "the library path was not redirected";
+  Rig rig;
+  rig.dialog().setSnippets({});
+  rig.load(viewConfig("transform", "luau", "{}", generatedScript()));
+  rig.refresh();
+
+  rig.dialog().onClicked("buttonSaveCurrent");
+  auto widgets = rig.widgets();
+  ASSERT_TRUE(widgets.contains("__request_sub_dialog")) << "the name prompt";
+  EXPECT_EQ(widgets["saveFunctionName"]["text"], "speed") << "the prompt starts with the series name";
+  rig.dialog().onTextChanged("saveFunctionName", "speed_template");
+  rig.dialog().onClicked("subDialogAccepted");
+
+  ASSERT_TRUE(rig.dialog().snippetExists("speed_template"));
+  const Snippet saved = rig.dialog().currentAsSnippet("speed_template");
+  EXPECT_EQ(saved.kind, "series");
+  EXPECT_EQ(saved.global_code, "local k = 2");
+  EXPECT_EQ(saved.function_body, "return value * k + v1");
+  EXPECT_EQ(saved.language, "luau");
+  const auto on_disk = loadSnippetsFromPath(snippetLibraryPath());
+  ASSERT_TRUE(on_disk.has_value());
+  ASSERT_EQ(on_disk->size(), 1u);
+  EXPECT_EQ((*on_disk)[0].name, "speed_template");
+  EXPECT_EQ((*on_disk)[0].function_body, "return value * k + v1");
+
+  // The same name again asks before it overwrites, and the view is still a view. The library holds another body
+  // under that name by now: only a rewrite puts the view's back.
+  Snippet stale = saved;
+  stale.function_body = "return 0";
+  ASSERT_TRUE(saveSnippetsToPath({stale}, snippetLibraryPath()));
+  rig.dialog().setSnippets({stale});
+  rig.dialog().onClicked("buttonSaveCurrent");
+  (void)rig.widgets();
+  rig.dialog().onTextChanged("saveFunctionName", "speed_template");
+  rig.dialog().onClicked("subDialogAccepted");
+  EXPECT_TRUE(rig.widgets().contains("__request_sub_dialog")) << "the overwrite warning";
+  EXPECT_EQ(loadSnippetsFromPath(snippetLibraryPath()).value().at(0).function_body, "return 0")
+      << "nothing is written before the overwrite is confirmed";
+  rig.dialog().onClicked("subDialogAccepted");
+  const auto rewritten = loadSnippetsFromPath(snippetLibraryPath());
+  ASSERT_TRUE(rewritten.has_value());
+  ASSERT_EQ(rewritten->size(), 1u);
+  EXPECT_EQ((*rewritten)[0].name, "speed_template");
+  EXPECT_EQ((*rewritten)[0].function_body, "return value * k + v1") << "the entry on disk was rewritten";
+  EXPECT_EQ((*rewritten)[0].global_code, "local k = 2");
+  EXPECT_TRUE(nlohmann::json::parse(rig.dialog().saveConfig()).contains("view"));
+  EXPECT_EQ(rig.dp.create_calls, 0);
+  EXPECT_EQ(rig.dp.persistent_creates, 0);
+  EXPECT_EQ(rig.dp.submit_calls, 0);
+  EXPECT_EQ(rig.dp.validate_calls, 0);
+}
+
+TEST(TransformEditorView, APromptLeftOpenBeforeTheViewLoadedDoesNotActInIt) {
+  Rig rig;
+  rig.newObjectRecipe();
+  rig.dialog().onClicked("pushButtonCreate");
+  ASSERT_TRUE(rig.widgets().contains("__request_sub_dialog")) << "the Create prompt is on screen";
+  const int validations = rig.dp.validate_calls;
+  rig.load(viewConfig("transform", "luau", "{}", generatedScript()));
+  rig.dialog().onClicked("subDialogAccepted");
+  TransformEditorPreviewTestPeer::deliver(rig.editor);
+  EXPECT_EQ(rig.dialog().outputName(), "speed") << "the Create prompt's OK renamed the view";
+  EXPECT_EQ(rig.dp.persistent_creates, 0);
+  EXPECT_EQ(rig.dp.validate_calls, validations) << "the view checks no script";
+}
+
+TEST(TransformEditorView, NoEditReachesTheFormOrTheHost) {
+  Rig rig;
+  TransformEditorPreviewTestPeer::wireTickCallbacks(rig.editor);
+  rig.load(viewConfig("transform", "luau", "{}"));
+  rig.dialog().onCodeChanged("functionText", "return 0");
+  rig.dialog().onCodeChanged("globalVarsText", "local k = 1");
+  rig.dialog().onItemsDropped("tableSources", {"/cloud"});
+  rig.dialog().onItemDeleteRequested("tableSources", 0);
+  rig.dialog().onTableRadioSelected("tableSources", 1);
+  rig.dialog().onToggled("pythonButton", true);
+  rig.dialog().onClicked("buttonClearSources");
+  rig.dialog().onClicked("pushButtonCreate");
+  TransformEditorPreviewTestPeer::deliver(rig.editor);
+  rig.refresh();
+  const auto widgets = rig.widgets();
+  EXPECT_EQ(widgets["functionText"]["code_content"], "-- pj-script: luau\nreturn agent_class\n");
+  EXPECT_EQ(widgets["globalVarsText"]["code_content"], "");
+  EXPECT_EQ(widgets["tableSources"]["rows"].size(), 2u);
+  EXPECT_EQ(widgets["luaButton"]["checked"], true);
+  EXPECT_FALSE(widgets.contains("__request_sub_dialog")) << "no name prompt";
+  EXPECT_EQ(rig.dp.create_calls, 0);
+  EXPECT_EQ(rig.dp.persistent_creates, 0);
+  EXPECT_EQ(rig.dp.validate_calls, 0);
+  // Saved, the view stays a view: a reopened layout does not turn it into an editable form.
+  EXPECT_TRUE(nlohmann::json::parse(rig.dialog().saveConfig()).contains("view"));
+}
+
+TEST(TransformEditorView, APythonObjectRecipeShowsItsLanguageAndParams) {
+  Rig rig;
+  rig.load(viewConfig("on_demand", "python", R"({"k":2})"));
+  rig.refresh();
+  const auto widgets = rig.widgets();
+  EXPECT_EQ(widgets["pythonButton"]["checked"], true);
+  EXPECT_EQ(widgets["functionText"]["code_language"], "python");
+  EXPECT_EQ(widgets["paramsLineEdit"]["text"], R"({"k":2})");
+  EXPECT_EQ(widgets["buttonAdvanced"]["visible"], true) << "the params stay reachable";
+  EXPECT_EQ(rig.dp.create_calls, 0);
+  EXPECT_EQ(rig.dp.submit_calls, 0);
+  EXPECT_EQ(rig.dp.validate_calls, 0);
+}
 
 TEST(TransformEditorFloorTest, TheSeriesPathStillCreatesATransformOnAFloorHost) {
   TransformEditorPreviewTestPeer::FloorHost host;
@@ -2292,4 +2935,262 @@ TEST(TransformEditorFloorTest, OnDemandSubmitReportsUnsupportedOnFloorHost) {
   EXPECT_EQ(host.dp.persistent_creates, 0);
   EXPECT_EQ(host.dp.create_v2_calls, 0);
   EXPECT_EQ(host.dp.submit_calls, 0) << "no trial on a host without the typed requests";
+}
+
+namespace {
+
+using Dropped = PJ::DialogPluginTyped::DroppedItem;
+
+// Two recordings, data sources 1 ("A") and 2 ("B"), that both carry the field "a/x".
+void twoRecordingsWithAX(FakeCatalogHost& catalog) {
+  catalog.addTopic("a", "A").addField("a", "x");
+  catalog.addTopic("a", "B").addField("a", "x");
+}
+
+}  // namespace
+
+TEST(TransformEditorDatasets, TheSameFieldOfTwoRecordingsIsTwoInputsEachNamingItsRecording) {
+  Rig rig;
+  twoRecordingsWithAX(rig.catalog);
+  rig.refresh();
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"a/x", 1}}));
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"a/x", 2}}));
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"a/x", 1}}));
+  EXPECT_EQ(rig.dialog().sources(), (std::vector<std::string>{"A:a/x", "B:a/x"})) << "the same drop twice is one row";
+  const auto rows = rig.widgets()["tableSources"]["rows"];
+  ASSERT_EQ(rows.size(), 2u);
+  EXPECT_EQ(rows[0][3], "number");
+  EXPECT_EQ(rows[1][3], "number");
+
+  rig.dialog().onCodeChanged("functionText", "return value - v1");
+  rig.refresh();
+  rig.createNamed("dz");
+  ASSERT_EQ(rig.dp.created.size(), 1u);
+  EXPECT_EQ(rig.dp.created[0].kind, "transform");
+  EXPECT_EQ(rig.dp.created[0].inputs, (std::vector<std::string>{"A:a/x", "B:a/x"}));
+}
+
+TEST(TransformEditorDatasets, AFieldOnlyOneRecordingCarriesStaysBare) {
+  Rig rig;
+  rig.catalog.addTopic("a", "A").addField("a", "x");
+  rig.catalog.addTopic("b", "B").addField("b", "y");
+  rig.refresh();
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"a/x", 1}, Dropped{"b/y", 0}}));
+  EXPECT_EQ(rig.dialog().sources(), (std::vector<std::string>{"a/x", "b/y"}));
+}
+
+TEST(TransformEditorDatasets, WithoutTheRecordingAnAmbiguousDropIsRefusedAndSaysWhy) {
+  Rig rig;
+  twoRecordingsWithAX(rig.catalog);
+  rig.refresh();
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"a/x", 0}}));
+  EXPECT_TRUE(rig.dialog().sources().empty()) << "a bare name would read whichever recording the host picks";
+  const std::string status = statusOf(rig);
+  EXPECT_NE(status.find("'a/x' is in several recordings"), std::string::npos) << status;
+
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"a/x", 2}}));
+  EXPECT_EQ(rig.dialog().sources(), (std::vector<std::string>{"B:a/x"}));
+  EXPECT_EQ(statusOf(rig).find("several recordings"), std::string::npos) << "the next drop clears the remark";
+}
+
+TEST(TransformEditorDatasets, TheBatchTableTellsTheRecordingsApartTheSameWay) {
+  Rig rig;
+  twoRecordingsWithAX(rig.catalog);
+  rig.catalog.addTopic("c", "B").addField("c", "z");
+  rig.refresh();
+  EXPECT_TRUE(rig.dialog().onDroppedItems(
+      "tableBatchSources", {Dropped{"a/x", 1}, Dropped{"a/x", 2}, Dropped{"a/x", 2}, Dropped{"c/z", 2}}));
+  EXPECT_EQ(rig.dialog().batchSources(), (std::vector<std::string>{"A:a/x", "B:a/x", "c/z"}));
+
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableBatchSources", {Dropped{"a/x", 0}}));
+  EXPECT_EQ(rig.dialog().batchSources().size(), 3u);
+  const std::string placeholder = rig.widgets()["framePlotPreviewBatch"]["chart_placeholder"];
+  EXPECT_NE(placeholder.find("'a/x' is in several recordings"), std::string::npos) << placeholder;
+}
+
+TEST(TransformEditorDatasets, ANameTheHostAlreadyQualifiedIsKept) {
+  Rig rig;
+  rig.catalog.addTopic("a", "runA").addField("a", "x");
+  rig.catalog.addObjectTopic("/obj", "kPointCloud", 1, 0, 1000000000, "{}", "runA");
+  rig.catalog.addTopic("a", "runB").addField("a", "x");
+  rig.catalog.addObjectTopic("/obj", "kPointCloud", 1, 0, 1000000000, "{}", "runB");
+  rig.refresh();
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"runA:/obj", 1}, Dropped{"runB:a/x", 2}}));
+  EXPECT_EQ(rig.dialog().sources(), (std::vector<std::string>{"runA:/obj", "runB:a/x"}));
+  EXPECT_EQ(rig.widgets()["tableSources"]["rows"][0][3], "point cloud");
+}
+
+TEST(TransformEditorDatasets, ARecordingWhoseQualifiedNameAnotherRecordingClaimsIsRefused) {
+  Rig rig;
+  // "run" + ":" + "1:z/x" reads back as recording "run:1", field "z/x".
+  rig.catalog.addTopic("1:z", "run").addField("1:z", "x");
+  rig.catalog.addTopic("1:z", "run:1").addField("1:z", "x");
+  rig.refresh();
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"1:z/x", 1}}));
+  EXPECT_TRUE(rig.dialog().sources().empty());
+  EXPECT_NE(statusOf(rig).find("'1:z/x' is in several recordings"), std::string::npos) << statusOf(rig);
+  EXPECT_TRUE(rig.dialog().onDroppedItems("tableSources", {Dropped{"1:z/x", 2}}));
+  EXPECT_EQ(rig.dialog().sources(), (std::vector<std::string>{"run:1:1:z/x"}));
+}
+
+TEST(TransformEditorDatasets, ThePreviewGhostIsTheDraggedRecordingsField) {
+  Rig rig;
+  SeriesCatalogHost host;
+  host.numbers("a", "x", {0, 1000000000}, {1.0, 1.0}, "A")
+      .numbers("a", "x", {0, 1000000000}, {5.0, 5.0}, "B")
+      .numbers("__te_preview___0", "value", {0, 1000000000}, {10.0, 10.0});
+  TransformEditorPreviewTestPeer::bindHost(rig.editor, host.makeHost());
+  rig.refresh();
+  rig.dialog().onDroppedItems("tableSources", {Dropped{"a/x", 2}});
+  rig.dialog().onCodeChanged("functionText", "return value * 2");
+  rig.refresh();
+  const auto series = rig.widgets()["framePlotPreview"]["chart_series"];
+  ASSERT_EQ(series.size(), 2u) << series.dump();
+  EXPECT_EQ(series[0]["label"], "B:a/x");
+  ASSERT_FALSE(series[0]["points"].empty()) << series.dump();
+  EXPECT_EQ(series[0]["points"][0][1].get<double>(), 5.0) << "recording B's samples, not A's";
+}
+
+TEST(TransformEditorDatasets, AQualifiedInputIsAScalarOnAHostWithoutCatalogV2) {
+  TransformEditorPreviewTestPeer::FloorHost host;
+  twoRecordingsWithAX(host.catalog);
+  TransformEditorToolbox editor;
+  TransformEditorPreviewTestPeer::bind(editor, host);
+  TransformEditorPreviewTestPeer::load(
+      editor, R"({"output_name":"dbl","function_body":"return value*2","sources":["B:a/x"]})");
+  EXPECT_EQ(TransformEditorPreviewTestPeer::createReason(editor), "");
+  TransformEditorPreviewTestPeer::saveAsIs(editor);
+  ASSERT_EQ(host.dp.persistent_creates, 1);
+  EXPECT_EQ(host.dp.created[0].inputs, std::vector<std::string>{"B:a/x"});
+}
+
+TEST(TransformEditorDatasets, AnOnDemandRecipeNamesTheVarAfterTheFieldAndReadsTheQualifiedInput) {
+  Rig rig;
+  twoRecordingsWithAX(rig.catalog);
+  rig.refresh();
+  rig.dialog().onDroppedItems("tableSources", {Dropped{"/cloud", 0}, Dropped{"a/x", 2}});
+  EXPECT_EQ(rig.dialog().sources(), (std::vector<std::string>{"/cloud", "B:a/x"}));
+  EXPECT_EQ(rig.dialog().variableNames(), (std::vector<std::string>{"cloud", "x"}));
+}
+
+TEST(TransformEditorDatasets, ModifyOfAReopenedSeriesSendsTheSameRecordings) {
+  Rig rig;
+  twoRecordingsWithAX(rig.catalog);
+  rig.refresh();
+  rig.dialog().onDroppedItems("tableSources", {Dropped{"a/x", 2}, Dropped{"a/x", 1}});
+  rig.dialog().onCodeChanged("functionText", "return value - v1");
+  rig.refresh();
+  rig.createNamed("dz");
+  ASSERT_EQ(rig.dp.created.size(), 1u);
+  const std::string stored = rig.dialog().saveConfig();  // what Create stores as the series' editor params
+
+  Rig reopened;
+  twoRecordingsWithAX(reopened.catalog);
+  reopened.load(stored);
+  reopened.refresh();
+  EXPECT_EQ(reopened.widgets()["pushButtonCreate"]["button_text"], "Modify");
+  EXPECT_EQ(reopened.dialog().sources(), (std::vector<std::string>{"B:a/x", "A:a/x"}));
+  TransformEditorPreviewTestPeer::save(reopened.editor);
+  ASSERT_EQ(reopened.dp.created.size(), 1u);
+  EXPECT_EQ(reopened.dp.created[0].id, "dz");
+  EXPECT_EQ(reopened.dp.created[0].inputs, (std::vector<std::string>{"B:a/x", "A:a/x"}));
+}
+
+TEST(TransformEditorHoldJoin, TheCheckAppearsWithASecondSeriesAndDeclaresTheJoinInThePreviewAndTheCreatedTransform) {
+  Rig rig;
+  rig.refresh();
+  rig.dialog().onItemsDropped("tableSources", {"a/x"});
+  EXPECT_FALSE(rig.widgets()["holdJoinCheck"]["visible"].get<bool>()) << "one input has nothing to join";
+  rig.dialog().onItemsDropped("tableSources", {"b/y"});
+  rig.dialog().onCodeChanged("functionText", "return value * v1");
+  auto widgets = rig.widgets();
+  EXPECT_TRUE(widgets["holdJoinCheck"]["visible"].get<bool>());
+  EXPECT_FALSE(widgets["holdJoinCheck"]["checked"].get<bool>()) << "shared timestamps unless asked";
+  rig.refresh();
+  EXPECT_EQ(rig.dp.last_script.find("join"), std::string::npos) << rig.dp.last_script;
+
+  EXPECT_TRUE(rig.dialog().onToggled("holdJoinCheck", true));
+  rig.refresh();
+  EXPECT_NE(rig.dp.last_script.find("join = \"hold\""), std::string::npos) << "the preview runs the hold join";
+  EXPECT_NE(rig.dp.last_validate_script.find("join = \"hold\""), std::string::npos) << "and checks it";
+  EXPECT_TRUE(rig.widgets()["holdJoinCheck"]["checked"].get<bool>());
+
+  rig.createNamed("power");
+  ASSERT_EQ(rig.dp.created.size(), 1u);
+  EXPECT_NE(rig.dp.created[0].script.find("join = \"hold\""), std::string::npos) << rig.dp.created[0].script;
+  EXPECT_EQ(nlohmann::json::parse(rig.dialog().saveConfig()).value("hold_join", false), true);
+}
+
+TEST(TransformEditorHoldJoin, OneInputDeclaresNoJoin) {
+  Rig rig;
+  rig.refresh();
+  rig.dialog().onItemsDropped("tableSources", {"a/x"});
+  rig.dialog().onToggled("holdJoinCheck", true);
+  EXPECT_FALSE(nlohmann::json::parse(rig.dialog().saveConfig()).contains("hold_join"));
+  rig.createNamed("same");
+  ASSERT_EQ(rig.dp.created.size(), 1u);
+  EXPECT_EQ(rig.dp.created[0].script.find("join"), std::string::npos) << rig.dp.created[0].script;
+}
+
+TEST(TransformEditorHoldJoin, AReopenedSeriesKeepsItsJoinAndModifyCanSwitchIt) {
+  Rig rig;
+  rig.load(R"({"output_name":"power","function_body":"return value*v1","sources":["a/x","b/y"],"hold_join":true})");
+  auto widgets = rig.widgets();
+  EXPECT_TRUE(widgets["holdJoinCheck"]["checked"].get<bool>());
+  EXPECT_TRUE(widgets["holdJoinCheck"]["enabled"].get<bool>()) << "the host replays the series with the new join";
+  TransformEditorPreviewTestPeer::save(rig.editor);
+  ASSERT_EQ(rig.dp.created.size(), 1u);
+  EXPECT_NE(rig.dp.created[0].script.find("join = \"hold\""), std::string::npos) << "Modify keeps it";
+  rig.dialog().onToggled("holdJoinCheck", false);
+  TransformEditorPreviewTestPeer::save(rig.editor);
+  ASSERT_EQ(rig.dp.created.size(), 2u);
+  EXPECT_EQ(rig.dp.created[1].script.find("join"), std::string::npos) << rig.dp.created[1].script;
+  EXPECT_FALSE(nlohmann::json::parse(rig.dialog().saveConfig()).contains("hold_join")) << "absent = shared timestamps";
+}
+
+TEST(TransformEditorView, AHoldJoinFormulaShowsTheCheckLockedOn) {
+  Rig rig;
+  rig.load(viewConfig(
+      "transform", "luau", "{}",
+      derived_recipes::buildTransformScript("power", "power", "", "return value * v1", 1, "luau", false, true).script));
+  rig.refresh();
+  auto widgets = rig.widgets();
+  EXPECT_TRUE(widgets["holdJoinCheck"]["visible"].get<bool>());
+  EXPECT_TRUE(widgets["holdJoinCheck"]["checked"].get<bool>());
+  EXPECT_FALSE(widgets["holdJoinCheck"]["enabled"].get<bool>());
+  rig.dialog().onToggled("holdJoinCheck", false);
+  EXPECT_TRUE(rig.widgets()["holdJoinCheck"]["checked"].get<bool>()) << "a view takes no toggle";
+
+  rig.load(R"({"output_name":"power","function_body":"return value*v1","sources":["a/x","b/y"]})");
+  widgets = rig.widgets();
+  EXPECT_FALSE(widgets["holdJoinCheck"]["checked"].get<bool>());
+  EXPECT_TRUE(widgets["holdJoinCheck"]["enabled"].get<bool>()) << "an own series after a view";
+}
+
+// A script the editor cannot read may declare any join: the check would state one it does not know.
+TEST(TransformEditorView, AnUnrecognisedScriptHidesTheHoldCheck) {
+  Rig rig;
+  rig.load(viewConfig("transform", "luau", "{}"));  // two inputs
+  rig.refresh();
+  EXPECT_FALSE(rig.widgets()["holdJoinCheck"]["visible"].get<bool>());
+}
+
+TEST(TransformEditorHoldJoin, AnEmptyPreviewOfSeveralInputsPointsToTheCheck) {
+  Rig rig;
+  SeriesCatalogHost host;
+  // The two inputs share no timestamp, so the exact join writes no row.
+  host.numbers("a", "x", {0, 1000000000}, {1.0, 2.0}).numbers("b", "y", {500000000}, {3.0});
+  TransformEditorPreviewTestPeer::bindHost(rig.editor, host.makeHost());
+  rig.refresh();
+  rig.dialog().onItemsDropped("tableSources", {"a/x", "b/y"});
+  rig.dialog().onCodeChanged("functionText", "return value * v1");
+  rig.refresh();
+  std::string placeholder = rig.widgets()["framePlotPreview"]["chart_placeholder"];
+  EXPECT_NE(placeholder.find("Hold other inputs"), std::string::npos) << placeholder;
+
+  rig.dialog().onToggled("holdJoinCheck", true);
+  rig.refresh();
+  placeholder = rig.widgets()["framePlotPreview"]["chart_placeholder"];
+  EXPECT_NE(placeholder.find("produced no output"), std::string::npos) << placeholder;
+  EXPECT_EQ(placeholder.find("Hold other inputs"), std::string::npos) << "checked, the join is not the cause";
 }

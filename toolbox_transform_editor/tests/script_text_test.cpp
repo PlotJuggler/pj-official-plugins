@@ -12,8 +12,6 @@
 using namespace derived_recipes;
 using namespace transform_editor::text;
 
-// --- Variable names ---
-
 TEST(ScriptText, VariablePrologueBindsOneLocalPerInput) {
   const std::vector<InputBinding> bindings = {{"cloud", "/lidar_top"}, {"x", "pose/x"}};
   EXPECT_EQ(
@@ -54,8 +52,6 @@ TEST(ScriptText, ObjectTypeLabelsAreReadable) {
   EXPECT_EQ(objectTypeLabel("number"), "number");
   EXPECT_EQ(objectTypeLabel("kNotAType"), "kNotAType");
 }
-
-// --- Code tokens ---
 
 namespace {
 
@@ -128,8 +124,6 @@ TEST(ScriptText, ReturnArityIgnoresLuauLongStringsAndPythonTripleQuotes) {
   EXPECT_EQ(returnArity("return \"\"\"x, y\"\"\", z", "python"), 2u);
 }
 
-// --- Identifiers ---
-
 TEST(ScriptText, MentionsIdentifierSkipsStringsCommentsFieldsKeysAndKeywordArguments) {
   EXPECT_TRUE(mentionsIdentifier("return value + 1", "luau", "value"));
   EXPECT_FALSE(mentionsIdentifier("return values + 1", "luau", "value"));
@@ -200,8 +194,6 @@ TEST(ScriptText, VarNameErrorNamesTheReason) {
   EXPECT_FALSE(isReservedScriptName("cloud"));
 }
 
-// --- Script layout and error lines ---
-
 TEST(ScriptText, LuauOnDemandLayoutPointsAtTheBodyAndTheGlobals) {
   ResolvedEvalInputs resolved;
   resolved.aliases = {{"/lidar_top", "/lidar_top"}};
@@ -238,6 +230,19 @@ TEST(ScriptText, PythonOnDemandLayoutPointsAtTheBodyAndTheGlobals) {
 
   const BuiltScript bare = buildOnDemandScript("return 1", "", {}, ResolvedEvalInputs{}, "python");
   EXPECT_EQ(bare.layout.body_first_line, lineOf(bare.script, "    return 1"));
+}
+
+// The host names the class field `output = "string"`; the editor's control for it is the Text output switch.
+TEST(ScriptText, RemapScriptLinesNamesTheTextOutputSwitchForTheHostsOutputHints) {
+  const ScriptLayout layout{};
+  EXPECT_EQ(
+      remapScriptLines(
+          R"(calculate must return a number, (time, value), or nil (declare output = "string" to return text))",
+          layout),
+      "calculate must return a number, (time, value), or nil (check Text output to return labels)");
+  EXPECT_EQ(
+      remapScriptLines(R"(calculate must return a string per output (the class declares output = "string"))", layout),
+      "calculate must return a string per output (Text output is on: uncheck it to return numbers)");
 }
 
 TEST(ScriptText, RemapScriptLinesRewritesLuauAndPythonLines) {

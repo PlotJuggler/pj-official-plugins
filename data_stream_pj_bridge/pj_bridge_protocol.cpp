@@ -2,7 +2,6 @@
 
 #include <zstd.h>
 
-#include <chrono>
 #include <cstring>
 #include <random>
 
@@ -37,7 +36,6 @@ bool parseBinaryFrame(
   const uint8_t* compressed = data + 16;
   size_t compressed_size = size - 16;
 
-  // Decompress with ZSTD
   const auto checked_size = checkedDecompressedSize(ZSTD_getFrameContentSize(compressed, compressed_size));
   if (!checked_size) {
     return false;
@@ -50,7 +48,6 @@ bool parseBinaryFrame(
     return false;
   }
 
-  // Parse individual messages from decompressed payload
   const uint8_t* ptr = decompress_buffer.data();
   const uint8_t* end = ptr + result;
 
@@ -111,8 +108,11 @@ std::string buildRequest(const std::string& command, const std::string& uuid) {
 }
 
 std::string generateRequestId() {
-  static std::mt19937 gen(static_cast<uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
-  static std::uniform_int_distribution<uint32_t> dist;
+  // thread_local: the source calls this from the host thread (pause/resume) and the poll thread
+  // (heartbeat, subscribe) at once, and a shared engine would be a data race. Seeded per thread
+  // from random_device, so two threads starting together still get different id streams.
+  thread_local std::mt19937 gen(std::random_device{}());
+  thread_local std::uniform_int_distribution<uint32_t> dist;
 
   char buf[37];
   auto a = dist(gen);

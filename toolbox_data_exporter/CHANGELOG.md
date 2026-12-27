@@ -3,6 +3,18 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `toolbox_data_exporter/`.
 
+## [1.0.1] - 2026-12-08
+
+### Changed
+- Built with the PlotJuggler SDK 1.2.0 and the shared UTF-8 path helper. Exporting works as before, to non-ASCII
+  paths on Windows included.
+
+## [1.0.0] - 2026-11-15
+
+### Changed
+- Updated the bundled Apache Arrow from 23.0.1 to 26.0.1, picking up upstream bug and security fixes.
+- Emphasised text in the dialog's table headers uses DemiBold (600) instead of Bold, matching the app.
+
 ## [0.114.3] - 2026-11-05
 
 ### Fixed

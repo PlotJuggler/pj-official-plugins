@@ -3,6 +3,64 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `parser_ros/`.
 
+## [1.5.1] - 2026-12-08
+
+### Fixed
+- `pal_statistics_msgs` values whose names list contains an empty or repeated name are plotted. Each such value
+  gets its own series (`unnamed_<index>`, `<name>#<n>`); before, every record of the topic was lost.
+- `pal_statistics_msgs` values recorded before their names message are kept and written once the names arrive,
+  instead of being dropped and leaving `header/stamp` and `header/frame_id` series on the topic.
+
+## [1.5.0] - 2026-11-28
+
+### Added
+- Navigation messages show in the 3D view: `geometry_msgs/PoseWithCovarianceStamped` (AMCL's pose) and
+  `nav2_msgs/ParticleCloud` (its particles) as poses, `geometry_msgs/PolygonStamped` (robot footprints) as a
+  closed outline that moves with its frame, and `nav2_msgs/Costmap` with its `nav2_msgs/CostmapUpdate` patches
+  (`costmap_raw`, `costmap_raw_updates`) as an occupancy grid holding the same values as nav2's `costmap` topic;
+  pick "Costmap" in the layer's Colors for its palette.
+
+## [1.4.3] - 2026-11-19
+
+### Fixed
+- A message that does not deserialize is a parse error ("CDR read error: <reason>") instead of an empty record that vanished without a message. Loaders report it as a warning.
+
+## [1.4.2] - 2026-11-16
+
+### Fixed
+- `diagnostic_msgs/DiagnosticArray` is read in the field order its schema
+  declares. Recordings whose DiagnosticStatus puts `name` before `level`, such
+  as Waymo's converted MCAP files, failed to decode every message and now plot
+  as `/{hardware_id}/{name}/...` like the standard layout. A status layout with
+  fields the plugin does not know is decoded generically instead of failing.
+
+## [1.4.1] - 2026-11-16
+
+### Changed
+- ROS messages import and decode about twice as fast, with lower memory use.
+  The decoded fields and values are unchanged.
+
+### Fixed
+- A corrupt `sensor_msgs/JointState` message whose array length exceeds its
+  size is rejected before memory is reserved for it, so it no longer leaves
+  that memory held for the rest of the import.
+
+## [1.4.0] - 2026-11-10
+
+### Added
+- ROS 2 `rcl_interfaces/msg/Log` and ROS 1 `rosgraph_msgs/Log` messages are
+  published as log objects (level, text, and the logger name as source) for the log viewer. The scalar columns (`level`, `line`, ...) are still emitted.
+- `foxglove_msgs/Log`, `mavros_msgs/StatusText`, `px4_msgs/LogMessage` and
+  `px4_msgs/MavlinkLog` messages are published as log objects too, with their
+  severity mapped to the log levels. Their scalar columns are unchanged.
+
+### Fixed
+- A `robot_description` topic in a recorded file reaches the 3D view again;
+  it was dropped on import, so no robot was shown.
+
+### Changed
+- Emphasised text in the dialog uses DemiBold (600) instead of Bold, matching the app.
+
 ## [1.3.1] - 2026-11-03
 
 ### Fixed

@@ -3,6 +3,21 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `toolbox_mosaico/`.
 
+## [1.4.0] - 2026-12-20
+
+### Fixed
+- Connecting to Mosaico servers 0.7.0 and later failed with "no available action for string `version`", leaving the sequence list empty. The plugin now works with Mosaico 0.6, 0.7 and 0.8 or later; 0.8 moved every request and reply from JSON to protobuf.
+
+## [1.3.2] - 2026-11-26
+
+### Fixed
+- A TLS certificate path with non-ASCII characters (Cyrillic, Chinese, accents) is no longer refused with "TLS certificate path contains invalid characters". On Windows the connection itself still needs a certificate path with ASCII characters only.
+
+## [1.3.1] - 2026-11-09
+
+### Changed
+- Updated the bundled Apache Arrow from 23.0.1 to 26.0.1, picking up upstream bug and security fixes.
+
 ## [1.3.0] - 2026-09-06
 
 ### Added

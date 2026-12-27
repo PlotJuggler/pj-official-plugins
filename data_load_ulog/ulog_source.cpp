@@ -1,26 +1,31 @@
 #include <algorithm>
+#include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <map>
+#include <filesystem>
+#include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <pj_base/builtin/log_codec.hpp>
 #include <pj_base/sdk/data_source_patterns.hpp>
+#include <set>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <ulog_cpp/reader.hpp>
+#include <variant>
 #include <vector>
 
 #include "ulog_container.hpp"
 #include "ulog_flatten.hpp"
+#include "ulog_log_source.hpp"
 #include "ulog_manifest.hpp"
-#include "ulog_params_dialog.hpp"
 
 namespace {
 
-/// Map ULog BasicType to PJ::PrimitiveType.
 PJ::PrimitiveType ulogTypeToPrimitive(ulog_cpp::Field::BasicType type) {
   switch (type) {
     case ulog_cpp::Field::BasicType::INT8:
@@ -52,91 +57,353 @@ PJ::PrimitiveType ulogTypeToPrimitive(ulog_cpp::Field::BasicType type) {
   }
 }
 
-/// Read a single primitive value from raw ULog data at a given offset.
-PJ::sdk::ValueRef readPrimitiveValue(const uint8_t* data, size_t offset, ulog_cpp::Field::BasicType type) {
-  const uint8_t* p = data + offset;
-  switch (type) {
-    case ulog_cpp::Field::BasicType::INT8:
-      return *reinterpret_cast<const int8_t*>(p);
-    case ulog_cpp::Field::BasicType::UINT8:
-      return *p;
-    case ulog_cpp::Field::BasicType::INT16: {
-      int16_t v;
-      std::memcpy(&v, p, sizeof(v));
-      return v;
-    }
-    case ulog_cpp::Field::BasicType::UINT16: {
-      uint16_t v;
-      std::memcpy(&v, p, sizeof(v));
-      return v;
-    }
-    case ulog_cpp::Field::BasicType::INT32: {
-      int32_t v;
-      std::memcpy(&v, p, sizeof(v));
-      return v;
-    }
-    case ulog_cpp::Field::BasicType::UINT32: {
-      uint32_t v;
-      std::memcpy(&v, p, sizeof(v));
-      return v;
-    }
-    case ulog_cpp::Field::BasicType::INT64: {
-      int64_t v;
-      std::memcpy(&v, p, sizeof(v));
-      return v;
-    }
-    case ulog_cpp::Field::BasicType::UINT64: {
-      uint64_t v;
-      std::memcpy(&v, p, sizeof(v));
-      return v;
-    }
-    case ulog_cpp::Field::BasicType::FLOAT: {
-      float v;
-      std::memcpy(&v, p, sizeof(v));
-      return v;
-    }
-    case ulog_cpp::Field::BasicType::DOUBLE: {
-      double v;
-      std::memcpy(&v, p, sizeof(v));
-      return v;
-    }
-    case ulog_cpp::Field::BasicType::BOOL:
-      return static_cast<bool>(*p);
-    case ulog_cpp::Field::BasicType::CHAR:
-      return static_cast<uint8_t>(*p);
-    default:
-      return PJ::NullValue{};
+/// The shortest decimal that reads back as the same float, so 0.1F becomes 0.1 rather than its double widening
+/// 0.10000000149011612. nlohmann parses it back independently of the C locale.
+double shortestFloat(float value) {
+  if (!std::isfinite(value)) {
+    return value;
+  }
+  char text[32];
+  const auto end = std::to_chars(text, text + sizeof(text), value).ptr;
+  return nlohmann::json::parse(text, end).get<double>();
+}
+
+/// An INFO or PARAMETER value as JSON: strings (char arrays) as text, numbers as numbers, other arrays element-wise.
+nlohmann::json ulogValueToJson(const ulog_cpp::Value& value) {
+  try {
+    return std::visit(
+        [](const auto& v) -> nlohmann::json {
+          using T = std::decay_t<decltype(v)>;
+          if constexpr (std::is_same_v<T, float>) {
+            return shortestFloat(v);
+          } else if constexpr (std::is_same_v<T, std::vector<float>>) {
+            nlohmann::json array = nlohmann::json::array();
+            for (const float element : v) {
+              array.push_back(shortestFloat(element));
+            }
+            return array;
+          } else if constexpr (std::is_same_v<T, char>) {
+            return std::string(1, v);
+          } else {
+            return v;
+          }
+        },
+        value.asNativeTypeVariant());
+  } catch (const std::exception&) {
+    return nullptr;  // a nested type: ulog_cpp has no native variant for it
   }
 }
 
-/// Extract leaf values from a raw ULog record into `values`, in the same order
-/// as collectFlatFieldNames. `char[N]` leaves become string_views into the
-/// record (the record outlives the appendRecord call that consumes them).
-/// Reads that would fall outside `raw_size` (a truncated or corrupt record)
-/// push a NullValue instead, preserving alignment with the field-name list
-/// rather than reading out of bounds.
-void extractFlatValues(
-    const uint8_t* raw_data, size_t raw_size, const ulog_cpp::MessageFormat& format,
-    std::vector<PJ::sdk::ValueRef>& values) {
-  ulog_flatten::forEachFlatLeaf(format, 0, [&](const ulog_flatten::FlatLeaf& leaf) {
-    if (leaf.offset + leaf.size > raw_size) {
-      values.push_back(PJ::NullValue{});
-    } else if (leaf.is_string) {
-      values.push_back(ulog_flatten::stringLeafView(raw_data, leaf.offset, leaf.size));
-    } else {
-      values.push_back(readPrimitiveValue(raw_data, leaf.offset, leaf.type));
-    }
-  });
+/// Clamped to kMaxTimestampUs: a damaged header timestamp must not overflow. Records and logged messages beyond it
+/// are skipped before they get here.
+PJ::Timestamp fromMicros(uint64_t us) {
+  return PJ::Timestamp{static_cast<int64_t>(std::min(us, ulog_container::kMaxTimestampUs)) * 1000};
 }
+
+/// A plottable `ulogValueToJson` result: numbers and booleans as double; nullopt for text, arrays and nested types.
+std::optional<double> plottable(const nlohmann::json& value) {
+  if (value.is_boolean()) {
+    return value.get<bool>() ? 1.0 : 0.0;
+  }
+  if (value.is_number()) {
+    return value.get<double>();
+  }
+  return std::nullopt;
+}
+
+/// ULog logged-message level ('0'..'7', syslog-style) -> canonical log level.
+PJ::sdk::Log::Level toLogLevel(ulog_cpp::Logging::Level level) {
+  using L = ulog_cpp::Logging::Level;
+  switch (level) {
+    case L::Emergency:
+    case L::Alert:
+    case L::Critical:
+      return PJ::sdk::Log::Level::kFatal;
+    case L::Error:
+      return PJ::sdk::Log::Level::kError;
+    case L::Warning:
+      return PJ::sdk::Log::Level::kWarning;
+    case L::Notice:
+    case L::Info:
+      return PJ::sdk::Log::Level::kInfo;
+    case L::Debug:
+      return PJ::sdk::Log::Level::kDebug;
+  }
+  return PJ::sdk::Log::Level::kUnknown;
+}
+
+/// How one leaf of a record becomes one cell of the host row. One kind per scalar width (1, 2, 4 or 8 bytes) keeps each
+/// copy a fixed-size move instead of a memcpy call.
+struct LeafPlan {
+  enum class Kind : uint8_t { kCopy1, kCopy2, kCopy4, kCopy8, kBool, kString };
+  size_t offset;
+  size_t size;
+  Kind kind;
+};
+
+/// What does not change from record to record of a subscription, worked out once: where each leaf sits, and a row with
+/// field handles and value types already filled in. Decoding a record then patches the values in place: no format
+/// walk, no intermediate ValueRef, no per-record allocation.
+struct RowPlan {
+  std::vector<LeafPlan> leaves;
+  std::vector<PJ::PrimitiveType> types;  // parallel to `leaves`
+  std::vector<PJ_bound_field_value_t> row;
+
+  RowPlan() = default;
+
+  explicit RowPlan(const ulog_cpp::MessageFormat& format) {
+    ulog_flatten::forEachFlatLeaf(format, 0, [&](const ulog_flatten::FlatLeaf& leaf) {
+      auto kind = LeafPlan::Kind::kCopy8;
+      if (leaf.is_string) {
+        kind = LeafPlan::Kind::kString;
+      } else if (leaf.type == ulog_cpp::Field::BasicType::BOOL) {
+        kind = LeafPlan::Kind::kBool;
+      } else if (leaf.size == 1) {
+        kind = LeafPlan::Kind::kCopy1;
+      } else if (leaf.size == 2) {
+        kind = LeafPlan::Kind::kCopy2;
+      } else if (leaf.size == 4) {
+        kind = LeafPlan::Kind::kCopy4;
+      }
+      leaves.push_back({leaf.offset, leaf.size, kind});
+      types.push_back(leaf.is_string ? PJ::PrimitiveType::kString : ulogTypeToPrimitive(leaf.type));
+    });
+  }
+
+  /// Needs one field handle per leaf.
+  void bind(const std::vector<PJ::sdk::FieldHandle>& handles) {
+    row.clear();
+    for (size_t i = 0; i < leaves.size(); ++i) {
+      PJ_bound_field_value_t cell{};
+      cell.field = handles[i];
+      cell.value.type = PJ::sdk::toAbiType(types[i]);
+      row.push_back(cell);
+    }
+  }
+
+  /// A leaf outside `raw_size` (a truncated or corrupt record) becomes null, never an out-of-bounds read.
+  void decode(const uint8_t* raw, size_t raw_size) {
+    for (size_t i = 0; i < leaves.size(); ++i) {
+      const LeafPlan& leaf = leaves[i];
+      PJ_bound_field_value_t& cell = row[i];
+      cell.is_null = leaf.offset + leaf.size > raw_size;
+      if (cell.is_null) {
+        continue;
+      }
+      // ULog scalars are little-endian and every member of the value union starts at its first byte, so copying the
+      // leaf's bytes sets the member.
+      const uint8_t* src = raw + leaf.offset;
+      switch (leaf.kind) {
+        case LeafPlan::Kind::kCopy1:
+          std::memcpy(&cell.value.data, src, 1);
+          break;
+        case LeafPlan::Kind::kCopy2:
+          std::memcpy(&cell.value.data, src, 2);
+          break;
+        case LeafPlan::Kind::kCopy4:
+          std::memcpy(&cell.value.data, src, 4);
+          break;
+        case LeafPlan::Kind::kCopy8:
+          std::memcpy(&cell.value.data, src, 8);
+          break;
+        case LeafPlan::Kind::kBool:
+          cell.value.data.as_bool = *src != 0 ? 1 : 0;
+          break;
+        case LeafPlan::Kind::kString:
+          cell.value.data.as_string = PJ::sdk::toAbiString(ulog_flatten::stringLeafView(raw, leaf.offset, leaf.size));
+          break;
+      }
+    }
+  }
+};
+
+/// Joins up to `max_shown` names, then "... (+N more)".
+std::string sampleList(const std::vector<std::string>& names, size_t max_shown) {
+  std::string out;
+  for (size_t i = 0; i < names.size() && i < max_shown; ++i) {
+    out += (i ? ", " : "") + names[i];
+  }
+  if (names.size() > max_shown) {
+    out += ", ... (+" + std::to_string(names.size() - max_shown) + " more)";
+  }
+  return out;
+}
+
+/// Writes each data record to the host as the reader hands it over; only the record being decoded is held, so peak
+/// memory does not grow with the file.
+class StreamingContainer : public ulog_container::ULogContainer {
+ public:
+  /// `multi_instance`: the message names whose topics carry a `.NN` instance suffix. Known before the first record is
+  /// written, hence the first pass.
+  StreamingContainer(PJ::sdk::SourceWriteHostView write_host, std::set<std::string> multi_instance)
+      : ULogContainer(false), write_host_(write_host), multi_instance_(std::move(multi_instance)) {}
+
+  void data(const ulog_cpp::Data& data_msg) override {
+    // Advances the parameter clock, and throws on an unknown subscription.
+    ULogContainer::data(data_msg);
+    if (!result.write_error.empty()) {
+      return;
+    }
+
+    const size_t id = data_msg.msgId();
+    if (id >= topics_.size()) {
+      topics_.resize(id + 1);
+    }
+    if (!topics_[id]) {
+      // A format ulog_cpp could not resolve throws from here. Left to escape, the reader would take it for corruption
+      // and resync on every record: fail the import instead, and never retry this subscription.
+      try {
+        topics_[id] = openTopic(data_msg.msgId());
+      } catch (const std::exception& e) {
+        result.write_error = e.what();
+        topics_[id] = std::make_unique<Topic>();
+        return;
+      }
+    }
+    Topic& topic = *topics_[id];
+    const uint64_t sample_index = topic.samples_seen++;
+    if (!topic.usable) {
+      return;
+    }
+
+    // ulog_cpp validates the message FRAME, not the payload against the format. A record shorter than its format is
+    // corrupt: skip it rather than fabricate a timestamp and null fields.
+    const auto& raw = data_msg.data();
+    if (raw.size() < topic.min_size) {
+      if (result.short_records++ == 0) {
+        result.first_short_record_topic = topic.name;
+      }
+      return;
+    }
+
+    // Microseconds; a format without a timestamp falls back to the sample index, as in PlotJuggler 3.
+    uint64_t timestamp_us = sample_index;
+    if (topic.ts_offset) {
+      std::memcpy(&timestamp_us, raw.data() + *topic.ts_offset, sizeof(timestamp_us));
+    }
+    if (timestamp_us > ulog_container::kMaxTimestampUs) {
+      ++result.out_of_range_timestamps;
+      return;
+    }
+    const auto ts_ns = static_cast<int64_t>(timestamp_us) * 1000;
+    result.earliest_record_us = std::min(result.earliest_record_us, timestamp_us);
+
+    topic.plan.decode(raw.data(), raw.size());
+    // Straight to the host's C entry point: the SDK's appendBoundRecord takes ValueRef cells and rebuilds this row in a
+    // fresh vector on every call.
+    const PJ_source_write_host_t& host = write_host_.raw();
+    if (!host.vtable->append_bound_record(
+            host.ctx, topic.handle, ts_ns, topic.plan.row.data(), topic.plan.row.size(), &host_error_)) {
+      result.write_error = PJ::sdk::errorToString(host_error_);
+    }
+  }
+
+  struct Result {
+    std::string write_error;  // first host error; once set, no further record is written
+    // Smallest record timestamp written, sample-index fallbacks included: the dataset's time range starts there.
+    uint64_t earliest_record_us = std::numeric_limits<uint64_t>::max();
+    size_t series_count = 0;
+    // Diagnostics are aggregated and reported once: a malformed log can define thousands of subscriptions, and one
+    // message per problem would flood the host (whose dedup is by exact text).
+    std::vector<std::string> topics_without_timestamp;
+    size_t short_records = 0;
+    size_t out_of_range_timestamps = 0;  // records skipped: their nanoseconds would overflow int64
+    std::string first_short_record_topic;
+  };
+  Result result;
+
+ private:
+  struct Topic {
+    bool usable = false;
+    std::string name;
+    PJ::sdk::TopicHandle handle{};
+    RowPlan plan;
+    std::optional<size_t> ts_offset;
+    size_t min_size = 0;  // shortest payload that holds every logged field and the timestamp
+    uint64_t samples_seen = 0;
+  };
+
+  /// Runs on a subscription's first record, so a subscription that never logs anything leaves no empty topic.
+  std::unique_ptr<Topic> openTopic(uint16_t msg_id) {
+    auto topic = std::make_unique<Topic>();
+    const auto& sub = subscriptionsByMessageId().at(msg_id);
+    const auto& format = *sub->format();
+
+    const auto& added = sub->getAddLoggedMessage();
+    topic->name = added.messageName();
+
+    // ulog_cpp keeps the FIRST subscription of a (name, multi_id) pair in its by-name table; a later duplicate under
+    // another msg_id was never imported and must not be merged into the first one's topic.
+    const auto& by_name = subscriptionsByNameAndMultiId();
+    const auto first = by_name.find({topic->name, added.multiId()});
+    if (first == by_name.end() || first->second != sub) {
+      return topic;
+    }
+
+    if (multi_instance_.count(topic->name) != 0) {
+      char buf[16];
+      std::snprintf(buf, sizeof(buf), ".%02d", static_cast<int>(added.multiId()));
+      topic->name += buf;
+    }
+
+    std::vector<std::string> field_names;
+    ulog_flatten::collectFlatFieldNames(format, {}, field_names);
+    if (field_names.empty()) {
+      return topic;
+    }
+
+    auto handle = write_host_.ensureTopic(topic->name);
+    if (!handle) {
+      result.write_error = handle.error();
+      return topic;
+    }
+    topic->handle = *handle;
+
+    // Rows are appended by handle: the by-name path copies every field name into each row and makes the host re-resolve
+    // it, per field per record. collectFlatFieldNames and forEachFlatLeaf visit the leaves in the same order.
+    topic->plan = RowPlan(format);
+    if (topic->plan.leaves.size() != field_names.size()) {
+      return topic;
+    }
+    std::vector<PJ::sdk::FieldHandle> field_handles;
+    field_handles.reserve(field_names.size());
+    for (size_t fi = 0; fi < field_names.size(); ++fi) {
+      auto field = write_host_.ensureField(*handle, field_names[fi], topic->plan.types[fi]);
+      if (!field) {
+        result.write_error = field.error();
+        return topic;
+      }
+      field_handles.push_back(*field);
+    }
+    topic->plan.bind(field_handles);
+
+    // The spec mandates a `uint64_t timestamp` field but not its position: locate it by name.
+    topic->ts_offset = ulog_flatten::findTimestampOffset(format);
+    if (!topic->ts_offset) {
+      result.topics_without_timestamp.push_back(topic->name);
+    }
+    // A trailing `_padding*` field may be absent from the logged bytes (ULog spec, "Padding"), so the minimum payload
+    // excludes it; other padding still counts (see ulog_flatten::loggedSizeBytes). That size under-counts a format
+    // with duplicate field names, so the timestamp is covered explicitly: it is read before any bounds-checked leaf.
+    topic->min_size = ulog_flatten::loggedSizeBytes(format);
+    if (topic->ts_offset) {
+      topic->min_size = std::max(topic->min_size, *topic->ts_offset + sizeof(uint64_t));
+    }
+    topic->usable = true;
+    result.series_count += field_names.size();
+    return topic;
+  }
+
+  PJ::sdk::SourceWriteHostView write_host_;
+  std::set<std::string> multi_instance_;
+  std::vector<std::unique_ptr<Topic>> topics_;  // indexed by msg_id
+  PJ_error_t host_error_{};                     // a member: zeroing it per record would cost more than the decode
+};
 
 class ULogSource : public PJ::FileSourceBase {
  public:
   uint64_t extraCapabilities() const override {
-    return PJ::kCapabilityDirectIngest | PJ::kCapabilityHasDialog;
-  }
-
-  PJ_borrowed_dialog_t getDialog() override {
-    return PJ::borrowDialog(dialog_);
+    return PJ::kCapabilityDirectIngest;
   }
 
   std::string saveConfig() const override {
@@ -149,9 +416,6 @@ class ULogSource : public PJ::FileSourceBase {
       return PJ::unexpected(std::string("invalid config JSON"));
     }
     filepath_ = cfg.value("filepath", std::string{});
-    if (!filepath_.empty()) {
-      dialog_.setFilePath(filepath_);
-    }
     return PJ::okStatus();
   }
 
@@ -160,44 +424,74 @@ class ULogSource : public PJ::FileSourceBase {
       return PJ::unexpected(std::string("no filepath configured"));
     }
 
-    std::ifstream file(filepath_, std::ios::binary);
-    if (!file.is_open()) {
-      return PJ::unexpected(std::string("cannot open file: ") + filepath_);
+    std::error_code size_error;
+    const auto file_size = std::max<uint64_t>(
+        std::filesystem::file_size(
+            std::filesystem::path(std::u8string(filepath_.begin(), filepath_.end())), size_error),
+        1);
+
+    // One bar over both passes: the first only parses (small share); the second writes every record to the host, which
+    // is where the time goes.
+    static constexpr uint64_t kProgressSteps = 1000;
+    static constexpr uint64_t kScanSteps = 50;
+    const auto steps = [&](uint64_t bytes_read, uint64_t span) {
+      return std::min(bytes_read, file_size) * span / file_size;
+    };
+    (void)runtimeHost().progressStart("Importing ULog", kProgressSteps, true);
+
+    // First pass: subscriptions only. A topic name carries a `.NN` suffix when any instance of it has multi_id > 0, and
+    // instances can be added anywhere in the file, so the names must be settled before the first record is written.
+    std::set<std::string> multi_instance;
+    uint64_t scanned_bytes = 0;
+    bool stopped_in_scan = false;
+    {
+      auto scan = std::make_shared<ulog_container::ULogContainer>(false);
+      const auto scan_read = ulog_container::readLog(filepath_, scan, [&](uint64_t bytes_read) {
+        scanned_bytes = bytes_read;
+        stopped_in_scan = runtimeHost().isStopRequested();
+        (void)runtimeHost().progressUpdate(steps(bytes_read, kScanSteps));
+        return !stopped_in_scan;
+      });
+      if (!scan_read.opened) {
+        return PJ::unexpected(std::string("cannot open file: ") + filepath_);
+      }
+      for (const auto& [key, sub] : scan->subscriptionsByNameAndMultiId()) {
+        if (key.multi_id > 0) {
+          multi_instance.insert(key.name);
+        }
+      }
     }
 
-    // Get file size for progress.
-    file.seekg(0, std::ios::end);
-    auto file_size = static_cast<uint64_t>(file.tellg());
-    file.seekg(0);
-
-    (void)runtimeHost().progressStart("Importing ULog", file_size, true);
-
-    // Parse via ulog_cpp (ULogContainer adds the data-message clock for parameter changes).
-    auto data_container = std::make_shared<ulog_container::ULogContainer>();
-    ulog_cpp::Reader reader{data_container};
-
-    static constexpr size_t kChunkSize = 65536;
-    std::vector<uint8_t> buffer(kChunkSize);
-    uint64_t bytes_read = 0;
-
-    while (file) {
-      file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(kChunkSize));
-      auto count = static_cast<size_t>(file.gcount());
-      if (count == 0) {
-        break;
+    // Second pass: decode and write each record as it is read. A stop request ends the read; everything written up to
+    // there is already with the host ("Stop and Keep" flushes it, Discard evicts the dataset host-side). A stop during
+    // the first pass keeps the part of the file read by then.
+    auto data_container = std::make_shared<StreamingContainer>(writeHost(), std::move(multi_instance));
+    const auto& result = data_container->result;
+    const auto read = ulog_container::readLog(filepath_, data_container, [&](uint64_t bytes_read) {
+      if (!result.write_error.empty()) {
+        return false;
       }
-
-      reader.readChunk(buffer.data(), static_cast<int>(count));
-      bytes_read += count;
-
-      if (runtimeHost().isStopRequested()) {
-        // Stop reading but KEEP what's parsed: break out and fall through to the write
-        // path so the messages decoded so far are committed. The host's "Stop and Keep"
-        // then flushes them (Discard evicts the dataset host-side). Returning here would
-        // leave the dataset empty — the bug this fixes.
-        break;
+      if (stopped_in_scan) {
+        return bytes_read < scanned_bytes;
       }
-      (void)runtimeHost().progressUpdate(bytes_read);
+      (void)runtimeHost().progressUpdate(kScanSteps + steps(bytes_read, kProgressSteps - kScanSteps));
+      return !runtimeHost().isStopRequested();
+    });
+    if (!read.opened) {
+      return PJ::unexpected(std::string("cannot open file: ") + filepath_);
+    }
+    if (!result.write_error.empty()) {
+      return PJ::unexpected(result.write_error);
+    }
+    if (!read.error.empty()) {
+      runtimeHost().reportMessage(
+          PJ::DataSourceMessageLevel::kWarning,
+          "ULog: stopped reading at a damaged message (" + read.error + "); the data before it is imported");
+    }
+    if (result.out_of_range_timestamps > 0) {
+      runtimeHost().reportMessage(
+          PJ::DataSourceMessageLevel::kWarning, "ULog: skipped " + std::to_string(result.out_of_range_timestamps) +
+                                                    " data record(s) with a damaged timestamp (beyond year 2262)");
     }
 
     if (data_container->hadFatalError()) {
@@ -209,9 +503,8 @@ class ULogSource : public PJ::FileSourceBase {
       return PJ::unexpected(err_msg);
     }
 
-    // Recoverable problems (mid-file corruption, unsupported appended-data
-    // offsets, ...) don't abort the import: ulog_cpp resynchronises and keeps
-    // going. Surface them so a partial result is never mistaken for a complete one.
+    // Recoverable problems (mid-file corruption, ...) don't abort the import: ulog_cpp resynchronises and keeps going.
+    // Surface them so a partial result is never mistaken for a complete one.
     if (!data_container->parsingErrors().empty()) {
       const auto& errors = data_container->parsingErrors();
       runtimeHost().reportMessage(
@@ -220,280 +513,207 @@ class ULogSource : public PJ::FileSourceBase {
               " parsing problem(s), data may be incomplete. First: " + errors.front());
     }
 
-    // Get file start timestamp (microseconds).
-    uint64_t file_start_time_us = data_container->fileHeader().header().timestamp;
-
-    // Iterate subscriptions grouped by name and multi_id.
-    const auto& subs_map = data_container->subscriptionsByNameAndMultiId();
-
-    // Detect which names have multiple IDs for suffix generation.
-    std::map<std::string, int> name_max_multi_id;
-    for (const auto& [key, sub] : subs_map) {
-      auto it = name_max_multi_id.find(key.name);
-      if (it == name_max_multi_id.end()) {
-        name_max_multi_id[key.name] = key.multi_id;
-      } else {
-        it->second = std::max(it->second, key.multi_id);
+    // The initial parameter values and the file info hold from the start of the dataset's time range: the earliest
+    // of the header timestamp, the records (sample-index fallbacks included) and the logged messages. In-flight
+    // parameter changes never precede the header timestamp (ULogContainer clamps them).
+    uint64_t snapshot_time_us = std::min(data_container->fileHeader().header().timestamp, result.earliest_record_us);
+    for (const auto& log : data_container->logging()) {
+      if (log.timestamp() <= ulog_container::kMaxTimestampUs) {
+        snapshot_time_us = std::min(snapshot_time_us, log.timestamp());
       }
     }
 
-    size_t total_series_count = 0;
-
-    // Diagnostics are aggregated and reported once: a malformed log can define
-    // thousands of subscriptions, and one message per problem would flood the
-    // host (whose dedup is by exact text).
-    std::vector<std::string> topics_without_timestamp;
-    size_t short_records = 0;
-    std::string first_short_record_topic;
-
-    for (const auto& [key, sub] : subs_map) {
-      if (!sub || sub->size() == 0) {
-        continue;
-      }
-
-      // Build topic name, adding multi_id suffix when needed.
-      std::string topic_name = key.name;
-      auto max_it = name_max_multi_id.find(key.name);
-      if (max_it != name_max_multi_id.end() && max_it->second > 0) {
-        char buf[16];
-        std::snprintf(buf, sizeof(buf), ".%02d", key.multi_id);
-        topic_name += buf;
-      }
-
-      // Collect flattened field names.
-      std::vector<std::string> field_names;
-      ulog_flatten::collectFlatFieldNames(*sub->format(), {}, field_names);
-      if (field_names.empty()) {
-        continue;
-      }
-
-      // Ensure topic and pre-register all fields.
-      auto topic = writeHost().ensureTopic(topic_name);
-      if (!topic) {
-        return PJ::unexpected(topic.error());
-      }
-
-      std::vector<PJ::PrimitiveType> field_types;
-      ulog_flatten::forEachFlatLeaf(*sub->format(), 0, [&](const ulog_flatten::FlatLeaf& leaf) {
-        field_types.push_back(leaf.is_string ? PJ::PrimitiveType::kString : ulogTypeToPrimitive(leaf.type));
-      });
-
-      // Rows are appended by handle: the by-name path copies every field name
-      // into each row and makes the host re-resolve it, per field per record.
-      std::vector<PJ::sdk::FieldHandle> field_handles;
-      field_handles.reserve(field_names.size());
-      for (size_t fi = 0; fi < field_names.size() && fi < field_types.size(); ++fi) {
-        auto field = writeHost().ensureField(*topic, field_names[fi], field_types[fi]);
-        if (!field) {
-          return PJ::unexpected(field.error());
-        }
-        field_handles.push_back(*field);
-      }
-
-      // The spec mandates a `uint64_t timestamp` field but not its position, so
-      // locate it by name. A format without one (seen in the wild — original
-      // plugin issue #1154) falls back to the sample index, exactly as the
-      // original DataLoadULog did (`timestamps[i].value_or(i)` microseconds).
-      const auto ts_offset = ulog_flatten::findTimestampOffset(*sub->format());
-      if (!ts_offset) {
-        topics_without_timestamp.push_back(topic_name);
-      }
-      // A trailing `_padding*` field is not required to be present in the
-      // logged bytes (ULog spec, "Padding": trailing padding "may not be
-      // logged, to avoid writing unnecessary data"), so the minimum valid
-      // payload size excludes it; padding anywhere else in the format still
-      // counts (see ulog_flatten::loggedSizeBytes).
-      const auto format_size = ulog_flatten::loggedSizeBytes(*sub->format());
-
-      // Write data records.
-      std::vector<PJ::sdk::BoundFieldValue> row_fields;
-      row_fields.reserve(field_handles.size());
-      std::vector<PJ::sdk::ValueRef> values;
-      values.reserve(field_names.size());
-
-      const auto& raw_samples = sub->rawSamples();
-      for (size_t i = 0; i < raw_samples.size(); ++i) {
-        const auto& raw = raw_samples[i].data();
-
-        // ulog_cpp validates the message FRAME, not the payload against the
-        // format. A record shorter than its format is corrupt: skip it rather
-        // than fabricate a timestamp and null fields for it.
-        if (raw.size() < format_size) {
-          if (short_records++ == 0) {
-            first_short_record_topic = topic_name;
-          }
-          continue;
-        }
-
-        // Extract the timestamp (uint64_t microseconds) and convert to nanoseconds.
-        uint64_t timestamp_us = static_cast<uint64_t>(i);
-        if (ts_offset) {
-          std::memcpy(&timestamp_us, raw.data() + *ts_offset, sizeof(timestamp_us));
-        }
-        auto ts_ns = static_cast<int64_t>(timestamp_us) * 1000;
-
-        // Extract all field values from raw bytes.
-        values.clear();
-        extractFlatValues(raw.data(), raw.size(), *sub->format(), values);
-
-        // Build row.
-        row_fields.clear();
-        size_t count = std::min(values.size(), field_handles.size());
-        for (size_t j = 0; j < count; ++j) {
-          row_fields.push_back({.field = field_handles[j], .value = values[j]});
-        }
-
-        auto status = writeHost().appendBoundRecord(
-            *topic, PJ::Timestamp{ts_ns},
-            PJ::Span<const PJ::sdk::BoundFieldValue>(row_fields.data(), row_fields.size()));
-        if (!status) {
-          return status;
-        }
-      }
-
-      total_series_count += field_names.size();
-    }
-
-    // Joins up to `max_shown` names, then "... (+N more)".
-    auto sample_list = [](const std::vector<std::string>& names, size_t max_shown) {
-      std::string out;
-      for (size_t i = 0; i < names.size() && i < max_shown; ++i) {
-        out += (i ? ", " : "") + names[i];
-      }
-      if (names.size() > max_shown) {
-        out += ", ... (+" + std::to_string(names.size() - max_shown) + " more)";
-      }
-      return out;
-    };
-
-    if (!topics_without_timestamp.empty()) {
+    if (!result.topics_without_timestamp.empty()) {
       runtimeHost().reportMessage(
           PJ::DataSourceMessageLevel::kWarning,
-          "ULog: " + std::to_string(topics_without_timestamp.size()) +
+          "ULog: " + std::to_string(result.topics_without_timestamp.size()) +
               " message format(s) have no timestamp field; the sample index is used as time: " +
-              sample_list(topics_without_timestamp, 5));
+              sampleList(result.topics_without_timestamp, 5));
     }
-    if (short_records > 0) {
+    if (result.short_records > 0) {
       runtimeHost().reportMessage(
-          PJ::DataSourceMessageLevel::kWarning, "ULog: skipped " + std::to_string(short_records) +
+          PJ::DataSourceMessageLevel::kWarning, "ULog: skipped " + std::to_string(result.short_records) +
                                                     " data record(s) shorter than their message format (first in '" +
-                                                    first_short_record_topic + "')");
+                                                    result.first_short_record_topic + "')");
     }
 
-    // Write parameters as `_parameters/<name>` timeseries: the initial snapshot
-    // at file start, then every in-flight change at the data-message clock it
-    // appeared under (PlotJuggler#1245). PX4 parameters are int32/float only;
-    // anything else is collected and reported once instead of silently skipped.
-    std::vector<std::string> non_numeric_params;
-    auto write_parameter = [&](const std::string& param_name, const ulog_cpp::Parameter& param,
-                               uint64_t ts_us) -> PJ::Status {
-      double param_value = 0.0;
-      try {
-        param_value = param.value().as<double>();
-      } catch (const std::exception&) {
-        std::string str_val;
-        try {
-          str_val = param.value().as<std::string>();
-        } catch (...) {}
-        non_numeric_params.push_back(param_name + "=" + str_val);
-        return PJ::okStatus();  // convert BEFORE ensureTopic: no empty topics
-      }
-
-      auto topic = writeHost().ensureTopic("_parameters/" + param_name);
-      if (!topic) {
-        return PJ::unexpected(topic.error());
-      }
-      auto ts_ns = static_cast<int64_t>(ts_us) * 1000;
-      return writeHost().appendRecord(*topic, PJ::Timestamp{ts_ns}, {{.name = "value", .value = param_value}});
-    };
-
-    for (const auto& [param_name, param] : data_container->initialParameters()) {
-      auto status = write_parameter(param_name, param, file_start_time_us);
-      if (!status) {
-        return status;
+    // `_info`: one field per info key, numeric or text (sys_name, ver_hw, ...), in one record at the snapshot time.
+    // Ordinary INFO entries, then the first instance of each INFO_MULTIPLE key not already among them.
+    nlohmann::json info = nlohmann::json::object();
+    for (const auto& [key, message] : data_container->messageInfo()) {
+      info[key] = ulogValueToJson(message.value());
+    }
+    for (const auto& [key, instances] : data_container->messageInfoMulti()) {
+      if (!instances.empty() && !instances[0].empty()) {
+        info.emplace(key, ulogValueToJson(instances[0][0].value()));
       }
     }
-    for (const auto& change : data_container->timedChangedParameters()) {
-      auto status = write_parameter(change.parameter.field().name(), change.parameter, change.timestamp_us);
-      if (!status) {
-        return status;
-      }
-    }
-    if (!non_numeric_params.empty()) {
-      runtimeHost().reportMessage(
-          PJ::DataSourceMessageLevel::kInfo,
-          "ULog: " + std::to_string(non_numeric_params.size()) +
-              " non-numeric parameter message(s) not plotted: " + sample_list(non_numeric_params, 5));
-    }
-
-    // Write file info metadata as `_info/<key>` topics (numeric values) and
-    // report string values as info messages. Both ordinary INFO entries
-    // (sys_name, ver_hw, ...) and the first instance of each INFO_MULTIPLE key.
     {
-      auto write_info = [&](const std::string& key, const ulog_cpp::MessageInfo& info) {
-        double val = 0.0;
-        try {
-          val = info.value().as<double>();
-        } catch (...) {
-          // Non-numeric info: try as string via reportMessage
-          try {
-            std::string str_val = info.value().as<std::string>();
-            runtimeHost().reportMessage(PJ::DataSourceMessageLevel::kInfo, key + ": " + str_val);
-          } catch (...) {}
-          return;
+      std::vector<PJ::sdk::NamedFieldValue> fields;
+      for (const auto& [key, value] : info.items()) {
+        if (auto number = plottable(value)) {
+          fields.push_back({.name = key, .value = *number});
+        } else if (value.is_string()) {
+          fields.push_back({.name = key, .value = std::string_view(value.get_ref<const std::string&>())});
         }
-        auto topic = writeHost().ensureTopic("_info/" + key);
-        if (!topic) {
-          return;
+      }
+      if (!fields.empty()) {
+        auto topic = writeHost().ensureTopic("_info");
+        auto status = topic ? writeHost().appendRecord(*topic, fromMicros(snapshot_time_us), fields)
+                            : PJ::Status(PJ::unexpected(topic.error()));
+        warnIfRefused("_info", status);
+      }
+    }
+
+    // `_parameters`: one field per parameter, so each is a series right under the topic. The initial snapshot is one
+    // record at the snapshot time; each in-flight change is a record at the data-message clock it appeared under
+    // naming only its parameter: the host stores the others as null, which a numeric series skips.
+    // PX4 parameters are int32/float only; anything else is collected and reported once instead of silently skipped.
+    {
+      std::vector<std::string> non_numeric_params;
+      auto numeric = [&](const std::string& name, const ulog_cpp::Parameter& param) {
+        const nlohmann::json value = ulogValueToJson(param.value());
+        auto number = plottable(value);
+        if (!number) {
+          non_numeric_params.push_back(
+              name + "=" + value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
         }
-        auto ts_ns = static_cast<int64_t>(file_start_time_us) * 1000;
-        (void)writeHost().appendRecord(*topic, PJ::Timestamp{ts_ns}, {{.name = "value", .value = val}});
+        return number;
       };
-
-      for (const auto& [key, info] : data_container->messageInfo()) {
-        write_info(key, info);
-      }
-      for (const auto& [key, values_vec] : data_container->messageInfoMulti()) {
-        if (values_vec.empty() || values_vec[0].empty()) {
-          continue;
+      std::vector<PJ::sdk::NamedFieldValue> snapshot;
+      for (const auto& [name, param] : data_container->initialParameters()) {
+        if (auto value = numeric(name, param)) {
+          snapshot.push_back({.name = name, .value = *value});
         }
-        write_info(key, values_vec[0][0]);  // first instance
       }
-    }
-
-    // Write embedded log messages as _log/ topic.
-    {
-      const auto& logs = data_container->logging();
-      if (!logs.empty()) {
-        auto topic = writeHost().ensureTopic("_log");
-        if (topic) {
-          (void)writeHost().ensureField(*topic, "level", PJ::PrimitiveType::kString);
-          (void)writeHost().ensureField(*topic, "message", PJ::PrimitiveType::kString);
-          for (const auto& log : logs) {
-            auto ts_ns = static_cast<int64_t>(log.timestamp()) * 1000;
-            std::string level_str = log.logLevelStr();
-            std::string msg = log.message();
-            (void)writeHost().appendRecord(
-                *topic, PJ::Timestamp{ts_ns},
-                {{.name = "level", .value = std::string_view(level_str)},
-                 {.name = "message", .value = std::string_view(msg)}});
+      std::vector<std::pair<uint64_t, PJ::sdk::NamedFieldValue>> changes;
+      for (const auto& change : data_container->timedChangedParameters()) {
+        const std::string& name = change.parameter.field().name();
+        if (auto value = numeric(name, change.parameter)) {
+          changes.push_back({change.timestamp_us, {.name = name, .value = *value}});
+        }
+      }
+      const auto write_parameters = [&]() -> PJ::Status {
+        auto topic = writeHost().ensureTopic("_parameters");
+        if (!topic) {
+          return PJ::unexpected(topic.error());
+        }
+        if (!snapshot.empty()) {
+          if (auto status = writeHost().appendRecord(*topic, fromMicros(snapshot_time_us), snapshot); !status) {
+            return status;
           }
         }
+        for (const auto& [ts_us, field] : changes) {
+          if (auto status = writeHost().appendRecord(*topic, fromMicros(ts_us), {field}); !status) {
+            return status;
+          }
+        }
+        return PJ::okStatus();
+      };
+      if (!snapshot.empty() || !changes.empty()) {
+        warnIfRefused("_parameters", write_parameters());
+      }
+      if (!non_numeric_params.empty()) {
+        runtimeHost().reportMessage(
+            PJ::DataSourceMessageLevel::kInfo,
+            "ULog: " + std::to_string(non_numeric_params.size()) +
+                " non-numeric parameter message(s) not plotted: " + sampleList(non_numeric_params, 5));
       }
     }
 
+    if (!data_container->logging().empty()) {
+      writeLogObjects(data_container->logging());
+    }
+
+    publishDatasetMetadata(std::move(info), *data_container);
+
     runtimeHost().reportMessage(
-        PJ::DataSourceMessageLevel::kInfo, "Imported " + std::to_string(total_series_count) + " time series");
+        PJ::DataSourceMessageLevel::kInfo, "Imported " + std::to_string(result.series_count) + " time series");
 
     return PJ::okStatus();
   }
 
  private:
+  // A refused `_parameters` or `_info` write (such as two names the host normalizes onto one) costs those series
+  // only: the data, the log messages and the dataset info are still imported.
+  void warnIfRefused(const std::string& topic, const PJ::Status& status) {
+    if (!status) {
+      runtimeHost().reportMessage(
+          PJ::DataSourceMessageLevel::kWarning, "ULog: `" + topic + "` incomplete: " + status.error());
+    }
+  }
+
+  // The file info and the last value of each parameter, for the host's dataset info view. A host refusing the
+  // document (its size bounds are host policy) only loses this view: the import is unaffected, and a warning says why
+  // it is empty.
+  void publishDatasetMetadata(nlohmann::json info, const ulog_container::ULogContainer& container) {
+    nlohmann::json parameters = nlohmann::json::object();
+    for (const auto& [name, parameter] : container.finalParameters()) {
+      parameters[name] = ulogValueToJson(parameter.value());
+    }
+    if (info.empty() && parameters.empty()) {
+      return;
+    }
+    const nlohmann::json document = {{"info", std::move(info)}, {"parameters", std::move(parameters)}};
+    // A ULog string is raw bytes: replace invalid UTF-8 instead of throwing.
+    if (auto status =
+            runtimeHost().setDatasetMetadata(document.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+        !status) {
+      runtimeHost().reportMessage(
+          PJ::DataSourceMessageLevel::kWarning,
+          "ULog: file info and parameters are not in the dataset info: " + status.error());
+    }
+  }
+
+  // The logged messages as kLog objects on the `_log` object topic, for the Log panel. A PX4 module prefix becomes
+  // the source, a tagged message's tag the category.
+  void writeLogObjects(const std::vector<ulog_cpp::Logging>& logs) {
+    const auto* owh = objectWriteHost();
+    if (owh == nullptr) {
+      runtimeHost().reportMessage(
+          PJ::DataSourceMessageLevel::kWarning,
+          "ULog: the host has no object store; " + std::to_string(logs.size()) + " logged message(s) not imported");
+      return;
+    }
+    auto topic = owh->registerTopic("_log", PJ::sdk::BuiltinObjectType::kLog);
+    if (!topic) {
+      runtimeHost().reportMessage(PJ::DataSourceMessageLevel::kWarning, "ULog: log objects skipped: " + topic.error());
+      return;
+    }
+    size_t damaged = 0;
+    for (const auto& log : logs) {
+      if (log.timestamp() > ulog_container::kMaxTimestampUs) {
+        ++damaged;
+        continue;
+      }
+      PJ::sdk::Log entry;
+      entry.timestamp_ns = fromMicros(log.timestamp());
+      entry.level = toLogLevel(log.logLevel());
+      const auto [module, text] = ulog_detail::splitModulePrefix(log.message());
+      entry.source = std::string(module);
+      entry.message = std::string(text);
+      if (log.hasTag()) {
+        entry.category = std::to_string(log.tag());
+      }
+      const auto payload = PJ::serializeLog(entry);
+      if (auto status = owh->pushOwned(
+              *topic, PJ::Timestamp{entry.timestamp_ns}, PJ::Span<const uint8_t>(payload.data(), payload.size()));
+          !status) {
+        runtimeHost().reportMessage(
+            PJ::DataSourceMessageLevel::kWarning, "ULog: log objects stopped: " + status.error());
+        return;
+      }
+    }
+    if (damaged > 0) {
+      runtimeHost().reportMessage(
+          PJ::DataSourceMessageLevel::kWarning, "ULog: skipped " + std::to_string(damaged) +
+                                                    " logged message(s) with a damaged timestamp (beyond year 2262)");
+    }
+  }
+
   std::string filepath_;
-  ulog_detail::ULogParamsDialog dialog_;
 };
 
 }  // namespace
 
-PJ_DIALOG_PLUGIN(ulog_detail::ULogParamsDialog, kUlogManifest)
 PJ_DATA_SOURCE_PLUGIN(ULogSource, kUlogManifest)

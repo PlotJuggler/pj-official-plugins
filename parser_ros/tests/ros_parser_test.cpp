@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,8 @@
 #include <rosx_introspection/serializer.hpp>
 #include <string>
 #include <tuple>
+#include <type_traits>
+#include <variant>
 #include <vector>
 
 #include "../../common/builtin_object_compat.hpp"
@@ -78,26 +81,18 @@ struct RosParserFixture {
   }
 };
 
-// --- CDR serialization helpers ---
-
-// Build a CDR-encoded buffer for a simple flat message using NanoCDR_Serializer.
-// The message definition and the serialized fields must match.
-
+// Builds a CDR-encoded buffer with NanoCDR_Serializer; the serialized fields must match the message definition.
 std::vector<uint8_t> serializeCdr(const std::function<void(RosMsgParser::NanoCDR_Serializer&)>& fill) {
   RosMsgParser::NanoCDR_Serializer encoder;
   fill(encoder);
   return std::vector<uint8_t>(encoder.getBufferData(), encoder.getBufferData() + encoder.getBufferSize());
 }
 
-// --- ROS message definitions (text format) ---
-
-// Simple scalar message: int32 + float64 + bool
 static const char* kSimpleScalarDef =
     "int32 status\n"
     "float64 temperature\n"
     "bool active\n";
 
-// Nested message: Header with stamp (sec/nanosec) + a float64 value
 static const char* kNestedDef =
     "Header header\n"
     "float64 value\n"
@@ -110,15 +105,12 @@ static const char* kNestedDef =
     "int32 sec\n"
     "uint32 nanosec\n";
 
-// String message: just a string field
 static const char* kStringDef = "string data\n";
 
-// Array message: fixed-size and variable-size arrays
 static const char* kArrayDef =
     "float64[3] position\n"
     "int32 count\n";
 
-// Variable-length array message
 static const char* kVarArrayDef =
     "float64[] values\n"
     "int32 count\n";
@@ -132,8 +124,6 @@ module pkg {
   };
 };
 )";
-
-// ---- Tests ----
 
 TEST(RosParserTest, StreamedActionFeedbackSchema) {
   RosParserFixture f;
@@ -368,7 +358,7 @@ TEST(RosParserTest, OmgIdlSchemaParsesCdrPayload) {
   EXPECT_TRUE(found_active);
 }
 
-// Original schema and first message from PlotJuggler issue #851's ROS2 IDL MCAP.
+// Schema and first message of the ROS 2 IDL MCAP attached to PlotJuggler issue #851.
 TEST(RosParserTest, Ros2IdlSchemaParsesOriginalAckermannCdr) {
   std::ifstream schema_file(std::string(PJ_ROS_PARSER_TEST_DATA_DIR) + "/ros2idl_ackermann.idl");
   ASSERT_TRUE(schema_file.is_open());
@@ -445,14 +435,11 @@ TEST(RosParserTest, ClassifiesRos2IdlSchemaWithoutLoadConfig) {
   EXPECT_EQ(f.handle.classifySchema(type, bytes), PJ::sdk::BuiltinObjectType::kPointCloud);
 }
 
-// --- Advertise-time classification: bindSchema() with NO loadConfig() ---
-//
-// The demand-subscription host classifies advertised topics through a
-// throwaway handle via bindSchema() -> classifySchema(); the schema encoding
-// only travels later in the binding request's parser_config_json. Per the SDK
-// contract (message_parser_protocol.h) classify_schema must be correct right
-// after bind_schema, so the parser infers the format from the inputs' shape
-// and compiles eagerly.
+// Advertise-time classification, bindSchema() with NO loadConfig(): the demand-subscription host
+// classifies advertised topics through a throwaway handle via bindSchema() -> classifySchema(), and
+// the schema encoding only travels later in parser_config_json. Per the SDK contract
+// (message_parser_protocol.h) classify_schema must be correct right after bind_schema, so the parser
+// infers the format from the inputs' shape and compiles eagerly.
 
 TEST(RosParserTest, ClassifiesPointCloud2WithoutLoadConfig) {
   RosParserFixture f;
@@ -764,26 +751,21 @@ TEST(RosParserTest, NativeIntegerTypes) {
 }
 
 TEST(RosParserTest, ArrayClampingConfig) {
-  // Test that saveConfig/loadConfig round-trips max_array_size.
   RosParserFixture f;
   f.setUp();
 
-  // Default config should have max_array_size = 500
   std::string cfg;
   ASSERT_TRUE(f.handle.saveConfig(cfg));
   EXPECT_NE(cfg.find("\"max_array_size\""), std::string::npos);
   EXPECT_NE(cfg.find("500"), std::string::npos);
 
-  // Load a custom config
   ASSERT_TRUE(f.handle.loadConfig(R"({"max_array_size":100})"));
   ASSERT_TRUE(f.handle.saveConfig(cfg));
   EXPECT_NE(cfg.find("100"), std::string::npos);
 
-  // Load empty/invalid JSON should use defaults (not fail)
+  // An empty config keeps the defaults rather than failing.
   ASSERT_TRUE(f.handle.loadConfig("{}"));
 }
-
-// ---- Helper: find field by name ----
 
 const PJ::sdk::testing::RecordedField* findField(const PJ::sdk::testing::RecordedRow& row, const std::string& name) {
   for (const auto& f : row.fields) {
@@ -794,14 +776,12 @@ const PJ::sdk::testing::RecordedField* findField(const PJ::sdk::testing::Recorde
   return nullptr;
 }
 
-// ---- Helper: serialize a ROS2 header (sec, nsec, frame_id) ----
 void serializeHeader(RosMsgParser::NanoCDR_Serializer& enc, int32_t sec, uint32_t nsec, const std::string& frame_id) {
   enc.serialize(RosMsgParser::INT32, RosMsgParser::Variant(sec));
   enc.serialize(RosMsgParser::UINT32, RosMsgParser::Variant(nsec));
   enc.serializeString(frame_id);
 }
 
-// ---- Helper: serialize a quaternion (x,y,z,w) ----
 void serializeQuaternion(RosMsgParser::NanoCDR_Serializer& enc, double x, double y, double z, double w) {
   enc.serialize(RosMsgParser::FLOAT64, RosMsgParser::Variant(x));
   enc.serialize(RosMsgParser::FLOAT64, RosMsgParser::Variant(y));
@@ -809,14 +789,11 @@ void serializeQuaternion(RosMsgParser::NanoCDR_Serializer& enc, double x, double
   enc.serialize(RosMsgParser::FLOAT64, RosMsgParser::Variant(w));
 }
 
-// ---- Helper: serialize a vector3 (x,y,z) ----
 void serializeVector3(RosMsgParser::NanoCDR_Serializer& enc, double x, double y, double z) {
   enc.serialize(RosMsgParser::FLOAT64, RosMsgParser::Variant(x));
   enc.serialize(RosMsgParser::FLOAT64, RosMsgParser::Variant(y));
   enc.serialize(RosMsgParser::FLOAT64, RosMsgParser::Variant(z));
 }
-
-// ===== ROS message definitions for specialized types =====
 
 static const char* kPoseDef =
     "Point position\n"
@@ -885,25 +862,29 @@ static const char* kJointStateDef =
     "MSG: builtin_interfaces/Time\n"
     "int32 sec\nuint32 nanosec\n";
 
-static const char* kDiagnosticArrayDef =
-    "std_msgs/Header header\n"
-    "diagnostic_msgs/DiagnosticStatus[] status\n"
-    "================\n"
-    "MSG: std_msgs/Header\n"
-    "builtin_interfaces/Time stamp\nstring frame_id\n"
-    "================\n"
-    "MSG: builtin_interfaces/Time\n"
-    "int32 sec\nuint32 nanosec\n"
-    "================\n"
-    "MSG: diagnostic_msgs/DiagnosticStatus\n"
-    // Canonical field order (matches diagnostic_msgs/msg/DiagnosticStatus): the
-    // byte constants are NOT serialized, then `level` precedes `name` on the wire.
-    "byte OK=0\nbyte WARN=1\nbyte ERROR=2\nbyte STALE=3\n"
-    "byte level\nstring name\nstring message\nstring hardware_id\n"
-    "diagnostic_msgs/KeyValue[] values\n"
-    "================\n"
-    "MSG: diagnostic_msgs/KeyValue\n"
-    "string key\nstring value\n";
+// A ROS 2 .msg DiagnosticArray whose DiagnosticStatus declares `status_fields`.
+static std::string diagnosticArrayDef(const std::string& status_fields) {
+  return "std_msgs/Header header\n"
+         "diagnostic_msgs/DiagnosticStatus[] status\n"
+         "================\n"
+         "MSG: std_msgs/Header\n"
+         "builtin_interfaces/Time stamp\nstring frame_id\n"
+         "================\n"
+         "MSG: builtin_interfaces/Time\n"
+         "int32 sec\nuint32 nanosec\n"
+         "================\n"
+         "MSG: diagnostic_msgs/DiagnosticStatus\n"
+         "byte OK=0\nbyte WARN=1\nbyte ERROR=2\nbyte STALE=3\n" +
+         status_fields +
+         "================\n"
+         "MSG: diagnostic_msgs/KeyValue\n"
+         "string key\nstring value\n";
+}
+
+// Canonical field order (matches diagnostic_msgs/msg/DiagnosticStatus): the byte
+// constants are NOT serialized, then `level` precedes `name` on the wire.
+static const std::string kDiagnosticArrayDef = diagnosticArrayDef(
+    "byte level\nstring name\nstring message\nstring hardware_id\ndiagnostic_msgs/KeyValue[] values\n");
 
 static const char* kTFMessageDef =
     "geometry_msgs/TransformStamped[] transforms\n"
@@ -927,8 +908,6 @@ static const char* kTFMessageDef =
     "================\n"
     "MSG: geometry_msgs/Quaternion\n"
     "float64 x\nfloat64 y\nfloat64 z\nfloat64 w\n";
-
-// ===== Specialization tests =====
 
 TEST(RosParserTest, QuaternionRPY) {
   // Identity quaternion (0,0,0,1) → RPY all zeros.
@@ -991,12 +970,10 @@ TEST(RosParserTest, PoseWithRPY) {
   EXPECT_NE(findField(f.recorder.rows()[0], "/orientation/pitch"), nullptr);
 }
 
-// Regression (scalar route): a truncated message whose scalar (void) handler reads
-// past the end must fail cleanly, not std::terminate. The void handlers run through
-// wrapVoidHandler(), which — unlike the object handlers — is the C-ABI-facing entry
-// for the scalar route, so it must catch the CDR decode throw before it crosses the
-// noexcept trampoline. Here geometry_msgs/Pose carries only position (3 doubles);
-// handlePose throws reading the missing orientation.
+// A truncated message whose scalar (void) handler reads past the end must fail cleanly, not
+// std::terminate: wrapVoidHandler(), unlike the object handlers, is the C-ABI-facing entry of the
+// scalar route and must catch the CDR decode throw before it crosses the noexcept trampoline. Here
+// geometry_msgs/Pose carries only position (3 doubles), so handlePose throws reading the orientation.
 TEST(RosParserTest, TruncatedScalarMessageDoesNotTerminate) {
   RosParserFixture f;
   f.setUp();
@@ -1007,6 +984,23 @@ TEST(RosParserTest, TruncatedScalarMessageDoesNotTerminate) {
   });
 
   EXPECT_FALSE(f.parse(payload)) << "truncated scalar message must fail cleanly, not terminate";
+}
+
+// A message the generic route cannot deserialize is a parse error, not an empty record. The bytes come
+// from a real MCAP whose writer aligned the float64 to 4 instead of 8 (CDR alignment is counted after
+// the 4-byte encapsulation header), so the read of `value` runs past the end.
+TEST(RosParserTest, UndecodableGenericMessageIsAParseError) {
+  RosParserFixture f;
+  f.setUp();
+  ASSERT_TRUE(f.bindSchema("pkg/StampedValue", "int32 sec\nuint32 nanosec\nstring frame_id\nfloat64 value\n"));
+
+  const std::vector<uint8_t> misaligned = {0x00, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                           0x00, 0x07, 0x00, 0x00, 0x00, 's',  'e',  'n',  's',  'o',  'r',
+                                           0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x40};
+  const auto status = f.handle.parse(1000, PJ::Span<const uint8_t>(misaligned.data(), misaligned.size()));
+  ASSERT_FALSE(status.has_value());
+  EXPECT_FALSE(status.error().empty());
+  EXPECT_TRUE(f.recorder.rows().empty());
 }
 
 TEST(RosParserTest, ImuRPY) {
@@ -1103,10 +1097,7 @@ TEST(RosParserTest, EmbeddedTimestampDisabled) {
 }
 
 TEST(RosParserTest, CovarianceUpperTriangle6x6) {
-  // Test via Odometry which has PoseWithCovariance (6×6) and TwistWithCovariance (6×6).
-  // We just test that field naming is correct via a simpler path: Imu has 3×3 covariance.
-  // The 6×6 case is tested implicitly through Odometry if needed.
-  // Here we directly test the 3×3 from Imu: 6 upper triangle entries.
+  // Imu's 3x3 covariance: 6 upper-triangle entries.
   RosParserFixture f;
   f.setUp();
   ASSERT_TRUE(f.bindSchema("sensor_msgs/Imu", kImuDef));
@@ -1224,6 +1215,35 @@ TEST(RosParserTest, JointStatePartial) {
   EXPECT_EQ(findField(f.recorder.rows()[0], "/j1/effort"), nullptr);
 }
 
+TEST(RosParserTest, JointStateWithCountBeyondPayloadIsRejected) {
+  RosParserFixture f;
+  f.setUp();
+  ASSERT_TRUE(f.bindSchema("sensor_msgs/JointState", kJointStateDef));
+
+  // A name count no payload of this size can hold: rejected as a decode error
+  // before anything is sized from it.
+  auto corrupt = serializeCdr([](RosMsgParser::NanoCDR_Serializer& enc) {
+    serializeHeader(enc, 10, 0, "");
+    enc.serializeUInt32(1u << 20);
+    enc.serializeString("j1");
+  });
+  EXPECT_FALSE(f.parse(corrupt));
+  EXPECT_TRUE(f.recorder.rows().empty());
+
+  auto valid = serializeCdr([](RosMsgParser::NanoCDR_Serializer& enc) {
+    serializeHeader(enc, 11, 0, "");
+    enc.serializeUInt32(1);
+    enc.serializeString("j1");
+    enc.serializeUInt32(1);
+    enc.serialize(RosMsgParser::FLOAT64, RosMsgParser::Variant(4.0));
+    enc.serializeUInt32(0);
+    enc.serializeUInt32(0);
+  });
+  ASSERT_TRUE(f.parse(valid));
+  ASSERT_EQ(f.recorder.rows().size(), 1u);
+  EXPECT_DOUBLE_EQ(findField(f.recorder.rows()[0], "/j1/position")->numeric, 4.0);
+}
+
 TEST(RosParserTest, DiagnosticArray) {
   RosParserFixture f;
   f.setUp();
@@ -1270,6 +1290,149 @@ TEST(RosParserTest, DiagnosticArray) {
   auto* voltage = findField(f.recorder.rows()[0], "/Battery/voltage");
   ASSERT_NE(voltage, nullptr);
   EXPECT_DOUBLE_EQ(voltage->numeric, 11.2);
+}
+
+// Waymo's MCAP converter declares DiagnosticStatus with `name` before `level` and
+// serializes in that order. The fields are read in the order the schema declares.
+TEST(RosParserTest, DiagnosticArrayFollowsTheSchemaFieldOrder) {
+  const std::string name_first_def = diagnosticArrayDef(
+      "string name\nbyte level\nstring message\nstring hardware_id\ndiagnostic_msgs/KeyValue[] values\n");
+  RosParserFixture f;
+  f.setUp();
+  ASSERT_TRUE(f.bindSchema("diagnostic_msgs/msg/DiagnosticArray", name_first_def));
+
+  auto payload = serializeCdr([](RosMsgParser::NanoCDR_Serializer& enc) {
+    serializeHeader(enc, 1, 0, "");
+    enc.serializeUInt32(1);
+    enc.serializeString("Environmental Context");                                       // name
+    enc.serialize(RosMsgParser::BYTE, RosMsgParser::Variant(static_cast<uint8_t>(2)));  // level ERROR
+    enc.serializeString("OK");                                                          // message
+    enc.serializeString("sensor");                                                      // hardware_id
+    enc.serializeUInt32(1);
+    enc.serializeString("rain");
+    enc.serializeString("0.25");
+  });
+
+  ASSERT_TRUE(f.parse(payload));
+  ASSERT_EQ(f.recorder.rows().size(), 1u);
+  const auto& row = f.recorder.rows()[0];
+  auto* level = findField(row, "/sensor/Environmental Context/level");
+  ASSERT_NE(level, nullptr);
+  EXPECT_DOUBLE_EQ(level->numeric, 2.0);
+  auto* rain = findField(row, "/sensor/Environmental Context/rain");
+  ASSERT_NE(rain, nullptr);
+  EXPECT_DOUBLE_EQ(rain->numeric, 0.25);
+}
+
+// A DiagnosticStatus with a field the specialized reader does not know is decoded
+// by the generic walker, which follows any schema, instead of desyncing.
+TEST(RosParserTest, DiagnosticArrayWithAnUnknownStatusLayoutUsesTheGenericWalker) {
+  const std::string extra_field_def = diagnosticArrayDef(
+      "byte level\nstring name\nstring message\nstring hardware_id\nuint32 code\n"
+      "diagnostic_msgs/KeyValue[] values\n");
+  RosParserFixture f;
+  f.setUp();
+  ASSERT_TRUE(f.bindSchema("diagnostic_msgs/msg/DiagnosticArray", extra_field_def));
+
+  auto payload = serializeCdr([](RosMsgParser::NanoCDR_Serializer& enc) {
+    serializeHeader(enc, 1, 0, "");
+    enc.serializeUInt32(1);
+    enc.serialize(RosMsgParser::BYTE, RosMsgParser::Variant(static_cast<uint8_t>(1)));
+    enc.serializeString("Battery");
+    enc.serializeString("Low");
+    enc.serializeString("");
+    enc.serializeUInt32(42);  // code
+    enc.serializeUInt32(0);   // no values
+  });
+
+  ASSERT_TRUE(f.parse(payload));
+  ASSERT_EQ(f.recorder.rows().size(), 1u);
+  const auto& row = f.recorder.rows()[0];
+  EXPECT_EQ(findField(row, "/Battery/level"), nullptr) << "the specialized reader would misread this layout";
+  auto* code = findField(row, "/status[0]/code");
+  ASSERT_NE(code, nullptr);
+  EXPECT_DOUBLE_EQ(code->numeric, 42.0);
+}
+
+// A fixed-size values array has no length prefix on the wire, so the
+// specialized reader (which reads one) must not bind.
+TEST(RosParserTest, DiagnosticArrayWithFixedSizeValuesUsesTheGenericWalker) {
+  const std::string fixed_values_def = diagnosticArrayDef(
+      "byte level\nstring name\nstring message\nstring hardware_id\ndiagnostic_msgs/KeyValue[1] values\n");
+  RosParserFixture f;
+  f.setUp();
+  ASSERT_TRUE(f.bindSchema("diagnostic_msgs/msg/DiagnosticArray", fixed_values_def));
+
+  auto payload = serializeCdr([](RosMsgParser::NanoCDR_Serializer& enc) {
+    serializeHeader(enc, 1, 0, "");
+    enc.serializeUInt32(1);
+    enc.serialize(RosMsgParser::BYTE, RosMsgParser::Variant(static_cast<uint8_t>(1)));
+    enc.serializeString("Battery");
+    enc.serializeString("Low");
+    enc.serializeString("");
+    enc.serializeString("voltage");  // values[0], no count before it
+    enc.serializeString("11.2");
+  });
+
+  ASSERT_TRUE(f.parse(payload));
+  ASSERT_EQ(f.recorder.rows().size(), 1u);
+  EXPECT_EQ(findField(f.recorder.rows()[0], "/Battery/level"), nullptr);
+}
+
+// The ros2idl form of the standard layout (octet level, constants in their own
+// module) keeps the specialized reader.
+TEST(RosParserTest, DiagnosticArrayIdlStandardLayoutStaysSpecialized) {
+  const auto section = [](const std::string& name, const std::string& body) {
+    return std::string(80, '=') + "\nIDL: " + name + "\n" + body;
+  };
+  const std::string idl =
+      section(
+          "diagnostic_msgs/msg/DiagnosticArray",
+          "#include \"diagnostic_msgs/msg/DiagnosticStatus.idl\"\n#include \"std_msgs/msg/Header.idl\"\n"
+          "module diagnostic_msgs {\n  module msg {\n    struct DiagnosticArray {\n"
+          "      std_msgs::msg::Header header;\n"
+          "      sequence<diagnostic_msgs::msg::DiagnosticStatus> status;\n    };\n  };\n};\n") +
+      section(
+          "diagnostic_msgs/msg/DiagnosticStatus",
+          "#include \"diagnostic_msgs/msg/KeyValue.idl\"\n"
+          "module diagnostic_msgs {\n  module msg {\n    module DiagnosticStatus_Constants {\n"
+          "      const octet OK = 0;\n      const octet WARN = 1;\n    };\n    struct DiagnosticStatus {\n"
+          "      octet level;\n      string name;\n      string message;\n      string hardware_id;\n"
+          "      sequence<diagnostic_msgs::msg::KeyValue> values;\n    };\n  };\n};\n") +
+      section(
+          "diagnostic_msgs/msg/KeyValue",
+          "module diagnostic_msgs {\n  module msg {\n    struct KeyValue {\n"
+          "      string key;\n      string value;\n    };\n  };\n};\n") +
+      section(
+          "std_msgs/msg/Header",
+          "#include \"builtin_interfaces/msg/Time.idl\"\n"
+          "module std_msgs {\n  module msg {\n    struct Header {\n"
+          "      builtin_interfaces::msg::Time stamp;\n      string frame_id;\n    };\n  };\n};\n") +
+      section(
+          "builtin_interfaces/msg/Time",
+          "module builtin_interfaces {\n  module msg {\n    struct Time {\n"
+          "      int32 sec;\n      uint32 nanosec;\n    };\n  };\n};\n");
+  RosParserFixture f;
+  f.setUp();
+  ASSERT_TRUE(f.bindSchema("diagnostic_msgs/msg/DiagnosticArray", idl, "ros2idl"));
+
+  auto payload = serializeCdr([](RosMsgParser::NanoCDR_Serializer& enc) {
+    serializeHeader(enc, 1, 0, "");
+    enc.serializeUInt32(1);
+    enc.serialize(RosMsgParser::BYTE, RosMsgParser::Variant(static_cast<uint8_t>(2)));
+    enc.serializeString("Battery");
+    enc.serializeString("Low");
+    enc.serializeString("hw");
+    enc.serializeUInt32(1);
+    enc.serializeString("voltage");
+    enc.serializeString("11.2");
+  });
+
+  ASSERT_TRUE(f.parse(payload));
+  ASSERT_EQ(f.recorder.rows().size(), 1u);
+  auto* level = findField(f.recorder.rows()[0], "/hw/Battery/level");
+  ASSERT_NE(level, nullptr) << "not decoded by the specialized reader";
+  EXPECT_DOUBLE_EQ(level->numeric, 2.0);
 }
 
 TEST(RosParserTest, DiagnosticArrayRepeatedAndEmptyKeys) {
@@ -1392,14 +1555,14 @@ TEST(RosParserTest, TFMessageProducesFrameTransformsObject) {
   // out of sync with point clouds.
   EXPECT_EQ(ft->transforms[0].parent_frame_id, "world");
   EXPECT_EQ(ft->transforms[0].child_frame_id, "base_link");
-  EXPECT_EQ(ft->transforms[0].timestamp, 1000);
+  EXPECT_EQ(ft->transforms[0].timestamp_ns, 1000);
   EXPECT_DOUBLE_EQ(ft->transforms[0].translation.x, 1.0);
   EXPECT_DOUBLE_EQ(ft->transforms[0].translation.z, 3.0);
   EXPECT_DOUBLE_EQ(ft->transforms[0].rotation.w, 1.0);
 
   EXPECT_EQ(ft->transforms[1].parent_frame_id, "base_link");
   EXPECT_EQ(ft->transforms[1].child_frame_id, "sensor");
-  EXPECT_EQ(ft->transforms[1].timestamp, 1000);
+  EXPECT_EQ(ft->transforms[1].timestamp_ns, 1000);
   EXPECT_DOUBLE_EQ(ft->transforms[1].translation.y, 5.0);
   EXPECT_DOUBLE_EQ(ft->transforms[1].rotation.z, 0.707);
 }
@@ -1434,8 +1597,8 @@ TEST(RosParserTest, TFMessageZeroStampStaysStaticNonZeroOverridden) {
   const auto* ft = pj_compat::getBuiltinObject<PJ::sdk::FrameTransforms>(rec->object);
   ASSERT_NE(ft, nullptr);
   ASSERT_EQ(ft->transforms.size(), 2u);
-  EXPECT_EQ(ft->transforms[0].timestamp, 0);     // static: zero stamp preserved
-  EXPECT_EQ(ft->transforms[1].timestamp, 7777);  // dynamic: message time
+  EXPECT_EQ(ft->transforms[0].timestamp_ns, 0);     // static: zero stamp preserved
+  EXPECT_EQ(ft->transforms[1].timestamp_ns, 7777);  // dynamic: message time
 }
 
 // With "use embedded timestamp" ON the toggle wins: every transform keeps its raw
@@ -1470,8 +1633,8 @@ TEST(RosParserTest, TFMessageEmbeddedTimestampKeepsHeaderStamp) {
   const auto* ft = pj_compat::getBuiltinObject<PJ::sdk::FrameTransforms>(rec->object);
   ASSERT_NE(ft, nullptr);
   ASSERT_EQ(ft->transforms.size(), 2u);
-  EXPECT_EQ(ft->transforms[0].timestamp, 1'000'000'500);  // header stamp preserved
-  EXPECT_EQ(ft->transforms[1].timestamp, 2'000'000'000);
+  EXPECT_EQ(ft->transforms[0].timestamp_ns, 1'000'000'500);  // header stamp preserved
+  EXPECT_EQ(ft->transforms[1].timestamp_ns, 2'000'000'000);
 }
 
 TEST(RosParserTest, ClassifiesTFMessageWithoutLoadConfig) {
@@ -1525,7 +1688,7 @@ TEST(RosParserTest, TransformStampedProducesFrameTransformsObject) {
   EXPECT_EQ(ft->transforms[0].child_frame_id, "base_link");
   // Non-zero Header.stamp (5 s), default mode: overridden onto the 999 ns message
   // clock (same resolution as /tf — parseTransformStampedObject shares the handler).
-  EXPECT_EQ(ft->transforms[0].timestamp, 999);
+  EXPECT_EQ(ft->transforms[0].timestamp_ns, 999);
   EXPECT_DOUBLE_EQ(ft->transforms[0].translation.z, 3.0);
   EXPECT_DOUBLE_EQ(ft->transforms[0].rotation.w, 1.0);
 }
@@ -1652,8 +1815,6 @@ TEST(RosParserTest, CameraInfoProducesObject) {
   EXPECT_DOUBLE_EQ(ci->P[0], 500.0);
   EXPECT_DOUBLE_EQ(ci->P[5], 500.0);  // fy
 }
-
-// ===== yolo_msgs/DetectionArray -> sdk::ImageAnnotations =====
 
 // Full nested .msg definition for yolo_msgs/DetectionArray (mgonzs13/yolo_ros).
 // Field order here must match what parseYoloDetectionArray reads positionally.
@@ -1876,7 +2037,7 @@ TEST(RosParserTest, YoloDetectionArrayScalarRouteEmitsNumDetections) {
   ASSERT_NE(num, nullptr);
   EXPECT_DOUBLE_EQ(num->numeric, 2.0);
 
-  // The header used to be read and thrown away here; it is emitted now.
+  // The header series is emitted too.
   const auto* stamp = findField(row, "/header/stamp");
   ASSERT_NE(stamp, nullptr);
   EXPECT_DOUBLE_EQ(stamp->numeric, 7.0);
@@ -1929,12 +2090,10 @@ TEST(RosParserTest, ImageObjectCarriesFrameId) {
   EXPECT_EQ(img->encoding, "mono8");
 }
 
-// Regression: a truncated sensor_msgs/Image whose data[] declares more bytes than
-// the message carries must be REJECTED, not decoded into a span that runs past the
-// payload. NanoCDR's byte-sequence reader does not clamp the declared length to the
-// buffer, so readByteSequence() adds the bound check the ROS1 path already has.
-// Without the fix, parseImage would emit an Image whose data span extends ~82 MB
-// past a 48-byte payload and the 2D viewer's copy would read off the end (SIGSEGV).
+// A truncated sensor_msgs/Image whose data[] declares more bytes than the message carries must be
+// REJECTED, not decoded into a span that runs past the payload. NanoCDR's byte-sequence reader does not
+// clamp the declared length to the buffer, so readByteSequence() adds the bound check the ROS 1 path
+// already has; otherwise the Image's data span would extend ~82 MB past a 48-byte payload.
 TEST(RosParserTest, ImageWithTruncatedDataIsRejected) {
   static const char* kImageDef =
       "std_msgs/Header header\nuint32 height\nuint32 width\nstring encoding\n"
@@ -1968,11 +2127,8 @@ TEST(RosParserTest, ImageWithTruncatedDataIsRejected) {
   EXPECT_FALSE(rec.has_value()) << "truncated Image must be rejected, not decoded into an out-of-bounds span";
 }
 
-// Regression: ROS Bayer CFA images (bayer_rggb8 and friends) carry one raw mosaic
-// sample per pixel (1 byte/pixel). parseImage must ACCEPT them and pass the encoding
-// through verbatim — the viewer demosaics downstream. Previously these were rejected
-// as "unsupported ROS encoding", so bayer camera topics produced no frame at all
-// (the solid red/black tiles seen on real ugv recordings).
+// ROS Bayer CFA images (bayer_rggb8 and friends) carry one raw mosaic sample per pixel (1 byte/pixel).
+// parseImage must ACCEPT them and pass the encoding through verbatim; the viewer demosaics downstream.
 TEST(RosParserTest, ImageBayerRggb8IsAccepted) {
   static const char* kImageDef =
       "std_msgs/Header header\nuint32 height\nuint32 width\nstring encoding\n"
@@ -2412,6 +2568,22 @@ TEST(RosParserTest, RobotDescriptionTopicProducesObject) {
   EXPECT_EQ(rd->text, urdf);
 }
 
+TEST(RosParserTest, RobotDescriptionTopicIngestsThroughTheScalarPath) {
+  // The host's eager-scalar ingest calls parse() before the object route; an object-only handler
+  // without parse_scalars fails with "registered handler has no parse_scalars" and the URDF never
+  // reaches the store.
+  RosParserFixture f;
+  f.setUp();
+  ASSERT_TRUE(f.handle.loadConfig(R"({"topic_name":"/robot_description"})"));
+  ASSERT_TRUE(f.bindSchema("std_msgs/String", "string data\n"));
+
+  const std::string urdf = "<robot name=\"r\"><link name=\"base_link\"/></robot>";
+  auto payload = serializeCdr([&urdf](RosMsgParser::NanoCDR_Serializer& enc) { enc.serializeString(urdf); });
+
+  ASSERT_TRUE(f.parse(payload));
+  EXPECT_TRUE(f.recorder.rows().empty()) << "the URDF text is not stored as a scalar column";
+}
+
 TEST(RosParserTest, RobotDescriptionNamespacedTopicProducesObject) {
   RosParserFixture f;
   f.setUp();
@@ -2640,8 +2812,6 @@ TEST(RosParserTest, TransformStampedSpecialization) {
   EXPECT_DOUBLE_EQ(tx->numeric, 1.0);
 }
 
-// ===== visualization_msgs/Marker(Array) -> sdk::SceneEntities =====
-
 // Builds a visualization_msgs/Marker .msg definition. `humble` adds the
 // texture block (texture_resource/texture/uv_coordinates) and mesh_file field
 // that ROS 2 humble+ carry but EOL foxy/galactic do not.
@@ -2855,7 +3025,7 @@ TEST(RosParserTest, MarkerArrayProducesSceneEntities) {
 
   EXPECT_EQ(se->entities[0].id, "1:a:1");
   EXPECT_EQ(se->entities[0].frame_id, "world");
-  EXPECT_EQ(se->entities[0].timestamp, 1'000'000'500);
+  EXPECT_EQ(se->entities[0].timestamp_ns, 1'000'000'500);
   ASSERT_EQ(se->entities[0].cubes.size(), 1u);
   EXPECT_DOUBLE_EQ(se->entities[0].cubes[0].size.x, 2.0);
   EXPECT_DOUBLE_EQ(se->entities[0].cubes[0].size.z, 4.0);
@@ -2992,10 +3162,8 @@ TEST(RosParserTest, MeshResourceMarkerProducesModel) {
   EXPECT_TRUE(se->entities[0].models[0].override_color);
 }
 
-// ROS 2 humble+ Markers can embed the mesh bytes inline via mesh_file (no
-// resolvable URL needed). Pre-fix decodeOneMarker read and DISCARDED mesh_file,
-// so the model had empty data and nothing rendered. The bytes must survive
-// whole and the media_type be inferred from the filename extension.
+// ROS 2 humble+ Markers can embed the mesh bytes inline via mesh_file (no resolvable URL needed). The
+// bytes must survive whole and the media_type be inferred from the filename extension.
 TEST(RosParserTest, MeshFileMarkerProducesEmbeddedModel) {
   RosParserFixture f;
   f.setUp();
@@ -3024,8 +3192,7 @@ TEST(RosParserTest, MeshFileMarkerProducesEmbeddedModel) {
   EXPECT_FALSE(model.override_color);
 }
 
-// When a publisher provides BOTH mesh_resource (url) and mesh_file (bytes), the
-// faithful translation keeps both — the consumer prefers data when present.
+// A marker with BOTH mesh_resource (url) and mesh_file (bytes) keeps both; the consumer prefers data.
 TEST(RosParserTest, MeshFileAndUrlMarkerKeepsBoth) {
   RosParserFixture f;
   f.setUp();
@@ -3121,7 +3288,7 @@ TEST(RosParserTest, MarkerDeleteAndDeleteAll) {
   ASSERT_EQ(se->deletions.size(), 2u);
   EXPECT_EQ(se->deletions[0].type, PJ::sdk::SceneEntityDeletion::Type::kMatchingId);
   EXPECT_EQ(se->deletions[0].id, "1:a:5");
-  EXPECT_EQ(se->deletions[0].timestamp, 7'000'000'000);
+  EXPECT_EQ(se->deletions[0].timestamp_ns, 7'000'000'000);
   EXPECT_EQ(se->deletions[1].type, PJ::sdk::SceneEntityDeletion::Type::kAll);
 }
 
@@ -3167,8 +3334,6 @@ TEST(RosParserTest, PointsMarkerSkipped) {
   EXPECT_TRUE(se->entities.empty());
   EXPECT_TRUE(se->deletions.empty());
 }
-
-// ===== sensor_msgs/LaserScan -> sdk::PointCloud (eager projection) =====
 
 static const char* kLaserScanDef =
     "std_msgs/Header header\n"
@@ -3306,9 +3471,8 @@ TEST(RosParserTest, LaserScanEmptyScanProducesEmptyCloud) {
   EXPECT_TRUE(pc->is_dense);
 }
 
-// The catalog entry must keep the scalar route on the generic flatten (the
-// pre-existing behavior for LaserScan): angle params and ranges[i] columns
-// still appear, subject to the user-configured array policy.
+// The catalog entry keeps the scalar route on the generic flatten: angle params and ranges[i]
+// columns appear, subject to the user-configured array policy.
 TEST(RosParserTest, LaserScanScalarRouteKeepsGenericFlatten) {
   RosParserFixture f;
   f.setUp();
@@ -3337,11 +3501,301 @@ TEST(RosParserTest, LaserScanScalarRouteKeepsGenericFlatten) {
   EXPECT_EQ(frame_id->string_value, "laser");
 }
 
-// ===== /header/stamp diagnostic timeseries =====
+static const char* kRosLog2Def =
+    "builtin_interfaces/Time stamp\n"
+    "uint8 level\nstring name\nstring msg\nstring file\nstring function\nuint32 line\n"
+    "================\nMSG: builtin_interfaces/Time\nint32 sec\nuint32 nanosec\n";
 
-// Any std_msgs/Header topic on the generic-flatten route gains a single combined
-// /header/stamp (seconds) alongside the split sec/nanosec leaves — a plottable
-// series for diagnosing clock offset/skew against the message (log/publish) time.
+static const char* kRosLog1Def =
+    "std_msgs/Header header\n"
+    "byte level\nstring name\nstring msg\nstring file\nstring function\nuint32 line\nstring[] topics\n"
+    "================\nMSG: std_msgs/Header\nuint32 seq\ntime stamp\nstring frame_id\n";
+
+std::vector<uint8_t> serializeRosLog2(
+    int32_t sec, uint32_t nsec, uint8_t level, const std::string& name, const std::string& msg, uint32_t line) {
+  return serializeCdr([&](RosMsgParser::NanoCDR_Serializer& enc) {
+    enc.serialize(RosMsgParser::INT32, RosMsgParser::Variant(sec));
+    enc.serialize(RosMsgParser::UINT32, RosMsgParser::Variant(nsec));
+    enc.serialize(RosMsgParser::UINT8, RosMsgParser::Variant(level));
+    enc.serializeString(name);
+    enc.serializeString(msg);
+    enc.serializeString("node.cpp");
+    enc.serializeString("spin");
+    enc.serializeUInt32(line);
+  });
+}
+
+PJ::Expected<PJ::sdk::ObjectRecord> parseRosLogObject(
+    RosParserFixture& f, const std::vector<uint8_t>& payload, PJ::Timestamp ts) {
+  auto* base = static_cast<PJ::MessageParserPluginBase*>(f.handle.context());
+  const PJ::sdk::PayloadView view{PJ::Span<const uint8_t>(payload.data(), payload.size()), {}};
+  return base->parseObject(ts, view);
+}
+
+TEST(RosParserTest, RosLogClassifiedAsLog) {
+  for (const char* type : {"rcl_interfaces/msg/Log", "rcl_interfaces/Log"}) {
+    RosParserFixture f;
+    f.setUp();
+    const std::string def(kRosLog2Def);
+    const PJ::Span<const uint8_t> def_span(reinterpret_cast<const uint8_t*>(def.data()), def.size());
+    ASSERT_TRUE(f.bindSchema(type, kRosLog2Def)) << type;
+    EXPECT_EQ(f.handle.classifySchema(type, def_span), PJ::sdk::BuiltinObjectType::kLog) << type;
+  }
+  RosParserFixture f;
+  f.setUp();
+  ASSERT_TRUE(f.handle.loadConfig(R"({"serialization":"ros1"})"));
+  const std::string def(kRosLog1Def);
+  const PJ::Span<const uint8_t> def_span(reinterpret_cast<const uint8_t*>(def.data()), def.size());
+  ASSERT_TRUE(f.bindSchema("rosgraph_msgs/Log", kRosLog1Def, "ros1msg"));
+  EXPECT_EQ(f.handle.classifySchema("rosgraph_msgs/Log", def_span), PJ::sdk::BuiltinObjectType::kLog);
+}
+
+TEST(RosParserTest, RosLog2DecodesAllFields) {
+  RosParserFixture f;
+  f.setUp();
+  ASSERT_TRUE(f.bindSchema("rcl_interfaces/msg/Log", kRosLog2Def));
+
+  auto rec = parseRosLogObject(f, serializeRosLog2(12, 345, 40, "/my_node", "boom", 77), 999);
+  ASSERT_TRUE(rec.has_value()) << rec.error();
+  const auto* log = pj_compat::getBuiltinObject<PJ::sdk::Log>(rec->object);
+  ASSERT_NE(log, nullptr);
+  EXPECT_EQ(log->timestamp_ns, 12LL * 1000000000LL + 345);
+  EXPECT_EQ(log->level, PJ::sdk::Log::Level::kError);
+  EXPECT_EQ(log->source, "/my_node");
+  EXPECT_EQ(log->message, "boom");
+  EXPECT_TRUE(log->category.empty());  // ROS logs have none
+}
+
+TEST(RosParserTest, RosLog2LevelMapping) {
+  using Level = PJ::sdk::Log::Level;
+  const std::vector<std::pair<uint8_t, Level>> table = {{10, Level::kDebug}, {20, Level::kInfo},  {30, Level::kWarning},
+                                                        {40, Level::kError}, {50, Level::kFatal}, {7, Level::kUnknown}};
+  RosParserFixture f;
+  f.setUp();
+  ASSERT_TRUE(f.bindSchema("rcl_interfaces/msg/Log", kRosLog2Def));
+  for (const auto& [raw, expected] : table) {
+    auto rec = parseRosLogObject(f, serializeRosLog2(1, 0, raw, "n", "m", 1), 5);
+    ASSERT_TRUE(rec.has_value()) << rec.error();
+    const auto* log = pj_compat::getBuiltinObject<PJ::sdk::Log>(rec->object);
+    ASSERT_NE(log, nullptr);
+    EXPECT_EQ(log->level, expected) << "raw level " << static_cast<int>(raw);
+  }
+}
+
+TEST(RosParserTest, RosLog2ZeroStampFallsBackToRecordTimestamp) {
+  RosParserFixture f;
+  f.setUp();
+  ASSERT_TRUE(f.bindSchema("rcl_interfaces/msg/Log", kRosLog2Def));
+  auto rec = parseRosLogObject(f, serializeRosLog2(0, 0, 20, "n", "m", 1), 4242);
+  ASSERT_TRUE(rec.has_value()) << rec.error();
+  const auto* log = pj_compat::getBuiltinObject<PJ::sdk::Log>(rec->object);
+  ASSERT_NE(log, nullptr);
+  EXPECT_EQ(log->timestamp_ns, 4242);
+}
+
+TEST(RosParserTest, RosLog1DecodesFieldsWithTopics) {
+  using Level = PJ::sdk::Log::Level;
+  const std::vector<std::pair<uint8_t, Level>> table = {{1, Level::kDebug}, {2, Level::kInfo},   {4, Level::kWarning},
+                                                        {8, Level::kError}, {16, Level::kFatal}, {3, Level::kUnknown}};
+  RosParserFixture f;
+  f.setUp();
+  ASSERT_TRUE(f.handle.loadConfig(R"({"serialization":"ros1"})"));
+  ASSERT_TRUE(f.bindSchema("rosgraph_msgs/Log", kRosLog1Def, "ros1msg"));
+
+  for (const auto& [raw, expected] : table) {
+    std::vector<uint8_t> payload;
+    auto put = [&payload](const auto& value) {
+      const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
+      payload.insert(payload.end(), bytes, bytes + sizeof(value));
+    };
+    auto put_string = [&](const std::string& s) {
+      put(static_cast<uint32_t>(s.size()));
+      payload.insert(payload.end(), s.begin(), s.end());
+    };
+    put(uint32_t{9});         // header.seq
+    put(uint32_t{3});         // header.stamp.sec
+    put(uint32_t{500});       // header.stamp.nsec
+    put_string("frame");      // header.frame_id
+    put(raw);                 // level
+    put_string("/talker");    // name
+    put_string("hello");      // msg
+    put_string("talker.py");  // file
+    put_string("publish");    // function
+    put(uint32_t{123});       // line
+    put(uint32_t{2});         // topics[2]
+    put_string("/rosout");
+    put_string("/chatter");
+
+    auto rec = parseRosLogObject(f, payload, 5);
+    ASSERT_TRUE(rec.has_value()) << rec.error();
+    const auto* log = pj_compat::getBuiltinObject<PJ::sdk::Log>(rec->object);
+    ASSERT_NE(log, nullptr);
+    EXPECT_EQ(log->timestamp_ns, 3LL * 1000000000LL + 500);
+    EXPECT_EQ(log->level, expected) << "raw level " << static_cast<int>(raw);
+    EXPECT_EQ(log->source, "/talker");
+    EXPECT_EQ(log->message, "hello");
+  }
+}
+
+TEST(RosParserTest, RosLogScalarRouteKeepsGenericFlatten) {
+  RosParserFixture f;
+  f.setUp();
+  ASSERT_TRUE(f.bindSchema("rcl_interfaces/msg/Log", kRosLog2Def));
+  ASSERT_TRUE(f.parse(serializeRosLog2(1, 0, 30, "/n", "careful", 55), 99));
+  ASSERT_EQ(f.recorder.rows().size(), 1u);
+  const auto& row = f.recorder.rows()[0];
+
+  const auto* level = PJ::sdk::testing::ParserWriteRecorder::findField(row, "/level");
+  ASSERT_NE(level, nullptr);
+  EXPECT_DOUBLE_EQ(level->numeric, 30.0);
+  const auto* line = PJ::sdk::testing::ParserWriteRecorder::findField(row, "/line");
+  ASSERT_NE(line, nullptr);
+  EXPECT_DOUBLE_EQ(line->numeric, 55.0);
+}
+
+TEST(RosParserTest, RosLogTruncatedPayloadIsRejected) {
+  RosParserFixture f;
+  f.setUp();
+  ASSERT_TRUE(f.bindSchema("rcl_interfaces/msg/Log", kRosLog2Def));
+  auto payload = serializeRosLog2(1, 0, 20, "/n", "message text", 5);
+  payload.resize(payload.size() - 12);  // cut into the file string
+  auto rec = parseRosLogObject(f, payload, 5);
+  EXPECT_FALSE(rec.has_value());
+
+  // Header only.
+  payload.resize(8);
+  EXPECT_FALSE(parseRosLogObject(f, payload, 5).has_value());
+}
+
+static const char* kFoxgloveLogDef =
+    "builtin_interfaces/Time timestamp\n"
+    "uint8 level\nstring message\nstring name\nstring file\nuint32 line\n"
+    "================\nMSG: builtin_interfaces/Time\nint32 sec\nuint32 nanosec\n";
+
+static const char* kStatusTextDef =
+    "std_msgs/Header header\nuint8 severity\nstring text\n"
+    "================\nMSG: std_msgs/Header\nbuiltin_interfaces/Time stamp\nstring frame_id\n"
+    "================\nMSG: builtin_interfaces/Time\nint32 sec\nuint32 nanosec\n";
+
+static const char* kPx4LogMessageDef = "uint64 timestamp\nuint8 severity\nchar[127] text\n";
+static const char* kPx4MavlinkLogDef = "uint64 timestamp\nchar[127] text\nuint8 severity\n";
+
+std::vector<uint8_t> serializeStatusText(int32_t sec, uint8_t severity, const std::string& text) {
+  return serializeCdr([&](RosMsgParser::NanoCDR_Serializer& enc) {
+    enc.serialize(RosMsgParser::INT32, RosMsgParser::Variant(sec));
+    enc.serialize(RosMsgParser::UINT32, RosMsgParser::Variant(uint32_t{7}));
+    enc.serializeString("base_link");
+    enc.serialize(RosMsgParser::UINT8, RosMsgParser::Variant(severity));
+    enc.serializeString(text);
+  });
+}
+
+std::vector<uint8_t> serializePx4Log(uint8_t severity, const std::string& text, bool severity_first) {
+  return serializeCdr([&](RosMsgParser::NanoCDR_Serializer& enc) {
+    enc.serialize(RosMsgParser::UINT64, RosMsgParser::Variant(uint64_t{123456}));
+    auto put_text = [&] {
+      for (size_t i = 0; i < 127; ++i) {
+        const uint8_t c = i < text.size() ? static_cast<uint8_t>(text[i]) : uint8_t{0};
+        enc.serialize(RosMsgParser::UINT8, RosMsgParser::Variant(c));
+      }
+    };
+    if (severity_first) {
+      enc.serialize(RosMsgParser::UINT8, RosMsgParser::Variant(severity));
+      put_text();
+    } else {
+      put_text();
+      enc.serialize(RosMsgParser::UINT8, RosMsgParser::Variant(severity));
+    }
+  });
+}
+
+TEST(RosParserTest, FoxgloveLogDecodesAllFields) {
+  RosParserFixture f;
+  f.setUp();
+  const std::string def(kFoxgloveLogDef);
+  const PJ::Span<const uint8_t> def_span(reinterpret_cast<const uint8_t*>(def.data()), def.size());
+  ASSERT_TRUE(f.bindSchema("foxglove_msgs/msg/Log", kFoxgloveLogDef));
+  EXPECT_EQ(f.handle.classifySchema("foxglove_msgs/msg/Log", def_span), PJ::sdk::BuiltinObjectType::kLog);
+
+  for (uint8_t raw = 0; raw <= 6; ++raw) {
+    auto payload = serializeCdr([&](RosMsgParser::NanoCDR_Serializer& enc) {
+      enc.serialize(RosMsgParser::INT32, RosMsgParser::Variant(int32_t{12}));
+      enc.serialize(RosMsgParser::UINT32, RosMsgParser::Variant(uint32_t{345}));
+      enc.serialize(RosMsgParser::UINT8, RosMsgParser::Variant(raw));
+      enc.serializeString("boom");
+      enc.serializeString("/my_node");
+      enc.serializeString("node.cpp");
+      enc.serializeUInt32(77);
+    });
+    auto rec = parseRosLogObject(f, payload, 999);
+    ASSERT_TRUE(rec.has_value()) << rec.error();
+    const auto* log = pj_compat::getBuiltinObject<PJ::sdk::Log>(rec->object);
+    ASSERT_NE(log, nullptr);
+    EXPECT_EQ(log->timestamp_ns, 12LL * 1000000000LL + 345);
+    EXPECT_EQ(log->level, raw <= 5 ? static_cast<PJ::sdk::Log::Level>(raw) : PJ::sdk::Log::Level::kUnknown);
+    EXPECT_EQ(log->message, "boom");
+    EXPECT_EQ(log->source, "/my_node");
+  }
+}
+
+TEST(RosParserTest, StatusTextDecodesWithSyslogSeverity) {
+  using Level = PJ::sdk::Log::Level;
+  const std::vector<std::pair<uint8_t, Level>> table = {{0, Level::kFatal}, {1, Level::kFatal},   {2, Level::kFatal},
+                                                        {3, Level::kError}, {4, Level::kWarning}, {5, Level::kInfo},
+                                                        {6, Level::kInfo},  {7, Level::kDebug},   {8, Level::kUnknown}};
+  RosParserFixture f;
+  f.setUp();
+  const std::string def(kStatusTextDef);
+  const PJ::Span<const uint8_t> def_span(reinterpret_cast<const uint8_t*>(def.data()), def.size());
+  ASSERT_TRUE(f.bindSchema("mavros_msgs/msg/StatusText", kStatusTextDef));
+  EXPECT_EQ(f.handle.classifySchema("mavros_msgs/msg/StatusText", def_span), PJ::sdk::BuiltinObjectType::kLog);
+
+  for (const auto& [raw, expected] : table) {
+    auto rec = parseRosLogObject(f, serializeStatusText(3, raw, "GPS lost"), 5);
+    ASSERT_TRUE(rec.has_value()) << rec.error();
+    const auto* log = pj_compat::getBuiltinObject<PJ::sdk::Log>(rec->object);
+    ASSERT_NE(log, nullptr);
+    EXPECT_EQ(log->timestamp_ns, 3LL * 1000000000LL + 7);
+    EXPECT_EQ(log->level, expected) << "raw severity " << static_cast<int>(raw);
+    EXPECT_EQ(log->message, "GPS lost");
+  }
+
+  // Scalar route still runs (generic flatten).
+  ASSERT_TRUE(f.parse(serializeStatusText(3, 4, "GPS lost"), 99));
+  ASSERT_EQ(f.recorder.rows().size(), 1u);
+  const auto* severity = PJ::sdk::testing::ParserWriteRecorder::findField(f.recorder.rows()[0], "/severity");
+  ASSERT_NE(severity, nullptr);
+  EXPECT_DOUBLE_EQ(severity->numeric, 4.0);
+}
+
+TEST(RosParserTest, Px4LogMessagesDecodeFixedText) {
+  for (const auto& [type, def, severity_first] :
+       {std::tuple{"px4_msgs/msg/LogMessage", kPx4LogMessageDef, true},
+        std::tuple{"px4_msgs/msg/MavlinkLog", kPx4MavlinkLogDef, false}}) {
+    RosParserFixture f;
+    f.setUp();
+    const std::string def_text(def);
+    const PJ::Span<const uint8_t> def_span(reinterpret_cast<const uint8_t*>(def_text.data()), def_text.size());
+    ASSERT_TRUE(f.bindSchema(type, def)) << type;
+    EXPECT_EQ(f.handle.classifySchema(type, def_span), PJ::sdk::BuiltinObjectType::kLog) << type;
+
+    auto payload = serializePx4Log(3, "[commander] Arming denied", severity_first);
+    auto rec = parseRosLogObject(f, payload, 4242);
+    ASSERT_TRUE(rec.has_value()) << type << ": " << rec.error();
+    const auto* log = pj_compat::getBuiltinObject<PJ::sdk::Log>(rec->object);
+    ASSERT_NE(log, nullptr);
+    EXPECT_EQ(log->timestamp_ns, 4242) << type;  // boot-relative stamp is not used
+    EXPECT_EQ(log->level, PJ::sdk::Log::Level::kError) << type;
+    EXPECT_EQ(log->message, "[commander] Arming denied") << type;
+
+    payload.resize(40);  // cut into the text array
+    EXPECT_FALSE(parseRosLogObject(f, payload, 5).has_value()) << type;
+  }
+}
+
+// Any std_msgs/Header topic on the generic-flatten route gains a single combined /header/stamp
+// (seconds) alongside the split sec/nanosec leaves: a plottable series for diagnosing clock
+// offset/skew against the message (log/publish) time.
 TEST(RosParserTest, GenericHeaderedMessageEmitsCombinedHeaderStamp) {
   static const char* kHeaderedDef =
       "std_msgs/Header header\nfloat64 value\n"
@@ -3365,7 +3819,7 @@ TEST(RosParserTest, GenericHeaderedMessageEmitsCombinedHeaderStamp) {
   ASSERT_NE(stamp, nullptr);
   EXPECT_DOUBLE_EQ(stamp->numeric, 2.5);
 
-  // The split leaves still flow through the generic flatten (back-compat).
+  // The split leaves still flow through the generic flatten.
   const auto* sec = findField(row, "/header/stamp/sec");
   ASSERT_NE(sec, nullptr);
   EXPECT_DOUBLE_EQ(sec->numeric, 2.0);
@@ -3379,8 +3833,8 @@ TEST(RosParserTest, GenericHeaderedMessageEmitsCombinedHeaderStamp) {
 
 // ROS 1 has no split sec/nanosec leaves: its `time` builtin already flattens to a
 // single /header/stamp (seconds), so the combined series must not be added on top.
-// The datastore rejects a record carrying one field name twice, which silently
-// dropped EVERY headered ROS 1 message.
+// The datastore rejects a record carrying one field name twice, which would drop EVERY headered
+// ROS 1 message.
 TEST(RosParserTest, Ros1HeaderedMessageEmitsHeaderStampOnce) {
   static const char* kRos1HeaderedDef =
       "Header header\nfloat64 value\n"
@@ -3425,7 +3879,7 @@ TEST(RosParserTest, Ros1HeaderedMessageEmitsHeaderStampOnce) {
 }
 
 // LaserScan flows through parseScalarsGeneric, so it gets the combined stamp too
-// — the specific gap that motivated this: /scan/header/stamp as a timeseries.
+// (/scan/header/stamp as a timeseries).
 TEST(RosParserTest, LaserScanScalarRouteEmitsCombinedHeaderStamp) {
   RosParserFixture f;
   f.setUp();
@@ -3478,7 +3932,7 @@ TEST(RosParserTest, TFMessageScalarRouteEmitsPerTransformHeaderStamp) {
   ASSERT_NE(s1, nullptr);
   EXPECT_DOUBLE_EQ(s1->numeric, 2.0);
 
-  // Regression: the transform values are still emitted alongside the stamp.
+  // The transform values are emitted alongside the stamp.
   const auto* tx = findField(row, "/world/base_link/translation/x");
   ASSERT_NE(tx, nullptr);
   EXPECT_DOUBLE_EQ(tx->numeric, 1.0);
@@ -3539,13 +3993,7 @@ TEST(RosParserTest, LaserScanRealCdrMessageFromBag) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// PosesInFrame object route — geometry_msgs/PoseArray, foxglove_msgs/
-// PosesInFrame, geometry_msgs/PoseStamped (single), nav_msgs/Path.
-// ---------------------------------------------------------------------------
-
-// Shared message-definition fragments (the leaf geometry types are identical
-// across all four schemas).
+// Message-definition fragments shared by the four PosesInFrame schemas (identical leaf geometry types).
 static const char* kGeometryLeavesDef =
     "================\nMSG: geometry_msgs/Pose\n"
     "geometry_msgs/Point position\ngeometry_msgs/Quaternion orientation\n"
@@ -3743,17 +4191,295 @@ TEST(RosParserTest, PathProducesPosesInFrameObject) {
   EXPECT_DOUBLE_EQ(pf->poses[1].position.x, 2.0);
 }
 
+namespace {
+
+// Binds `type` with `def`, checks it classifies as `expected`, and parses `payload` as an object.
+PJ::Expected<PJ::sdk::ObjectRecord> parseNavObject(
+    RosParserFixture& f, const char* type, const std::string& def, PJ::sdk::BuiltinObjectType expected,
+    const std::vector<uint8_t>& payload) {
+  const PJ::Span<const uint8_t> def_span(reinterpret_cast<const uint8_t*>(def.data()), def.size());
+  EXPECT_TRUE(f.bindSchema(type, def));
+  EXPECT_EQ(f.handle.classifySchema(type, def_span), expected);
+  auto* base = static_cast<PJ::MessageParserPluginBase*>(f.handle.context());
+  const PJ::sdk::PayloadView view{PJ::Span<const uint8_t>(payload.data(), payload.size()), {}};
+  return base->parseObject(1000, view);
+}
+
+const std::string kPoseWithCovarianceStampedDef =
+    std::string("std_msgs/Header header\ngeometry_msgs/PoseWithCovariance pose\n") + kHeaderDef +
+    "================\nMSG: geometry_msgs/PoseWithCovariance\ngeometry_msgs/Pose pose\nfloat64[36] covariance\n" +
+    kGeometryLeavesDef;
+
+const std::string kParticleCloudDef = std::string("std_msgs/Header header\nnav2_msgs/Particle[] particles\n") +
+                                      kHeaderDef +
+                                      "================\nMSG: nav2_msgs/Particle\n"
+                                      "geometry_msgs/Pose pose\nfloat64 weight\n" +
+                                      kGeometryLeavesDef;
+
+const std::string kPolygonStampedDef =
+    std::string("std_msgs/Header header\ngeometry_msgs/Polygon polygon\n") + kHeaderDef +
+    "================\nMSG: geometry_msgs/Polygon\ngeometry_msgs/Point32[] points\n"
+    "================\nMSG: geometry_msgs/Point32\nfloat32 x\nfloat32 y\nfloat32 z\n";
+
+const std::string kCostmapDef =
+    std::string("std_msgs/Header header\nnav2_msgs/CostmapMetaData metadata\nuint8[] data\n") + kHeaderDef +
+    "================\nMSG: nav2_msgs/CostmapMetaData\n"
+    "builtin_interfaces/Time map_load_time\nbuiltin_interfaces/Time update_time\n"
+    "string layer\nfloat32 resolution\nuint32 size_x\nuint32 size_y\n"
+    "geometry_msgs/Pose origin\n" +
+    kGeometryLeavesDef;
+
+std::vector<uint8_t> serializeCostmap(uint32_t size_x, uint32_t size_y, const std::vector<uint8_t>& costs) {
+  return serializeCdr([&](RosMsgParser::NanoCDR_Serializer& enc) {
+    serializeHeader(enc, 4, 0, "odom");
+    for (int i = 0; i < 2; ++i) {  // map_load_time, update_time
+      enc.serialize(RosMsgParser::INT32, RosMsgParser::Variant(int32_t{0}));
+      enc.serialize(RosMsgParser::UINT32, RosMsgParser::Variant(uint32_t{0}));
+    }
+    enc.serializeString("master");
+    enc.serialize(RosMsgParser::FLOAT32, RosMsgParser::Variant(0.05f));
+    enc.serializeUInt32(size_x);
+    enc.serializeUInt32(size_y);
+    serializeVector3(enc, -1.0, -2.0, 0.0);
+    serializeQuaternion(enc, 0.0, 0.0, 0.0, 1.0);
+    enc.serializeUInt32(static_cast<uint32_t>(costs.size()));
+    for (uint8_t c : costs) {
+      enc.serialize(RosMsgParser::UINT8, RosMsgParser::Variant(c));
+    }
+  });
+}
+
+}  // namespace
+
+TEST(RosParserTest, PoseWithCovarianceStampedProducesSinglePosePosesInFrameObject) {
+  RosParserFixture f;
+  f.setUp();
+  auto payload = serializeCdr([](RosMsgParser::NanoCDR_Serializer& enc) {
+    serializeHeader(enc, 3, 0, "map");
+    serializeVector3(enc, 1.5, -2.5, 0.0);
+    serializeQuaternion(enc, 0.0, 0.0, 0.7071, 0.7071);
+    for (int i = 0; i < 36; ++i) {
+      enc.serialize(RosMsgParser::FLOAT64, RosMsgParser::Variant(0.25));
+    }
+  });
+  auto rec = parseNavObject(
+      f, "geometry_msgs/PoseWithCovarianceStamped", kPoseWithCovarianceStampedDef,
+      PJ::sdk::BuiltinObjectType::kPosesInFrame, payload);
+  ASSERT_TRUE(rec.has_value());
+  const auto* pf = pj_compat::getBuiltinObject<PJ::sdk::PosesInFrame>(rec->object);
+  ASSERT_NE(pf, nullptr);
+  EXPECT_EQ(pf->frame_id, "map");
+  ASSERT_EQ(pf->poses.size(), 1u);
+  EXPECT_DOUBLE_EQ(pf->poses[0].position.x, 1.5);
+  EXPECT_DOUBLE_EQ(pf->poses[0].position.y, -2.5);
+  EXPECT_DOUBLE_EQ(pf->poses[0].orientation.z, 0.7071);
+
+  // The scalar route keeps the pose and the covariance plottable.
+  f.recorder.clear();
+  ASSERT_TRUE(f.parse(payload, 1000));
+  ASSERT_EQ(f.recorder.rows().size(), 1u);
+  const auto& row = f.recorder.rows()[0];
+  const auto* pos_x = PJ::sdk::testing::ParserWriteRecorder::findField(row, "/pose/pose/position/x");
+  ASSERT_NE(pos_x, nullptr);
+  EXPECT_DOUBLE_EQ(pos_x->numeric, 1.5);
+  EXPECT_NE(PJ::sdk::testing::ParserWriteRecorder::findField(row, "/pose/covariance[0]"), nullptr);
+}
+
+TEST(RosParserTest, ParticleCloudProducesOnePosePerParticle) {
+  RosParserFixture f;
+  f.setUp();
+  auto payload = serializeCdr([](RosMsgParser::NanoCDR_Serializer& enc) {
+    serializeHeader(enc, 3, 0, "map");
+    enc.serializeUInt32(3);
+    for (int i = 0; i < 3; ++i) {
+      serializeVector3(enc, static_cast<double>(i), 2.0 * i, 0.0);
+      serializeQuaternion(enc, 0.0, 0.0, 0.0, 1.0);
+      enc.serialize(RosMsgParser::FLOAT64, RosMsgParser::Variant(1.0 / 3.0));  // weight
+    }
+  });
+  auto rec = parseNavObject(
+      f, "nav2_msgs/ParticleCloud", kParticleCloudDef, PJ::sdk::BuiltinObjectType::kPosesInFrame, payload);
+  ASSERT_TRUE(rec.has_value());
+  const auto* pf = pj_compat::getBuiltinObject<PJ::sdk::PosesInFrame>(rec->object);
+  ASSERT_NE(pf, nullptr);
+  EXPECT_EQ(pf->frame_id, "map");
+  ASSERT_EQ(pf->poses.size(), 3u);
+  // The weight after each pose is skipped, so every particle stays aligned.
+  EXPECT_DOUBLE_EQ(pf->poses[2].position.x, 2.0);
+  EXPECT_DOUBLE_EQ(pf->poses[2].position.y, 4.0);
+  EXPECT_DOUBLE_EQ(pf->poses[2].orientation.w, 1.0);
+}
+
+TEST(RosParserTest, ParticleCloudRejectsACountBeyondThePayload) {
+  RosParserFixture f;
+  f.setUp();
+  auto payload = serializeCdr([](RosMsgParser::NanoCDR_Serializer& enc) {
+    serializeHeader(enc, 3, 0, "map");
+    enc.serializeUInt32(1'000'000);
+    serializeVector3(enc, 0.0, 0.0, 0.0);
+  });
+  auto rec = parseNavObject(
+      f, "nav2_msgs/ParticleCloud", kParticleCloudDef, PJ::sdk::BuiltinObjectType::kPosesInFrame, payload);
+  EXPECT_FALSE(rec.has_value());
+}
+
+TEST(RosParserTest, PolygonStampedProducesAFrameLockedLineLoop) {
+  RosParserFixture f;
+  f.setUp();
+  auto payload = serializeCdr([](RosMsgParser::NanoCDR_Serializer& enc) {
+    serializeHeader(enc, 3, 0, "base_link");
+    enc.serializeUInt32(4);
+    const float corners[4][2] = {{0.5f, 0.3f}, {-0.5f, 0.3f}, {-0.5f, -0.3f}, {0.5f, -0.3f}};
+    for (const auto& c : corners) {
+      enc.serialize(RosMsgParser::FLOAT32, RosMsgParser::Variant(c[0]));
+      enc.serialize(RosMsgParser::FLOAT32, RosMsgParser::Variant(c[1]));
+      enc.serialize(RosMsgParser::FLOAT32, RosMsgParser::Variant(0.0f));
+    }
+  });
+  auto rec = parseNavObject(
+      f, "geometry_msgs/PolygonStamped", kPolygonStampedDef, PJ::sdk::BuiltinObjectType::kSceneEntities, payload);
+  ASSERT_TRUE(rec.has_value());
+  const auto* se = pj_compat::getBuiltinObject<PJ::sdk::SceneEntities>(rec->object);
+  ASSERT_NE(se, nullptr);
+  ASSERT_EQ(se->entities.size(), 1u);
+  const auto& entity = se->entities[0];
+  EXPECT_EQ(entity.frame_id, "base_link");
+  EXPECT_EQ(entity.id, "polygon");
+  EXPECT_TRUE(entity.frame_locked);
+  EXPECT_EQ(entity.lifetime_ns, 0);
+  ASSERT_EQ(entity.lines.size(), 1u);
+  const auto& line = entity.lines[0];
+  EXPECT_EQ(line.type, PJ::sdk::LineType::kLineLoop);
+  EXPECT_TRUE(line.scale_invariant);
+  EXPECT_GT(line.thickness, 0.0);
+  EXPECT_DOUBLE_EQ(line.pose.orientation.w, 1.0);
+  ASSERT_EQ(line.points.size(), 4u);
+  EXPECT_FLOAT_EQ(static_cast<float>(line.points[2].x), -0.5f);
+  EXPECT_FLOAT_EQ(static_cast<float>(line.points[2].y), -0.3f);
+}
+
+TEST(RosParserTest, PolygonStampedWithOnePointDrawsNoLine) {
+  RosParserFixture f;
+  f.setUp();
+  auto payload = serializeCdr([](RosMsgParser::NanoCDR_Serializer& enc) {
+    serializeHeader(enc, 3, 0, "base_link");
+    enc.serializeUInt32(1);
+    for (int i = 0; i < 3; ++i) {
+      enc.serialize(RosMsgParser::FLOAT32, RosMsgParser::Variant(1.0f));
+    }
+  });
+  auto rec = parseNavObject(
+      f, "geometry_msgs/PolygonStamped", kPolygonStampedDef, PJ::sdk::BuiltinObjectType::kSceneEntities, payload);
+  ASSERT_TRUE(rec.has_value());
+  const auto* se = pj_compat::getBuiltinObject<PJ::sdk::SceneEntities>(rec->object);
+  ASSERT_NE(se, nullptr);
+  ASSERT_EQ(se->entities.size(), 1u);  // still replaces an earlier outline
+  EXPECT_TRUE(se->entities[0].lines.empty());
+}
+
+TEST(RosParserTest, Nav2CostmapTranslatesCostsLikeTheNav2Publisher) {
+  RosParserFixture f;
+  f.setUp();
+  const std::vector<uint8_t> costs = {0, 1, 128, 252, 253, 254, 255, 0};
+  auto rec = parseNavObject(
+      f, "nav2_msgs/Costmap", kCostmapDef, PJ::sdk::BuiltinObjectType::kOccupancyGrid, serializeCostmap(4, 2, costs));
+  ASSERT_TRUE(rec.has_value());
+  const auto* grid = pj_compat::getBuiltinObject<PJ::sdk::OccupancyGrid>(rec->object);
+  ASSERT_NE(grid, nullptr);
+  EXPECT_EQ(grid->frame_id, "odom");
+  EXPECT_EQ(grid->width, 4u);
+  EXPECT_EQ(grid->height, 2u);
+  EXPECT_NEAR(grid->resolution, 0.05, 1e-6);
+  EXPECT_DOUBLE_EQ(grid->origin.position.x, -1.0);
+  EXPECT_DOUBLE_EQ(grid->origin.position.y, -2.0);
+  EXPECT_DOUBLE_EQ(grid->origin.orientation.w, 1.0);
+  ASSERT_EQ(grid->data.size(), costs.size());
+  ASSERT_NE(grid->anchor, nullptr);  // translated cells are owned by the object
+  const std::vector<int8_t> expected = {0, 1, 1 + (97 * 127) / 251, 98, 99, 100, -1, 0};
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(static_cast<int8_t>(grid->data.data()[i]), expected[i]) << "cost " << int(costs[i]);
+  }
+}
+
+TEST(RosParserTest, Nav2CostmapRejectsASizeThatDoesNotMatchTheData) {
+  RosParserFixture f;
+  f.setUp();
+  auto rec = parseNavObject(
+      f, "nav2_msgs/Costmap", kCostmapDef, PJ::sdk::BuiltinObjectType::kOccupancyGrid,
+      serializeCostmap(3, 3, {0, 0, 0, 0}));
+  EXPECT_FALSE(rec.has_value());
+}
+
+namespace {
+
+const std::string kCostmapUpdateDef =
+    std::string("std_msgs/Header header\nuint32 x\nuint32 y\nuint32 size_x\nuint32 size_y\nuint8[] data\n") +
+    kHeaderDef;
+
+std::vector<uint8_t> serializeCostmapUpdate(
+    uint32_t x, uint32_t y, uint32_t size_x, uint32_t size_y, const std::vector<uint8_t>& costs) {
+  return serializeCdr([&](RosMsgParser::NanoCDR_Serializer& enc) {
+    serializeHeader(enc, 4, 0, "odom");
+    enc.serializeUInt32(x);
+    enc.serializeUInt32(y);
+    enc.serializeUInt32(size_x);
+    enc.serializeUInt32(size_y);
+    enc.serializeUInt32(static_cast<uint32_t>(costs.size()));
+    for (uint8_t c : costs) {
+      enc.serialize(RosMsgParser::UINT8, RosMsgParser::Variant(c));
+    }
+  });
+}
+
+}  // namespace
+
+// From Jazzy on nav2 sends the full costmap_raw only when its size or origin changes; in between,
+// costmap_raw_updates carries the changed window, in the same 0..255 costs.
+TEST(RosParserTest, Nav2CostmapUpdateTranslatesCostsIntoAnOccupancyGridUpdate) {
+  RosParserFixture f;
+  f.setUp();
+  const std::vector<uint8_t> costs = {0, 128, 253, 254, 255, 252};
+  auto rec = parseNavObject(
+      f, "nav2_msgs/CostmapUpdate", kCostmapUpdateDef, PJ::sdk::BuiltinObjectType::kOccupancyGridUpdate,
+      serializeCostmapUpdate(7, 9, 3, 2, costs));
+  ASSERT_TRUE(rec.has_value());
+  const auto* update = pj_compat::getBuiltinObject<PJ::sdk::OccupancyGridUpdate>(rec->object);
+  ASSERT_NE(update, nullptr);
+  EXPECT_EQ(update->frame_id, "odom");
+  EXPECT_EQ(update->x, 7);
+  EXPECT_EQ(update->y, 9);
+  EXPECT_EQ(update->width, 3u);
+  EXPECT_EQ(update->height, 2u);
+  ASSERT_EQ(update->data.size(), costs.size());
+  ASSERT_NE(update->anchor, nullptr);
+  const std::vector<int8_t> expected = {0, 1 + (97 * 127) / 251, 99, 100, -1, 98};
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(static_cast<int8_t>(update->data.data()[i]), expected[i]) << "cost " << int(costs[i]);
+  }
+}
+
+TEST(RosParserTest, Nav2CostmapUpdateRejectsASizeThatDoesNotMatchTheData) {
+  RosParserFixture f;
+  f.setUp();
+  auto rec = parseNavObject(
+      f, "nav2_msgs/CostmapUpdate", kCostmapUpdateDef, PJ::sdk::BuiltinObjectType::kOccupancyGridUpdate,
+      serializeCostmapUpdate(0, 0, 3, 3, {0, 0, 0, 0}));
+  EXPECT_FALSE(rec.has_value());
+}
+
+// An offset past INT32_MAX cannot be placed: OccupancyGridUpdate offsets are int32.
+TEST(RosParserTest, Nav2CostmapUpdateRejectsAnOffsetBeyondInt32) {
+  RosParserFixture f;
+  f.setUp();
+  auto rec = parseNavObject(
+      f, "nav2_msgs/CostmapUpdate", kCostmapUpdateDef, PJ::sdk::BuiltinObjectType::kOccupancyGridUpdate,
+      serializeCostmapUpdate(0x80000000U, 0, 1, 1, {0}));
+  EXPECT_FALSE(rec.has_value());
+}
+
 TEST(RosParserTest, OdometryProducesSinglePosePosesInFrameObject) {
-  // nav_msgs/Odometry carries the pose of child_frame_id expressed in the
-  // header frame. Dual route: it advertises the canonical PosesInFrame object
-  // (a one-element pose in the header frame) alongside its existing per-axis
-  // scalar flatten (handleOdometry), exactly like PoseStamped does.
-  //
-  // Wire layout:
-  //   header        std_msgs/Header
-  //   child_frame_id string
-  //   pose          geometry_msgs/PoseWithCovariance  (Pose + float64[36])
-  //   twist         geometry_msgs/TwistWithCovariance (Twist + float64[36])
+  // nav_msgs/Odometry: the pose of child_frame_id in the header frame. Dual route: a one-element
+  // PosesInFrame object alongside the per-axis scalar flatten (handleOdometry), as for PoseStamped.
   const std::string def = std::string(
                               "std_msgs/Header header\nstring child_frame_id\n"
                               "geometry_msgs/PoseWithCovariance pose\n"
@@ -3817,16 +4543,10 @@ TEST(RosParserTest, OdometryProducesSinglePosePosesInFrameObject) {
   EXPECT_DOUBLE_EQ(pos_x->numeric, 1.0);
 }
 
-// ---------------------------------------------------------------------------
-// Header series on the promoted (object-bearing) schemas.
-//
-// A message promoted to a builtin object is still worth a time base: the
-// datastore row is filed under the message/log clock, so without an explicit
-// stamp column the sensor's own time (and the frame it lives in) would be
-// unreachable from a plot. Each of these schemas therefore has a slim scalar
-// route that reads only the header (plus the one count that is genuinely a time
-// series) instead of the old full introspection flatten.
-// ---------------------------------------------------------------------------
+// A message promoted to a builtin object still needs a time base: the datastore row is filed under
+// the message/log clock, so without a stamp column the sensor's own time (and its frame) would be
+// unreachable from a plot. Each of these schemas has a slim scalar route that reads only the header
+// (plus the one count that is a real time series).
 
 namespace {
 
@@ -3906,8 +4626,7 @@ TEST(RosParserTest, PointCloud2ScalarRouteEmitsHeaderAndPointCount) {
   ASSERT_NE(num_points, nullptr);
   EXPECT_DOUBLE_EQ(num_points->numeric, 3.0) << "num_points must be len(data)/point_step, not width*height";
 
-  // Exactly those three columns: no /header/seq on ROS 2, and none of the
-  // layout metadata the previous full-flatten route used to emit.
+  // Exactly those three columns: no /header/seq on ROS 2, no layout metadata.
   EXPECT_EQ(row.fields.size(), 3u);
   EXPECT_EQ(findField(row, "/header/seq"), nullptr);
   EXPECT_EQ(findField(row, "/point_step"), nullptr);
@@ -3964,10 +4683,8 @@ TEST(RosParserTest, PointCloud2ScalarRouteRos1EmitsHeaderSeq) {
   EXPECT_EQ(row.fields.size(), 4u);
 }
 
-// builtin_interfaces/Time.sec is INT32 on the ROS 2 wire. Reading it unsigned
-// turned any negative stamp into ~4.29e9 (a year-2106 date) — not a rounding
-// artifact but a wholly wrong value, and exactly the kind of clock problem this
-// series exists to expose.
+// builtin_interfaces/Time.sec is INT32 on the ROS 2 wire. Read unsigned, a negative stamp becomes
+// ~4.29e9 (a year-2106 date), a wholly wrong value.
 TEST(RosParserTest, PointCloud2ScalarRouteHandlesNegativeHeaderSeconds) {
   RosParserFixture f;
   f.setUp();
@@ -4218,11 +4935,6 @@ TEST(RosParserTest, MarkerArrayScalarRouteStaysEmpty) {
   ASSERT_TRUE(f.parse(payload, 1000));
   EXPECT_TRUE(f.recorder.rows().empty());
 }
-
-// ---------------------------------------------------------------------------
-// GridMap object route — grid_map_msgs/GridMap (transcoded) and
-// foxglove_msgs/Grid (zero-copy view), on both wires.
-// ---------------------------------------------------------------------------
 
 static const char* kGridMapDef =
     "grid_map_msgs/GridMapInfo info\nstring[] layers\nstring[] basic_layers\n"
@@ -4594,12 +5306,6 @@ TEST(RosParserTest, GridMapRealRos1MessageFromBag) {
   EXPECT_GE(nan_dynamic, nan_cells);
 }
 
-// ---------------------------------------------------------------------------
-// foxglove_msgs/Grid — a bare Time head (uint32 sec on ROS 1, int32 on ROS 2),
-// then frame_id, pose, column_count, Vector2 cell_size, strides, fields[] and
-// the zero-copied data[].
-// ---------------------------------------------------------------------------
-
 static const char* kFoxgloveGridDef =
     "builtin_interfaces/Time timestamp\nstring frame_id\ngeometry_msgs/Pose pose\nuint32 column_count\n"
     "foxglove_msgs/Vector2 cell_size\nuint32 row_stride\nuint32 cell_stride\n"
@@ -4826,9 +5532,9 @@ TEST(RosParserTest, FoxgloveGridScalarRoute) {
   EXPECT_EQ(row.fields.size(), 7u);
 }
 
-// data_tamer_msgs Schemas + Snapshot through data_tamer 2.0.0: a schema hash above
-// UINT32_MAX (it was read with the 32-bit stoul on Windows), a "string" field decoded
-// as text, and a payload that does not match its schema reported as an error.
+// data_tamer_msgs Schemas + Snapshot through data_tamer 2.0.0: a schema hash above UINT32_MAX (32-bit
+// stoul on Windows would truncate it), a "string" field decoded as text, and a payload that does not
+// match its schema reported as an error.
 std::vector<uint8_t> dataTamerSchemasMessage(uint64_t hash, const std::string& channel, const std::string& text) {
   return serializeCdr([&](RosMsgParser::NanoCDR_Serializer& enc) {
     enc.serializeUInt32(1);
@@ -4895,6 +5601,335 @@ TEST(RosParserTest, DataTamerFullWidthHashAndTextField) {
   payload.push_back(0);  // one byte more than the schema describes
   EXPECT_FALSE(snapshot.parse(dataTamerSnapshotMessage(123456790, hash, {0x03}, payload)));
   EXPECT_EQ(snapshot.recorder.rows().size(), 1U);
+}
+
+// Reuse across messages: one instance == a fresh instance per message.
+//
+// The parser keeps its scratch (field slots, name strings, cached leaf names,
+// path buffers) from one message to the next. These tests feed ONE instance a
+// sequence of messages whose shape changes (array lengths, strings, joint and
+// status counts) and check that every row equals what a FRESH instance, with
+// nothing to reuse, produces for the same payload. Both scalar routes: parse()
+// (direct ingest) and the functional parseScalars().
+
+std::string renderNumber(auto value) {
+  std::array<char, 64> buf{};
+  const auto result = std::to_chars(buf.data(), buf.data() + buf.size(), value);
+  return {buf.data(), result.ptr};
+}
+
+std::vector<std::string> renderRow(const PJ::sdk::testing::RecordedRow& row) {
+  std::vector<std::string> out{"ts=" + std::to_string(row.timestamp)};
+  for (const auto& f : row.fields) {
+    out.push_back(
+        f.name + '|' + std::to_string(static_cast<int>(f.type)) + '|' + (f.is_null ? "null" : "") + '|' +
+        renderNumber(f.numeric) + '|' + f.string_value);
+  }
+  return out;
+}
+
+std::vector<std::string> renderFields(const PJ::sdk::ScalarRecord& record) {
+  std::vector<std::string> out{"ts=" + (record.ts ? std::to_string(*record.ts) : std::string("none"))};
+  for (const auto& f : record.fields) {
+    const std::string value = std::visit(
+        [](const auto& v) -> std::string {
+          using T = std::decay_t<decltype(v)>;
+          if constexpr (std::is_same_v<T, std::string_view>) {
+            return std::string(v);
+          } else if constexpr (std::is_same_v<T, bool>) {
+            return v ? "true" : "false";
+          } else if constexpr (std::is_arithmetic_v<T>) {
+            return renderNumber(v);
+          } else if constexpr (std::is_same_v<T, PJ::sdk::TypedNull>) {
+            return "null:" + std::to_string(static_cast<int>(v.type));
+          } else {
+            return "null";
+          }
+        },
+        f.value);
+    out.push_back(f.name + '|' + std::to_string(f.value.index()) + '|' + value);
+  }
+  return out;
+}
+
+void expectReuseMatchesFresh(
+    std::string_view type_name, const std::string& definition, const std::vector<std::vector<uint8_t>>& payloads) {
+  RosParserFixture via_parse;
+  via_parse.setUp();
+  ASSERT_TRUE(via_parse.bindSchema(type_name, definition));
+  RosParserFixture via_scalars;
+  via_scalars.setUp();
+  ASSERT_TRUE(via_scalars.bindSchema(type_name, definition));
+  auto* reused_base = static_cast<PJ::MessageParserPluginBase*>(via_scalars.handle.context());
+  ASSERT_NE(reused_base, nullptr);
+
+  for (size_t i = 0; i < payloads.size(); ++i) {
+    SCOPED_TRACE("message " + std::to_string(i));
+    const auto& payload = payloads[i];
+    const PJ::Span<const uint8_t> bytes(payload.data(), payload.size());
+    const int64_t ts = 1000 + static_cast<int64_t>(i);
+
+    RosParserFixture fresh;
+    fresh.setUp();
+    ASSERT_TRUE(fresh.bindSchema(type_name, definition));
+    ASSERT_TRUE(via_parse.parse(payload, ts));
+    ASSERT_TRUE(fresh.parse(payload, ts));
+    ASSERT_EQ(fresh.recorder.rows().size(), 1u);
+    ASSERT_EQ(via_parse.recorder.rows().size(), i + 1);
+    EXPECT_EQ(renderRow(via_parse.recorder.rows().back()), renderRow(fresh.recorder.rows().front()));
+
+    RosParserFixture fresh_scalars;
+    fresh_scalars.setUp();
+    ASSERT_TRUE(fresh_scalars.bindSchema(type_name, definition));
+    auto* fresh_base = static_cast<PJ::MessageParserPluginBase*>(fresh_scalars.handle.context());
+    ASSERT_NE(fresh_base, nullptr);
+    auto reused = reused_base->parseScalars(ts, bytes);
+    ASSERT_TRUE(reused.has_value()) << reused.error();
+    const auto reused_rendered = renderFields(*reused);
+    auto reference = fresh_base->parseScalars(ts, bytes);
+    ASSERT_TRUE(reference.has_value()) << reference.error();
+    EXPECT_EQ(reused_rendered, renderFields(*reference));
+  }
+}
+
+void serializeF64s(RosMsgParser::NanoCDR_Serializer& enc, const std::vector<double>& values) {
+  enc.serializeUInt32(static_cast<uint32_t>(values.size()));
+  for (double v : values) {
+    enc.serialize(RosMsgParser::FLOAT64, RosMsgParser::Variant(v));
+  }
+}
+
+TEST(RosParserReuseTest, GenericMessageOfChangingShapeMatchesFreshInstance) {
+  // Header (combined /header/stamp), two variable-length arrays (they shift every
+  // later leaf, and put one array's elements at another walk position with another
+  // index), a string, and a quaternion whose RPY is looked up by name.
+  const std::string def =
+      "std_msgs/Header header\n"
+      "float64[] values\n"
+      "int32[] counts\n"
+      "string label\n"
+      "geometry_msgs/Quaternion q\n"
+      "================\n"
+      "MSG: std_msgs/Header\n"
+      "builtin_interfaces/Time stamp\nstring frame_id\n"
+      "================\n"
+      "MSG: builtin_interfaces/Time\n"
+      "int32 sec\nuint32 nanosec\n"
+      "================\n"
+      "MSG: geometry_msgs/Quaternion\n"
+      "float64 x\nfloat64 y\nfloat64 z\nfloat64 w\n";
+  const std::vector<size_t> lengths = {3, 2, 3, 0, 3};
+  const std::vector<size_t> count_lengths = {2, 3, 2, 3, 0};
+  const std::vector<std::string> labels = {"a", "bb", "", "a", "a label longer than any small-string buffer"};
+  const std::vector<std::string> frames = {"map", "odom", "map", "", "base_link_with_a_long_name"};
+  std::vector<std::vector<uint8_t>> payloads;
+  for (size_t m = 0; m < lengths.size(); ++m) {
+    payloads.push_back(serializeCdr([&](RosMsgParser::NanoCDR_Serializer& enc) {
+      serializeHeader(enc, static_cast<int32_t>(100 + m), static_cast<uint32_t>(m * 1000), frames[m]);
+      std::vector<double> values;
+      for (size_t k = 0; k < lengths[m]; ++k) {
+        values.push_back(static_cast<double>(m * 10 + k) + 0.5);
+      }
+      serializeF64s(enc, values);
+      enc.serializeUInt32(static_cast<uint32_t>(count_lengths[m]));
+      for (size_t k = 0; k < count_lengths[m]; ++k) {
+        enc.serialize(RosMsgParser::INT32, RosMsgParser::Variant(static_cast<int32_t>(m * 100 + k)));
+      }
+      enc.serializeString(labels[m]);
+      serializeQuaternion(enc, 0.1 * static_cast<double>(m), 0.2, 0.3, 0.9);
+    }));
+  }
+  expectReuseMatchesFresh("pkg/msg/ReuseProbe", def, payloads);
+}
+
+TEST(RosParserReuseTest, JointStateOfChangingCountMatchesFreshInstance) {
+  const std::vector<std::vector<std::string>> names = {
+      {"shoulder", "elbow", "wrist"}, {"elbow", "shoulder"}, {"a", "b", "c"}, {}, {"shoulder", "elbow", "wrist"}};
+  std::vector<std::vector<uint8_t>> payloads;
+  for (size_t m = 0; m < names.size(); ++m) {
+    payloads.push_back(serializeCdr([&](RosMsgParser::NanoCDR_Serializer& enc) {
+      serializeHeader(enc, static_cast<int32_t>(10 + m), 0, m % 2 == 0 ? "" : "base");
+      enc.serializeUInt32(static_cast<uint32_t>(names[m].size()));
+      for (const auto& name : names[m]) {
+        enc.serializeString(name);
+      }
+      std::vector<double> values;
+      for (size_t k = 0; k < names[m].size(); ++k) {
+        values.push_back(static_cast<double>(m) + 0.25 * static_cast<double>(k));
+      }
+      serializeF64s(enc, values);                                      // position
+      serializeF64s(enc, m == 1 ? std::vector<double>{} : values);     // velocity, absent once
+      serializeF64s(enc, m == 2 ? std::vector<double>{1.0} : values);  // effort, shorter once
+    }));
+  }
+  expectReuseMatchesFresh("sensor_msgs/msg/JointState", kJointStateDef, payloads);
+}
+
+TEST(RosParserReuseTest, DiagnosticArrayAcrossMessagesMatchesFreshInstance) {
+  struct Status {
+    uint8_t level;
+    std::string name, message, hardware_id;
+    std::vector<std::pair<std::string, std::string>> values;
+  };
+  const std::vector<std::vector<Status>> messages = {
+      {{0, "Network", "OK", "", {{"Interface Name", "eth0"}, {"Interface Name", "wlan0"}, {"MTU", "1500"}}},
+       {1, "CPU", "warm", "cpu0", {{"temperature", "65.5"}}}},
+      {{2, "CPU", "hot", "cpu0", {{"temperature", "91"}, {"", ""}, {"state", "throttled"}}}},
+      {{0, "Network", "OK", "", {{"Interface Name", "eth0"}, {"Interface Name", "wlan0"}, {"MTU", "1500"}}},
+       {0, "Network", "again", "", {{"MTU", "9000"}}}},
+      {},
+      {{1, "Battery", "Low", "", {{"voltage", "11.2"}}}},
+  };
+  std::vector<std::vector<uint8_t>> payloads;
+  for (const auto& statuses : messages) {
+    payloads.push_back(serializeCdr([&](RosMsgParser::NanoCDR_Serializer& enc) {
+      serializeHeader(enc, 1, 0, "");
+      enc.serializeUInt32(static_cast<uint32_t>(statuses.size()));
+      for (const auto& st : statuses) {
+        enc.serialize(RosMsgParser::BYTE, RosMsgParser::Variant(st.level));
+        enc.serializeString(st.name);
+        enc.serializeString(st.message);
+        enc.serializeString(st.hardware_id);
+        enc.serializeUInt32(static_cast<uint32_t>(st.values.size()));
+        for (const auto& [key, value] : st.values) {
+          enc.serializeString(key);
+          enc.serializeString(value);
+        }
+      }
+    }));
+  }
+  expectReuseMatchesFresh("diagnostic_msgs/msg/DiagnosticArray", kDiagnosticArrayDef, payloads);
+}
+
+TEST(RosParserReuseTest, TFMessageOfChangingFramesMatchesFreshInstance) {
+  const std::vector<std::vector<std::pair<std::string, std::string>>> messages = {
+      {{"map", "odom"}, {"odom", "base_link"}}, {{"odom", "base_link"}}, {{"", "orphan"}, {"map", "odom"}}};
+  std::vector<std::vector<uint8_t>> payloads;
+  for (size_t m = 0; m < messages.size(); ++m) {
+    payloads.push_back(serializeCdr([&](RosMsgParser::NanoCDR_Serializer& enc) {
+      enc.serializeUInt32(static_cast<uint32_t>(messages[m].size()));
+      for (const auto& [parent, child] : messages[m]) {
+        serializeHeader(enc, static_cast<int32_t>(5 + m), 7, parent);
+        enc.serializeString(child);
+        serializeVector3(enc, 1.0 * static_cast<double>(m), 2.0, 3.0);
+        serializeQuaternion(enc, 0.0, 0.0, 0.1 * static_cast<double>(m), 1.0);
+      }
+    }));
+  }
+  expectReuseMatchesFresh("tf2_msgs/msg/TFMessage", kTFMessageDef, payloads);
+}
+
+// pal_statistics_msgs: names and values arrive on two topics, matched by the topic prefix and names_version.
+static const char* kPalHeaderDef =
+    "================\n"
+    "MSG: std_msgs/Header\n"
+    "builtin_interfaces/Time stamp\n"
+    "string frame_id\n"
+    "================\n"
+    "MSG: builtin_interfaces/Time\n"
+    "int32 sec\nuint32 nanosec\n";
+
+std::string palNamesDef() {
+  return std::string("std_msgs/Header header\nstring[] names\nuint32 names_version\n") + kPalHeaderDef;
+}
+
+std::string palValuesDef() {
+  return std::string("std_msgs/Header header\nfloat64[] values\nuint32 names_version\n") + kPalHeaderDef;
+}
+
+struct PalStatisticsTopics {
+  RosParserFixture names;
+  RosParserFixture values;
+
+  void setUp(const std::string& prefix) {
+    names.setUp();
+    values.setUp();
+    ASSERT_TRUE(names.handle.loadConfig(nlohmann::json{{"topic_name", prefix + "/names"}}.dump()));
+    ASSERT_TRUE(values.handle.loadConfig(nlohmann::json{{"topic_name", prefix + "/values"}}.dump()));
+    ASSERT_TRUE(names.bindSchema("pal_statistics_msgs/StatisticsNames", palNamesDef()));
+    ASSERT_TRUE(values.bindSchema("pal_statistics_msgs/StatisticsValues", palValuesDef()));
+  }
+
+  bool parseNames(const std::vector<std::string>& list, uint32_t version, int64_t ts) {
+    const auto payload = serializeCdr([&](RosMsgParser::NanoCDR_Serializer& enc) {
+      serializeHeader(enc, 0, 0, "");
+      enc.serializeUInt32(static_cast<uint32_t>(list.size()));
+      for (const auto& name : list) {
+        enc.serializeString(name);
+      }
+      enc.serializeUInt32(version);
+    });
+    return names.parse(payload, ts);
+  }
+
+  bool parseValues(const std::vector<double>& list, uint32_t version, int64_t ts) {
+    const auto payload = serializeCdr([&](RosMsgParser::NanoCDR_Serializer& enc) {
+      serializeHeader(enc, 0, 0, "");
+      enc.serializeUInt32(static_cast<uint32_t>(list.size()));
+      for (double v : list) {
+        enc.serialize(RosMsgParser::FLOAT64, RosMsgParser::Variant(v));
+      }
+      enc.serializeUInt32(version);
+    });
+    return values.parse(payload, ts);
+  }
+};
+
+// Value of a field of a recorded row; a missing field fails the test instead of crashing it.
+double palValue(const PJ::sdk::testing::RecordedRow& row, const std::string& name) {
+  const auto* field = findField(row, name);
+  EXPECT_NE(field, nullptr) << "no field " << name;
+  return field != nullptr ? field->numeric : std::numeric_limits<double>::quiet_NaN();
+}
+
+std::vector<std::string> fieldNames(const PJ::sdk::testing::RecordedRow& row) {
+  std::vector<std::string> out;
+  for (const auto& f : row.fields) {
+    out.push_back(f.name);
+  }
+  return out;
+}
+
+TEST(RosParserTest, PalStatisticsEmptyAndRepeatedNamesGetDistinctFields) {
+  PalStatisticsTopics t;
+  t.setUp("/pal_empty_names/statistics");
+  ASSERT_TRUE(t.parseNames({"a", "", "", "b", "a"}, 1, 1000));
+  ASSERT_TRUE(t.parseValues({1.0, 2.0, 3.0, 4.0, 5.0}, 1, 2000));
+
+  ASSERT_EQ(t.values.recorder.rows().size(), 1u);
+  const auto& row = t.values.recorder.rows()[0];
+  EXPECT_EQ(fieldNames(row), (std::vector<std::string>{"/a", "/unnamed_1", "/unnamed_2", "/b", "/a#1"}));
+  EXPECT_DOUBLE_EQ(palValue(row, "/unnamed_2"), 3.0);
+  EXPECT_DOUBLE_EQ(palValue(row, "/a#1"), 5.0);
+}
+
+TEST(RosParserTest, PalStatisticsValuesBeforeNamesAreEmittedWhenNamesArrive) {
+  PalStatisticsTopics t;
+  t.setUp("/pal_values_first/statistics");
+  ASSERT_TRUE(t.parseValues({1.0, 2.0}, 7, 1000));
+  ASSERT_TRUE(t.parseValues({3.0, 4.0}, 7, 2000));
+  EXPECT_TRUE(t.values.recorder.rows().empty());
+
+  ASSERT_TRUE(t.parseNames({"x", "y"}, 7, 1000));
+  ASSERT_TRUE(t.parseValues({5.0, 6.0}, 7, 3000));
+
+  // Buffered records land on the values topic, with their own timestamps, before the record that flushed them.
+  EXPECT_TRUE(t.names.recorder.rows().empty());
+  const auto& rows = t.values.recorder.rows();
+  ASSERT_EQ(rows.size(), 3u);
+  EXPECT_EQ(rows[0].timestamp, 1000);
+  EXPECT_EQ(rows[1].timestamp, 2000);
+  EXPECT_EQ(rows[2].timestamp, 3000);
+  EXPECT_DOUBLE_EQ(palValue(rows[0], "/x"), 1.0);
+  EXPECT_DOUBLE_EQ(palValue(rows[1], "/y"), 4.0);
+  EXPECT_DOUBLE_EQ(palValue(rows[2], "/x"), 5.0);
+}
+
+TEST(RosParserTest, PalStatisticsValuesWithoutNamesLeaveNoHeaderFields) {
+  PalStatisticsTopics t;
+  t.setUp("/pal_no_names/statistics");
+  ASSERT_TRUE(t.parseValues({1.0, 2.0}, 3, 1000));
+  EXPECT_TRUE(t.values.recorder.rows().empty());
 }
 
 }  // namespace

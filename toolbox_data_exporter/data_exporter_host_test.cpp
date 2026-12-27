@@ -208,9 +208,9 @@ TEST(DataExporterHostTest, AddAllExportsMergedSinglePerTopicMultiAndParquet) {
   auto reader_result = parquet::arrow::OpenFile(*input, arrow::default_memory_pool());
   ASSERT_TRUE(reader_result.ok()) << reader_result.status().ToString();
   std::unique_ptr<parquet::arrow::FileReader> reader = std::move(*reader_result);
-  std::shared_ptr<arrow::Table> table;
-  const auto read_status = reader->ReadTable(&table);
-  ASSERT_TRUE(read_status.ok()) << read_status.ToString();
+  auto table_result = reader->ReadTable();
+  ASSERT_TRUE(table_result.ok()) << table_result.status().ToString();
+  std::shared_ptr<arrow::Table> table = std::move(table_result).ValueUnsafe();
   ASSERT_NE(table, nullptr);
   EXPECT_EQ(table->num_rows(), 2);
   EXPECT_EQ(table->num_columns(), 3);
@@ -413,10 +413,9 @@ TEST(DataExporterHostTest, EmptyMultiFileGroupIsSkippedWhilePopulatedGroupSuccee
   EXPECT_EQ(status.find("range_zulu.csv"), std::string::npos);
 }
 
-// ToolboxTestStore intentionally serves float64 only and has no validity or
-// UTF-8 population API. M3's Arrow-reader suite therefore remains the direct
-// string/null integration coverage (including sliced arrays and embedded NULs),
-// while this bound-host test covers the production toolbox orchestration.
+// ToolboxTestStore intentionally serves float64 only and has no validity or UTF-8 population API, so the
+// Arrow-reader suite is the direct string/null integration coverage (including sliced arrays and embedded
+// NULs); this bound-host test covers the production toolbox orchestration.
 
 using assistant_agent::testing::FakeMultiDatasetHost;
 using DroppedItem = DataExporterDialog::DroppedItem;

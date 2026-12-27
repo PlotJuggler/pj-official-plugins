@@ -2,6 +2,26 @@
 
 One entry per released version (newest first).
 
+## [0.2.0] - 2026-11-26
+
+### Changed
+- Requires PlotJuggler 4.2.0 or newer (earlier hosts keep 0.1.2).
+
+### Added
+
+- J1939 and NMEA 2000 per interface: frames find their DBC message by PGN, so one DBC message decodes that parameter group from every source address and priority. Topics name the source address (and a PDU1 message its destination): `CAN/{interface}/{message}/0x{SA}`.
+- NMEA 2000 fast-packet messages (DBC messages longer than 8 bytes) are reassembled from their frames and decoded; signals past the end of a shorter message are left out of that row. Frames that cannot be reassembled are counted in the import summary.
+
+### Fixed
+- A signed 64-bit DBC signal is read as two's complement. A negative value used to show as a huge positive one.
+- On Windows, a file in a folder or with a name that has non-ASCII characters (Cyrillic, Chinese, accents) opens instead of failing with "cannot open file".
+
+## [0.1.2] - 2026-11-19
+
+### Fixed
+
+- A timestamp mode forced for one capture no longer applies to the next capture opened with the loader, where it overrode auto-detection and could collapse or reorder the samples. The mode is saved with the file name of the capture it was chosen for: the next file goes back to auto-detection, while reopening a capture of that name, or replaying a layout of it from another folder or an upload, keeps the mode. This works with every PlotJuggler 4 version.
+
 ## [0.1.1] - 2026-10-19
 
 ### Fixed

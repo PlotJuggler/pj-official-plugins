@@ -4,8 +4,11 @@
 
 #include <algorithm>
 #include <clocale>
+#include <cmath>
 #include <cstdlib>
 #include <iomanip>
+#include <limits>
+#include <map>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -149,6 +152,91 @@ TEST(CsvParse, SimpleNumeric) {
   EXPECT_DOUBLE_EQ(result.columns[1].numeric_points[2].second, 5.0);
 }
 
+TEST(CsvParse, NonFiniteCellsKeepTheColumnNumeric) {
+  std::string csv = "time,x\n0,1.5\n1,nan\n2,-inf\n3,inf\n4,2\n";
+  CsvParseConfig config;
+  config.time_column_index = 0;
+  auto result = ParseCsvData(csv, config);
+
+  ASSERT_TRUE(result.success);
+  const auto& x = result.columns[1];
+  EXPECT_TRUE(x.string_points.empty());
+  ASSERT_EQ(x.numeric_points.size(), 5u);
+  EXPECT_DOUBLE_EQ(x.numeric_points[0].second, 1.5);
+  EXPECT_TRUE(std::isnan(x.numeric_points[1].second));
+  EXPECT_EQ(x.numeric_points[2].second, -std::numeric_limits<double>::infinity());
+  EXPECT_EQ(x.numeric_points[3].second, std::numeric_limits<double>::infinity());
+  EXPECT_DOUBLE_EQ(x.numeric_points[4].second, 2.0);
+}
+
+TEST(CsvParse, ColumnStartingWithNonFiniteCellStaysNumeric) {
+  std::string csv = "time,x,y\n0,nan,-Infinity\n1,1.5,2\n2,Infinity,3\n";
+  CsvParseConfig config;
+  config.time_column_index = 0;
+  auto result = ParseCsvData(csv, config);
+
+  ASSERT_TRUE(result.success);
+  const auto& x = result.columns[1];
+  EXPECT_TRUE(x.string_points.empty());
+  ASSERT_EQ(x.numeric_points.size(), 3u);
+  EXPECT_TRUE(std::isnan(x.numeric_points[0].second));
+  EXPECT_DOUBLE_EQ(x.numeric_points[1].second, 1.5);
+  EXPECT_EQ(x.numeric_points[2].second, std::numeric_limits<double>::infinity());
+
+  const auto& y = result.columns[2];
+  EXPECT_TRUE(y.string_points.empty());
+  ASSERT_EQ(y.numeric_points.size(), 3u);
+  EXPECT_EQ(y.numeric_points[0].second, -std::numeric_limits<double>::infinity());
+}
+
+TEST(CsvParse, TextColumnStaysString) {
+  std::string csv = "time,x\n0,hello\n1,world\n2,info\n";
+  CsvParseConfig config;
+  config.time_column_index = 0;
+  auto result = ParseCsvData(csv, config);
+
+  ASSERT_TRUE(result.success);
+  EXPECT_TRUE(result.columns[1].numeric_points.empty());
+  EXPECT_EQ(result.columns[1].string_points.size(), 3u);
+}
+
+TEST(CsvParse, LeadingNanTimestampRowIsRejected) {
+  std::string csv = "t,x\nnan,1\n1,2\n";
+  CsvParseConfig config;
+  config.time_column_index = 0;
+  auto result = ParseCsvData(csv, config);
+
+  ASSERT_TRUE(result.success);
+  EXPECT_EQ(result.lines_processed, 1);
+  EXPECT_EQ(result.lines_skipped, 1);
+  ASSERT_EQ(result.warnings.size(), 1u);
+  EXPECT_EQ(result.warnings[0].type, CsvParseWarning::INVALID_TIMESTAMP);
+  const auto& x = result.columns[1];
+  ASSERT_EQ(x.numeric_points.size(), 1u);
+  EXPECT_DOUBLE_EQ(x.numeric_points[0].first, 1.0);
+  EXPECT_DOUBLE_EQ(x.numeric_points[0].second, 2.0);
+}
+
+TEST(CsvParse, MidFileNonFiniteTimestampRowsAreRejected) {
+  std::string csv = "t,x\n0.5,1\ninf,2\n1.5,3\n-inf,4\nnan,5\n2.5,6\n";
+  CsvParseConfig config;
+  config.time_column_index = 0;
+  auto result = ParseCsvData(csv, config);
+
+  ASSERT_TRUE(result.success);
+  EXPECT_EQ(result.lines_processed, 3);
+  EXPECT_EQ(result.lines_skipped, 3);
+  ASSERT_EQ(result.warnings.size(), 3u);
+  for (const auto& warning : result.warnings) {
+    EXPECT_EQ(warning.type, CsvParseWarning::INVALID_TIMESTAMP);
+  }
+  const auto& x = result.columns[1];
+  ASSERT_EQ(x.numeric_points.size(), 3u);
+  EXPECT_DOUBLE_EQ(x.numeric_points[0].first, 0.5);
+  EXPECT_DOUBLE_EQ(x.numeric_points[1].first, 1.5);
+  EXPECT_DOUBLE_EQ(x.numeric_points[2].first, 2.5);
+}
+
 TEST(CsvParse, AutoRowNumberTimestamp) {
   std::string csv = "x,y\n1.0,2.0\n3.0,4.0\n";
   CsvParseConfig config;
@@ -198,10 +286,8 @@ TEST(CsvParse, WindowsLineEndings) {
   EXPECT_EQ(result.column_names[1], "b");
 }
 
-// End-to-end mirror of test_data/test_escaped_quotes.csv. The reported symptom
-// was that a header like "temp ""degC""" ended up nameless (_Column_N) because
-// SplitLine emitted an empty string; assert the escape-collapsed header AND
-// that the numeric column downstream still lands on the right index.
+// End-to-end mirror of test_data/test_escaped_quotes.csv: a header like "temp ""degC""" must collapse to a named
+// column (not _Column_N) and the numeric column after it must keep its index.
 TEST(CsvParse, EscapedQuotesHeaderAndData) {
   std::string csv =
       "time,\"temp \"\"degC\"\"\",value\n"
@@ -263,10 +349,8 @@ TEST(CsvParse, CancellationViaProgress) {
   EXPECT_LT(result.lines_processed, 300);
 }
 
-// A DATA column of large integers that happens to fall in an epoch range must
-// keep its raw value — epoch scaling belongs to the time column only. Before the
-// fix, byte_counter (1.5e12, an epoch-millis-range integer) was silently divided
-// by 1000.
+// A data column of large integers in an epoch range (byte_counter, 1.5e12) must keep its raw value: epoch scaling
+// belongs to the time column only.
 TEST(CsvParse, LargeIntegerDataColumnIsNotEpochScaled) {
   std::string csv = "index,byte_counter\n0,1500000000000\n1,1500000000001\n2,1500000000002\n";
   CsvParseConfig config;
@@ -282,8 +366,7 @@ TEST(CsvParse, LargeIntegerDataColumnIsNotEpochScaled) {
   EXPECT_DOUBLE_EQ(result.columns[1].numeric_points[2].second, 1500000000002.0);
 }
 
-// The time column, by contrast, IS scaled from epoch-millis to seconds (that is
-// the correct behaviour for the axis the user picked as time).
+// The time column, by contrast, IS scaled from epoch-millis to seconds.
 TEST(CsvParse, TimeColumnStillScaledFromEpochMillis) {
   std::string csv = "ts_ms,value\n1700000000000,10\n1700000001000,20\n";
   CsvParseConfig config;
@@ -307,6 +390,14 @@ TEST(CsvTimestamp, ToDouble) {
   EXPECT_FALSE(toDouble("abc").has_value());
 }
 
+TEST(CsvTimestamp, ToDoubleParsesNonFiniteTokens) {
+  EXPECT_TRUE(std::isnan(*toDouble("nan")));
+  EXPECT_TRUE(std::isnan(*toDouble("NaN")));
+  EXPECT_EQ(*toDouble("inf"), std::numeric_limits<double>::infinity());
+  EXPECT_EQ(*toDouble("Infinity"), std::numeric_limits<double>::infinity());
+  EXPECT_EQ(*toDouble("-inf"), -std::numeric_limits<double>::infinity());
+}
+
 TEST(CsvTimestamp, EuropeanDecimal) {
   // Single comma treated as decimal separator
   EXPECT_DOUBLE_EQ(*toDouble("3,14"), 3.14);
@@ -325,6 +416,18 @@ TEST(CsvTimestamp, DetectColumnTypeHex) {
 TEST(CsvTimestamp, DetectColumnTypeString) {
   auto info = DetectColumnType("hello");
   EXPECT_EQ(info.type, ColumnType::STRING);
+}
+
+TEST(CsvTimestamp, DetectColumnTypeNonFiniteTokensAreNumber) {
+  for (const char* token : {"nan", "NaN", "NAN", "-nan", "inf", "Inf", "-inf", "Infinity", "-Infinity", " nan "}) {
+    EXPECT_EQ(DetectColumnType(token).type, ColumnType::NUMBER) << token;
+  }
+}
+
+TEST(CsvTimestamp, DetectColumnTypeWordsStartingLikeNonFiniteTokensStayString) {
+  for (const char* word : {"nano", "info", "infinite", "nancy", "na", "n/a"}) {
+    EXPECT_EQ(DetectColumnType(word).type, ColumnType::STRING) << word;
+  }
 }
 
 TEST(CsvTimestamp, DetectColumnTypeDatetime) {
@@ -384,13 +487,11 @@ TEST(CsvTimestamp, Trim) {
   EXPECT_EQ(Trim("no_space"), "no_space");
 }
 
-// --- Locale independence (issue #238) ---
+// --- Locale independence ---
 //
-// The plugin runs inside a Qt host, and QCoreApplication calls
-// setlocale(LC_ALL, "") at startup. On comma-decimal systems (fr_FR, es_ES,
-// de_DE, ...) that makes std::strtod treat ',' as the decimal separator and
-// reject "1781610745.99047" — every row of a dot-decimal CSV was skipped as
-// "Invalid timestamp". Parsing must not depend on the process locale.
+// The plugin runs inside a Qt host, and QCoreApplication calls setlocale(LC_ALL, "") at startup. Under a
+// comma-decimal locale (fr_FR, es_ES, de_DE, ...) std::strtod rejects "1781610745.99047" and every row of a
+// dot-decimal CSV would be skipped as "Invalid timestamp". Parsing must not depend on the process locale.
 
 constexpr const char* kIssue238Csv =
     "time_epoch,data1,data2\n"
@@ -490,6 +591,41 @@ TEST_F(CsvCommaDecimalLocale, Issue238CsvLoadsCompletely) {
 
 }  // namespace
 
+// --- FormatParseTimestamp ---
+
+// The format says where the seconds' fraction is: it must be read whatever separates the time fields.
+TEST(CsvFormatParseTimestamp, ReadsTheFractionWhenTheTimeHasNoColon) {
+  const auto base = FormatParseTimestamp("05/03/2024 10-00-01", "dd/MM/yyyy hh-mm-ss");
+  ASSERT_TRUE(base.has_value());
+  const auto with_fraction = FormatParseTimestamp("05/03/2024 10-00-01.500", "dd/MM/yyyy hh-mm-ss.zzz");
+  ASSERT_TRUE(with_fraction.has_value());
+  EXPECT_NEAR(*with_fraction - *base, 0.5, 1e-6);
+}
+
+TEST(CsvFormatParseTimestamp, ReadsTheFractionAfterColonSeparatedTime) {
+  const auto base = FormatParseTimestamp("2024-03-05 10:00:01", "yyyy-MM-dd hh:mm:ss");
+  ASSERT_TRUE(base.has_value());
+  const auto with_fraction = FormatParseTimestamp("2024-03-05 10:00:01.250", "yyyy-MM-dd hh:mm:ss.zzz");
+  ASSERT_TRUE(with_fraction.has_value());
+  EXPECT_NEAR(*with_fraction - *base, 0.25, 1e-6);
+  // Dots in the date too: only the one after the seconds is the fraction.
+  const auto dotted = FormatParseTimestamp("05.03.2024 10:00:01.250", "dd.MM.yyyy hh:mm:ss.zzz");
+  ASSERT_TRUE(dotted.has_value());
+  EXPECT_NEAR(*dotted, *with_fraction, 1e-6);
+}
+
+// The help dialog documents `z` and `s.z`: a one- or two-digit fraction is read too.
+TEST(CsvFormatParseTimestamp, ReadsAShortFraction) {
+  const auto base = FormatParseTimestamp("2024-03-05 10:00:01", "yyyy-MM-dd hh:mm:ss");
+  ASSERT_TRUE(base.has_value());
+  const auto tenths = FormatParseTimestamp("2024-03-05 10:00:01.5", "yyyy-MM-dd hh:mm:ss.z");
+  ASSERT_TRUE(tenths.has_value());
+  EXPECT_NEAR(*tenths - *base, 0.5, 1e-6);
+  const auto hundredths = FormatParseTimestamp("2024-03-05 10:00:01.25", "yyyy-MM-dd hh:mm:ss.zz");
+  ASSERT_TRUE(hundredths.has_value());
+  EXPECT_NEAR(*hundredths - *base, 0.25, 1e-6);
+}
+
 // --- ForEachRecord ---
 
 namespace {
@@ -507,8 +643,8 @@ std::string printNumber(double v) {
   return os.str();
 }
 
-// The merge every CSV import wrote records with: copy every cell, stable-sort by nanosecond timestamp, and group equal
-// timestamps into one record.
+// The merge every CSV import writes records with: copy every cell, stable-sort by nanosecond timestamp, and group equal
+// timestamps into records, the k-th record of a timestamp holding each column's k-th cell at that timestamp.
 std::vector<Record> referenceRecords(
     const std::vector<CsvColumnData>& columns, const std::vector<size_t>& numeric, const std::vector<size_t>& text) {
   struct Point {
@@ -528,11 +664,21 @@ std::vector<Record> referenceRecords(
   }
   std::stable_sort(all.begin(), all.end(), [](const Point& a, const Point& b) { return a.ts < b.ts; });
   std::vector<Record> records;
-  for (const auto& point : all) {
-    if (records.empty() || records.back().first != point.ts) {
-      records.push_back({point.ts, {}});
+  for (size_t begin = 0; begin < all.size();) {
+    size_t end = begin;
+    while (end < all.size() && all[end].ts == all[begin].ts) {
+      ++end;
     }
-    records.back().second.push_back(point.cell);
+    const size_t first = records.size();
+    std::map<size_t, size_t> seen;  // column -> cells of it at this timestamp so far
+    for (size_t i = begin; i < end; ++i) {
+      const size_t k = seen[all[i].cell.column]++;
+      if (first + k == records.size()) {
+        records.push_back({all[i].ts, {}});
+      }
+      records[first + k].second.push_back(all[i].cell);
+    }
+    begin = end;
   }
   return records;
 }
@@ -586,9 +732,24 @@ TEST(CsvForEachRecord, BackwardsAndDuplicateTimestampsMatchTheSortedMerge) {
   EXPECT_EQ(mergedRecords(columns, {2, 0}, {1}), referenceRecords(columns, {2, 0}, {1}));
 }
 
+// Rows sharing a timestamp become consecutive records in row order, each holding a column at most once: a record
+// naming a column twice is refused by the datastore.
+TEST(CsvForEachRecord, RowsWithTheSameTimestampAreSeparateRecords) {
+  std::vector<CsvColumnData> columns = {
+      numericColumn({{0.0, 1}, {0.0, 2}, {1.0, 3}}),
+      textColumn({{0.0, "x"}, {0.0, "y"}}),
+  };
+  const std::vector<Record> expected = {
+      {0, {{0, "1"}, {1, "x"}}},
+      {0, {{0, "2"}, {1, "y"}}},
+      {1'000'000'000, {{0, "3"}}},
+  };
+  EXPECT_EQ(mergedRecords(columns, {0}, {1}), expected);
+}
+
 TEST(CsvForEachRecord, TimestampsEqualInNanosecondsShareARecord) {
   std::vector<CsvColumnData> columns = {
-      numericColumn({{1.0 + 1e-12, 1}, {1.0, 2}}),
+      numericColumn({{1.0 + 1e-12, 1}}),
       numericColumn({{1.0, 3}}),
   };
   const auto records = mergedRecords(columns, {0, 1}, {});

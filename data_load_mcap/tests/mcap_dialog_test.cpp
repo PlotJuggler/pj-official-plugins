@@ -8,6 +8,7 @@
 #include <fstream>
 #include <mcap/writer.hpp>
 #include <nlohmann/json.hpp>
+#include <pj_utf8_path/utf8_path.hpp>
 #include <set>
 #include <string>
 
@@ -89,14 +90,12 @@ TEST(McapDialogTest, ForceIncludesOnlyWhitelistedNonEmptyChannels) {
   McapDialog dialog;
   nlohmann::json cfg;
   cfg["filepath"] = std::string(MCAP_TEST_DATA_DIR) + "/test_dialog_whitelist.mcap";
-  // Saved selection predates this feature and omits everything except one
-  // ordinary topic -- as if loading an old layout.
+  // A saved selection that omits everything except one ordinary topic, as an old layout would.
   cfg["selected_topics"] = std::vector<std::string>{"/sensor/value2"};
 
   ASSERT_TRUE(dialog.loadConfig(cfg.dump()));
 
-  // Pin the fixture: all five channels must be present in the analyzed table,
-  // otherwise the negative assertions below would pass vacuously.
+  // Pin the fixture: all five channels must be in the analyzed table, or the negative assertions below pass vacuously.
   const auto data = nlohmann::json::parse(dialog.widget_data());
   std::set<std::string> row_topics;
   for (const auto& row : data["tableWidget"]["rows"]) {
@@ -164,8 +163,7 @@ TEST(McapDialogTest, HostReportedSelectionOmittingWhitelistIsOverridden) {
   cfg["filepath"] = std::string(MCAP_TEST_DATA_DIR) + "/test_dialog_whitelist.mcap";
   ASSERT_TRUE(dialog.loadConfig(cfg.dump()));
 
-  // Simulate the host reporting a selection that omits /tf and transforms --
-  // the dialog must add them back regardless.
+  // The host reports a selection that omits /tf and transforms: the dialog must add them back regardless.
   EXPECT_TRUE(dialog.onSelectionChanged("tableWidget", {"/sensor/value2"}));
 
   const auto& selected = dialog.selectedTopics();
@@ -174,16 +172,10 @@ TEST(McapDialogTest, HostReportedSelectionOmittingWhitelistIsOverridden) {
   EXPECT_TRUE(selected.count("/sensor/value2") > 0);
 }
 
-// ---------------------------------------------------------------------------
-// Analysis failures must be visible.
-//
-// A file the reader cannot open leaves the picker with no rows and OK
-// disabled. Without an explanation that reads as "this recording has no
-// topics" rather than "this file is unreadable".
-// ---------------------------------------------------------------------------
+// Analysis failures must be visible: a file the reader cannot open leaves the picker with no rows and OK disabled,
+// which without an explanation reads as "this recording has no topics" rather than "this file is unreadable".
 
-// Writes a file with a deliberately corrupt leading magic. McapReader::open()
-// rejects it up front, which is the failure the dialog has to explain.
+// A file with a corrupt leading magic: McapReader::open() rejects it up front, the failure the dialog has to explain.
 std::string writeUnopenableFile() {
   const auto path = std::filesystem::temp_directory_path() / "pj_mcap_dialog_unopenable.mcap";
   std::ofstream out(path, std::ios::binary);
@@ -218,10 +210,9 @@ TEST(McapDialogTest, AnalyzeErrorIsSurfacedInWidgetData) {
   EXPECT_FALSE(data["labelAnalyzeError"].value("label", std::string{}).empty());
 }
 
-// A restored config carries the previous recording's topic selection. If
-// analysis fails we never reach the pruning step, so those stale names would
-// survive and leave OK enabled over an empty table — clicking it would start
-// an import that cannot bind anything.
+// A restored config carries the previous recording's topic selection. If analysis fails the pruning step is never
+// reached, so those stale names would survive and leave OK enabled over an empty table: clicking it would start an
+// import that cannot bind anything.
 TEST(McapDialogTest, AnalysisFailureClearsStaleSelectionAndDisablesOk) {
   McapDialog dialog;
   nlohmann::json cfg;
@@ -248,10 +239,29 @@ TEST(McapDialogTest, AnalyzeErrorLabelStaysHiddenForAHealthyRecording) {
   EXPECT_FALSE(data["labelAnalyzeError"].value("visible", true));
 }
 
-// The encoding combo box was removed from dialog_mcap.ui because message
-// encoding is a per-channel property, not a dialog-wide choice. Widget data
-// naming widgets the .ui does not contain is silently dropped by the host, so
-// nothing catches the leftovers except a test.
+// The host hands the dialog the path as UTF-8; on Windows a narrow open reads it in the ANSI code page.
+TEST(McapDialogTest, AnalyzesARecordingInAFolderWithNonAsciiName) {
+  namespace fs = std::filesystem;
+  const fs::path dir =
+      fs::temp_directory_path() / fs::path(u8"pj_mcap_dialog_utf8_\u043f\u0443\u0442\u044c_\u98db\u884c");
+  fs::create_directories(dir);
+  const fs::path file = dir / fs::path(u8"\u0437\u0430\u043f\u0438\u0441\u044c_\u8a18\u9332.mcap");
+  fs::copy_file(
+      fs::path(MCAP_TEST_DATA_DIR) / "test_publish_vs_log_time.mcap", file, fs::copy_options::overwrite_existing);
+
+  McapDialog dialog;
+  nlohmann::json cfg;
+  cfg["filepath"] = PJ::utf8_path::pathToUtf8(file);
+  ASSERT_TRUE(dialog.loadConfig(cfg.dump()));
+  EXPECT_TRUE(dialog.analyzeError().empty()) << dialog.analyzeError();
+  EXPECT_EQ(dialog.selectedTopics(), (std::unordered_set<std::string>{"/sensor/value"}));
+
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+// Widget data naming a widget the .ui does not contain is silently dropped by the host, so nothing but this test
+// catches leftovers (e.g. an encoding combo: message encoding is per channel, not a dialog-wide choice).
 TEST(McapDialogTest, WidgetDataNamesNoWidgetAbsentFromTheUi) {
   McapDialog dialog;
   nlohmann::json cfg;
@@ -342,9 +352,12 @@ TEST(McapDialogTest, SchemalessChannelsAreOfferedInThePicker) {
 }
 
 // Writes one split of a ROS 2 bag: `count` messages on each of `topics`.
-void writeBagSplit(const std::filesystem::path& path, const std::vector<std::string>& topics, int count) {
+void writeBagSplit(
+    const std::filesystem::path& path, const std::vector<std::string>& topics, int count, bool summary_offsets = true) {
+  mcap::McapWriterOptions options("ros2");
+  options.noSummaryOffsets = !summary_offsets;
   mcap::McapWriter writer;
-  ASSERT_TRUE(writer.open(path.string(), mcap::McapWriterOptions("ros2")).ok());
+  ASSERT_TRUE(writer.open(path.string(), options).ok());
   mcap::Schema schema("std_msgs/msg/Int32", "ros2msg", "int32 data");
   writer.addSchema(schema);
   const std::string payload(8, '\0');
@@ -365,6 +378,28 @@ void writeBagSplit(const std::filesystem::path& path, const std::vector<std::str
 
 void writeText(const std::filesystem::path& path, const std::string& text) {
   std::ofstream(path, std::ios::binary) << text;
+}
+
+// Without SummaryOffset records the dialog cannot jump to the channel and
+// statistics groups; it must still list the same channels and counts.
+TEST(McapDialogTest, RecordingWithoutSummaryOffsetsListsChannelsAndCounts) {
+  const auto path = std::filesystem::temp_directory_path() / "pj_mcap_no_summary_offsets_dialog_test.mcap";
+  writeBagSplit(path, {"/a", "/b"}, 4, /*summary_offsets=*/false);
+
+  McapDialog dialog;
+  nlohmann::json cfg;
+  cfg["filepath"] = path.string();
+  ASSERT_TRUE(dialog.loadConfig(cfg.dump()));
+  EXPECT_TRUE(dialog.analyzeError().empty()) << dialog.analyzeError();
+
+  const auto rows = nlohmann::json::parse(dialog.widget_data())["tableWidget"]["rows"];
+  ASSERT_EQ(rows.size(), 2u) << rows.dump();
+  EXPECT_EQ(rows[0][0], "/a");
+  EXPECT_EQ(rows[0][3], "4");
+  EXPECT_EQ(rows[1][0], "/b");
+  EXPECT_EQ(rows[1][3], "4");
+
+  std::filesystem::remove(path);
 }
 
 // A split rosbag2 bag opened through its metadata.yaml shows ONE channel list:

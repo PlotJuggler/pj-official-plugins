@@ -16,6 +16,6 @@ class ParserInfluxConan(ConanFile):
     generators = "CMakeDeps", "CMakeToolchain"
     requires = (
         f"plotjuggler_sdk/{_SDK_VERSION}",
-        "gtest/1.17.0",
+        "gtest/1.18.0",
     )
     default_options = {"*:shared": False}

@@ -1,10 +1,11 @@
 /**
  * @file pj_bridge_connection_test.cpp
  * @brief PjBridgeSource connection lifecycle against the fake transport
- *  (tests/fake_bridge_websocket.cpp) and a recording runtime host: start() never waits for the
+ *  (common/websocket/testing/fake_websocket_client.cpp) and a recording runtime host: start() never waits for the
  *  connection, onPoll() drives connecting -> discovery -> streaming, failures latch once, and
  *  stop() isolates sessions. Also covers the dialog handoff, explicit and legacy endpoints,
- *  compressed frames, heartbeat, pause/resume, demand subscriptions and the inbound-queue bound.
+ *  compressed frames, heartbeat, pause/resume, demand subscriptions and the inbound-queue bound
+ *  (the queue itself is tested in common/websocket/tests).
  *
  * The plugin translation unit is included so its anonymous-namespace classes are reachable.
  */
@@ -15,20 +16,30 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <optional>
+#include <pj_base/sdk/settings_store_host.hpp>
 #include <pj_plugins/host/service_registry_builder.hpp>
+#include <pj_websocket/testing/fake_websocket_client.hpp>
 #include <random>
+#include <set>
 #include <string>
+#include <test_support/bind_scoped_registry.hpp>
+#include <test_support/recording_runtime_host.hpp>
+#include <test_support/widget_table.hpp>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../pj_bridge_source.cpp"  // NOLINT(bugprone-suspicious-include)
-#include "fake_bridge_websocket.hpp"
 
 namespace {
 
-using PJ::BridgeProtocol::testing::FakeSocket;
-using PJ::BridgeProtocol::testing::fakeSockets;
-using EventType = PJ::BridgeProtocol::BridgeWebSocketEvent::Type;
+using PJ::WebSocket::testing::FakeSocket;
+using PJ::WebSocket::testing::fakeSockets;
+using toolbox_testing::rowOf;
+using toolbox_testing::shownSelection;
+using toolbox_testing::table;
+using EventType = PJ::WebSocket::Event::Type;
 
 /// Test-length deadlines; the queue keeps its platform default.
 BridgeConnectionOptions testOptions() {
@@ -37,6 +48,14 @@ BridgeConnectionOptions testOptions() {
   options.subscribe = std::chrono::milliseconds(50);
   options.retry_first = std::chrono::milliseconds(20);
   options.retry_max = std::chrono::milliseconds(80);
+  return options;
+}
+
+/// For tests that poll a source whose socket is still connecting: a deadline no slow runner
+/// reaches. Only the timeout tests keep the short one.
+BridgeConnectionOptions patientOptions() {
+  auto options = testOptions();
+  options.connect = std::chrono::seconds(10);
   return options;
 }
 
@@ -50,110 +69,25 @@ std::string noise(size_t size, uint32_t seed) {
   return bytes;
 }
 
-std::string toString(PJ_string_view_t view) {
-  return view.data != nullptr ? std::string(view.data, static_cast<size_t>(view.size)) : std::string{};
-}
-
-/// Records the runtime-host calls the source makes. Without `demand_capable` it emulates a host
-/// that lacks notify_available_topics, which puts the source in legacy (subscribe-the-selection) mode.
-class FakeRuntimeHost {
- public:
-  struct Binding {
-    std::string topic;
-    std::string encoding;
-    std::string type_name;
-  };
-  struct Push {
-    uint32_t binding_id = 0;
-    int64_t timestamp_ns = 0;
-    std::string bytes;
-  };
-
-  explicit FakeRuntimeHost(bool demand_capable) {
-    vtable_.protocol_version = 1;
-    vtable_.struct_size = sizeof(vtable_);
-    vtable_.report_message = &reportMessage;
-    vtable_.notify_state = &notifyState;
-    vtable_.ensure_parser_binding = &ensureParserBinding;
-    vtable_.push_message = &pushMessage;
-    vtable_.notify_available_topics = demand_capable ? &notifyAvailableTopics : nullptr;
-  }
-
-  [[nodiscard]] PJ_data_source_runtime_host_t raw() {
-    return {this, &vtable_};
-  }
-
-  [[nodiscard]] int countReported(const std::string& fragment) const {
-    return static_cast<int>(std::count_if(messages.begin(), messages.end(), [&fragment](const std::string& message) {
-      return message.find(fragment) != std::string::npos;
-    }));
-  }
-
-  [[nodiscard]] bool reported(const std::string& fragment) const {
-    return countReported(fragment) > 0;
-  }
-
-  std::vector<std::string> messages;
-  std::vector<Binding> bindings;
-  std::vector<Push> pushes;
-  std::vector<std::vector<std::string>> advertisements;
-
- private:
-  static FakeRuntimeHost& self(void* ctx) {
-    return *static_cast<FakeRuntimeHost*>(ctx);
-  }
-  static void reportMessage(void* ctx, PJ_data_source_message_level_t, PJ_string_view_t message) noexcept {
-    self(ctx).messages.push_back(toString(message));
-  }
-  static void notifyState(void*, PJ_data_source_state_t) noexcept {}
-  static bool ensureParserBinding(
-      void* ctx, const PJ_parser_binding_request_t* request, PJ_parser_binding_handle_t* out, PJ_error_t*) noexcept {
-    auto& host = self(ctx);
-    host.bindings.push_back(
-        {toString(request->topic_name), toString(request->parser_encoding), toString(request->type_name)});
-    *out = PJ_parser_binding_handle_t{static_cast<uint32_t>(host.bindings.size())};
-    return true;
-  }
-  static bool pushMessage(
-      void* ctx, PJ_parser_binding_handle_t binding, int64_t timestamp_ns, PJ_message_data_fetcher_t fetcher,
-      PJ_error_t* error) noexcept {
-    PJ_payload_t payload{};
-    const bool fetched = fetcher.fetchMessageData(fetcher.ctx, &payload, error);
-    if (fetched) {
-      self(ctx).pushes.push_back(
-          {binding.id, timestamp_ns, std::string(reinterpret_cast<const char*>(payload.data), payload.size)});
-      if (payload.anchor.release != nullptr) {
-        payload.anchor.release(payload.anchor.ctx);
-      }
-    }
-    if (fetcher.release != nullptr) {
-      fetcher.release(fetcher.ctx);
-    }
-    return fetched;
-  }
-  static bool notifyAvailableTopics(
-      void* ctx, const PJ_available_topic_t* topics, uint64_t count, PJ_error_t*) noexcept {
-    std::vector<std::string> names;
-    for (uint64_t index = 0; index < count; ++index) {
-      names.push_back(toString(topics[index].topic_name));
-    }
-    self(ctx).advertisements.push_back(std::move(names));
-    return true;
-  }
-
-  PJ_data_source_runtime_host_vtable_t vtable_{};
-};
+using FakeRuntimeHost = toolbox_testing::RecordingRuntimeHost;
 
 /// One PjBridgeSource bound to a recording host, with test-length deadlines.
 struct BridgeFixture {
-  explicit BridgeFixture(bool demand_capable = true, BridgeConnectionOptions options = testOptions())
+  explicit BridgeFixture(
+      bool demand_capable = true, BridgeConnectionOptions options = testOptions(),
+      std::optional<PJ_settings_store_t> settings = std::nullopt)
       : host(demand_capable), source(options) {
     fakeSockets().clear();
     write_vtable.abi_version = PJ_PLUGIN_DATA_API_VERSION;
     write_vtable.struct_size = sizeof(write_vtable);
-    registry.registerService<PJ::sdk::SourceWriteHostService>(PJ_source_write_host_t{&write_vtable, &write_vtable});
-    registry.registerService<PJ::sdk::DataSourceRuntimeHostService>(host.raw());
-    EXPECT_TRUE(source.bind(PJ::sdk::ServiceRegistry(registry.view())));
+    registry.builder.registerService<PJ::sdk::SourceWriteHostService>(
+        PJ_source_write_host_t{&write_vtable, &write_vtable});
+    registry.builder.registerService<PJ::sdk::DataSourceRuntimeHostService>(host.raw());
+    if (settings) {
+      registry.builder.registerService<PJ::sdk::SettingsStoreService>(*settings);
+    }
+    EXPECT_TRUE(source.bind(registry.registry()));
+    registry.close();
   }
 
   [[nodiscard]] FakeSocket& onlySocket() const {
@@ -187,7 +121,8 @@ struct BridgeFixture {
 
   FakeRuntimeHost host;
   PJ_source_write_host_vtable_t write_vtable{};
-  PJ::ServiceRegistryBuilder registry;
+  /// Valid only during bind(), like a PlotJuggler 4.0 host's; fails the test on a later lookup.
+  toolbox_testing::BindScopedRegistry registry;
   PjBridgeSource source;
 };
 
@@ -260,7 +195,7 @@ std::string compressedFrame(const std::string& topic, int64_t timestamp_ns, cons
 // --- The four lifecycle contracts PlotJuggler's streaming manager relies on ---
 
 TEST(PjBridgeConnectionTest, StartReturnsBeforeConnection) {
-  BridgeFixture fixture;
+  BridgeFixture fixture(/*demand_capable=*/true, patientOptions());
   ASSERT_TRUE(fixture.source.loadConfig(R"({"url":"ws://127.0.0.1:1/bridge"})"));
 
   const auto started = std::chrono::steady_clock::now();
@@ -359,8 +294,6 @@ TEST(PjBridgeConnectionTest, StopDropsLateCallbacks) {
   EXPECT_EQ(commands(*second), (std::vector<std::string>{"subscribe_topic_updates", "get_topics"}));
 }
 
-// --- Endpoints ---
-
 TEST(PjBridgeConnectionTest, ExplicitWssUrlWithPathIsUsedVerbatim) {
   BridgeFixture fixture;
   ASSERT_TRUE(fixture.source.loadConfig(R"({"url":"wss://robot.local:8443/bridge","address":"ignored","port":1})"));
@@ -373,7 +306,8 @@ TEST(PjBridgeConnectionTest, ExplicitWssUrlWithPathIsUsedVerbatim) {
 
 TEST(PjBridgeConnectionTest, RejectsAUrlThatIsNotAWebSocketUrl) {
   BridgeFixture fixture;
-  for (const char* config : {R"({"url":"http://robot:9871"})", R"({"url":"ws://"})", R"({"url":9871})"}) {
+  for (const char* config :
+       {R"({"url":"http://robot:9871"})", R"({"url":"ws://"})", R"({"url":9871})", R"({"url":"ws:// robot"})"}) {
     const auto status = fixture.source.loadConfig(config);
     ASSERT_FALSE(status) << config;
     EXPECT_NE(status.error().find("url"), std::string::npos) << status.error();
@@ -387,7 +321,11 @@ TEST(PjBridgeConnectionTest, LegacyConfigSubscribesTheSelectionOnceOpen) {
   ASSERT_TRUE(fixture.source.start());
   FakeSocket& socket = fixture.onlySocket();
   EXPECT_EQ(socket.url, "ws://10.0.0.2:9000");
-  EXPECT_FALSE(nlohmann::json::parse(fixture.source.saveConfig()).contains("url"));
+  // A legacy address/port config is saved back as one url.
+  const auto saved = nlohmann::json::parse(fixture.source.saveConfig());
+  EXPECT_EQ(saved.value("url", std::string{}), "ws://10.0.0.2:9000");
+  EXPECT_FALSE(saved.contains("address"));
+  EXPECT_FALSE(saved.contains("port"));
 
   socket.acceptConnection();
   ASSERT_TRUE(fixture.source.poll());
@@ -418,19 +356,8 @@ TEST(PjBridgeConnectionTest, LegacySubscribeDeadlineWarnsWithoutStopping) {
   EXPECT_TRUE(fixture.host.reported("Subscribe response not received"));
 }
 
-TEST(BridgeWebSocketUrlTest, AcceptsOnlyWebSocketUrlsWithAHost) {
-  EXPECT_TRUE(isWebSocketUrl("ws://127.0.0.1:9871"));
-  EXPECT_TRUE(isWebSocketUrl("wss://robot.local:8443/bridge"));
-  EXPECT_FALSE(isWebSocketUrl("ws://"));
-  EXPECT_FALSE(isWebSocketUrl("wss:///bridge"));
-  EXPECT_FALSE(isWebSocketUrl("http://robot:9871"));
-  EXPECT_FALSE(isWebSocketUrl("robot:9871"));
-}
-
-// --- Streaming ---
-
 TEST(PjBridgeConnectionTest, DemandSubscriptionsWaitForTheConnectionThenFollowTheHost) {
-  BridgeFixture fixture;
+  BridgeFixture fixture(/*demand_capable=*/true, patientOptions());
   FakeSocket& socket = fixture.startWithUrl("ws://robot:9871");
 
   // The host asks before the socket is open: the request waits instead of being lost.
@@ -469,18 +396,25 @@ TEST(PjBridgeConnectionTest, HeartbeatEveryThirtyPollsOnceOpen) {
   EXPECT_EQ(std::count(sent.begin(), sent.end(), "heartbeat"), 1);
 }
 
-TEST(PjBridgeConnectionTest, PauseAndResumeReachTheServerOnlyWhenOpen) {
-  BridgeFixture fixture;
+TEST(PjBridgeConnectionTest, PauseAndResumeReachTheServerOnTheNextPollOnceOpen) {
+  BridgeFixture fixture(/*demand_capable=*/true, patientOptions());
   FakeSocket& socket = fixture.startWithUrl("ws://robot:9871");
   ASSERT_TRUE(fixture.source.pause());
+  ASSERT_TRUE(fixture.source.poll());
   EXPECT_TRUE(socket.sent.empty());
+  ASSERT_TRUE(fixture.source.resume());
 
   socket.acceptConnection();
   ASSERT_TRUE(fixture.source.poll());
   ASSERT_TRUE(fixture.source.pause());
+  EXPECT_NE(lastSent(socket).value("command", std::string{}), "pause");  // the host thread sends nothing
+  ASSERT_TRUE(fixture.source.poll());
   EXPECT_EQ(lastSent(socket).value("command", std::string{}), "pause");
   ASSERT_TRUE(fixture.source.resume());
+  ASSERT_TRUE(fixture.source.poll());
   EXPECT_EQ(lastSent(socket).value("command", std::string{}), "resume");
+  const auto sent = commands(socket);
+  EXPECT_EQ(std::count(sent.begin(), sent.end(), "pause"), 1);  // the pause/resume while connecting cancel out
 }
 
 TEST(PjBridgeConnectionTest, PauseBeforeTheConnectionOpensIsAppliedOnOpen) {
@@ -536,12 +470,10 @@ TEST(PjBridgeConnectionTest, InboundOverflowDropsTheOldestDataAndKeepsTheSession
   EXPECT_EQ(fixture.host.pushes.back().timestamp_ns, 100 + kFrames - 1);
 }
 
-// --- Dialog ---
-
 TEST(PjBridgeConnectionTest, DialogConnectionIsHandedToTheSource) {
   BridgeFixture fixture;
   PjBridgeDialog& dialog = fixture.dialog();
-  dialog.onTextChanged("lineEditAddress", "wss://robot.local:8443/bridge");
+  dialog.onTextChanged("lineEditUrl", "wss://robot.local:8443/bridge");
   ASSERT_TRUE(dialog.onClicked("buttonConnect"));
   FakeSocket& socket = fixture.onlySocket();
   EXPECT_EQ(socket.url, "wss://robot.local:8443/bridge");
@@ -555,6 +487,7 @@ TEST(PjBridgeConnectionTest, DialogConnectionIsHandedToTheSource) {
 
   // OK: the source adopts the open connection instead of dialing again.
   ASSERT_TRUE(fixture.source.start());
+  ASSERT_TRUE(fixture.source.poll());
   EXPECT_EQ(fakeSockets().size(), 1U);
   EXPECT_EQ(commands(socket), (std::vector<std::string>{"get_topics", "subscribe_topic_updates", "get_topics"}));
   ASSERT_FALSE(fixture.host.advertisements.empty());
@@ -565,7 +498,7 @@ TEST(PjBridgeConnectionTest, DialogConnectionIsHandedToTheSource) {
 TEST(PjBridgeConnectionTest, DialogRetriesARefusedConnectionUntilTheServerAppears) {
   fakeSockets().clear();
   PjBridgeDialog dialog(testOptions());
-  dialog.onTextChanged("lineEditAddress", "ws://robot:9871");
+  dialog.onTextChanged("lineEditUrl", "ws://robot:9871");
   ASSERT_TRUE(dialog.onClicked("buttonConnect"));
   ASSERT_EQ(fakeSockets().size(), 1U);
   EXPECT_NE(dialog.widget_data().find("Connecting to ws://robot:9871"), std::string::npos) << dialog.widget_data();
@@ -591,10 +524,29 @@ TEST(PjBridgeConnectionTest, DialogRetriesARefusedConnectionUntilTheServerAppear
   EXPECT_NE(dialog.widget_data().find("Retrying in 1 s: bridge restarting"), std::string::npos);
 }
 
+TEST(PjBridgeConnectionTest, ConnectIsAnIconButtonInertWhileAnAttemptIsInFlight) {
+  fakeSockets().clear();
+  PjBridgeDialog dialog(testOptions());
+  const auto button = [&dialog] { return nlohmann::json::parse(dialog.widget_data())["buttonConnect"]; };
+  EXPECT_EQ(button().value("button_icon_name", std::string{}), "plug_connect");
+  EXPECT_FALSE(button().contains("button_text"));
+  EXPECT_FALSE(button().contains("checked"));
+  EXPECT_TRUE(button().value("enabled", false));
+
+  dialog.onTextChanged("lineEditUrl", "ws://robot:9871");
+  ASSERT_TRUE(dialog.onClicked("buttonConnect"));
+  EXPECT_FALSE(button().value("enabled", true));  // the attempt is in flight
+
+  fakeSockets().back()->sink->push({EventType::kError, "connection refused"});
+  dialog.onTick();
+  EXPECT_TRUE(button().value("enabled", false));  // the retry wait: pressing it cancels
+  EXPECT_FALSE(button().contains("button_text"));
+}
+
 TEST(PjBridgeConnectionTest, DialogAttemptThatNeverAnswersTimesOutUntilCancelled) {
   fakeSockets().clear();
   PjBridgeDialog dialog(testOptions());
-  dialog.onTextChanged("lineEditAddress", "ws://10.255.255.1:9871");
+  dialog.onTextChanged("lineEditUrl", "ws://10.255.255.1:9871");
   ASSERT_TRUE(dialog.onClicked("buttonConnect"));
 
   std::this_thread::sleep_for(testOptions().connect + std::chrono::milliseconds(10));
@@ -610,10 +562,21 @@ TEST(PjBridgeConnectionTest, DialogAttemptThatNeverAnswersTimesOutUntilCancelled
   EXPECT_EQ(dialog.widget_data().find("Retrying"), std::string::npos);
 }
 
+TEST(PjBridgeConnectionTest, DialogTreatsAnOpenArrivingAfterTheDeadlineAsATimeout) {
+  fakeSockets().clear();
+  PjBridgeDialog dialog(testOptions());
+  dialog.onTextChanged("lineEditUrl", "ws://robot:9090");
+  ASSERT_TRUE(dialog.onClicked("buttonConnect"));
+  std::this_thread::sleep_for(testOptions().connect + std::chrono::milliseconds(10));
+  fakeSockets().back()->acceptConnection();  // too late, but queued before the tick
+  EXPECT_TRUE(dialog.onTick());
+  EXPECT_NE(dialog.widget_data().find("Retrying in 1 s: timed out"), std::string::npos) << dialog.widget_data();
+}
+
 TEST(PjBridgeConnectionTest, DialogSeesACloseThatFollowsMalformedText) {
   fakeSockets().clear();
   PjBridgeDialog dialog(testOptions());
-  dialog.onTextChanged("lineEditAddress", "ws://robot:9090");
+  dialog.onTextChanged("lineEditUrl", "ws://robot:9090");
   ASSERT_TRUE(dialog.onClicked("buttonConnect"));
   const auto socket = fakeSockets().back();
   socket->acceptConnection();
@@ -625,83 +588,329 @@ TEST(PjBridgeConnectionTest, DialogSeesACloseThatFollowsMalformedText) {
   EXPECT_NE(dialog.widget_data().find("Retrying in 1 s: bridge restarting"), std::string::npos) << dialog.widget_data();
 }
 
+TEST(PjBridgeConnectionTest, DialogKeepsTheValidTopicsWhenOneEntryIsMalformed) {
+  fakeSockets().clear();
+  PjBridgeDialog dialog(testOptions());
+  dialog.onTextChanged("lineEditUrl", "ws://robot:9090");
+  ASSERT_TRUE(dialog.onClicked("buttonConnect"));
+  const auto socket = fakeSockets().back();
+  socket->acceptConnection();
+  EXPECT_TRUE(dialog.onTick());
+
+  auto response = nlohmann::json::parse(getTopicsResponse({"/imu"}));
+  // A wrong-typed field, ahead of the valid entry so a throw would lose it.
+  response["topics"].insert(response["topics"].begin(), {{"name", "/bad"}, {"type", 5}});
+  socket->deliverText(response.dump());
+  dialog.onTick();
+  EXPECT_NE(dialog.widget_data().find("/imu"), std::string::npos) << dialog.widget_data();
+}
+
 TEST(PjBridgeConnectionTest, DialogUrlIgnoresAddressAndPortOfAnyType) {
   PjBridgeDialog dialog(testOptions());
   ASSERT_TRUE(dialog.loadConfig(R"({"url":"wss://robot.local/bridge","address":null,"port":"unused"})"));
-  EXPECT_EQ(dialog.endpoint(), "wss://robot.local/bridge");
+  EXPECT_EQ(dialog.endpoint().str(), "wss://robot.local/bridge");
   EXPECT_FALSE(dialog.loadConfig(R"({"address":"10.0.0.2","port":"9090"})"));  // refused, not thrown
+}
+
+TEST(PjBridgeConnectionTest, DialogValidatesALegacyAddressAndPortAsAUrl) {
+  PjBridgeDialog dialog(testOptions());
+  EXPECT_FALSE(dialog.loadConfig(R"({"address":"user@robot","port":9090})"));
+  EXPECT_FALSE(dialog.loadConfig(R"({"address":"robot#x"})"));
+  EXPECT_FALSE(dialog.loadConfig(R"({"address":"robot","port":0})"));
+  EXPECT_FALSE(dialog.loadConfig(R"({"address":"robot","port":70000})"));
+  ASSERT_TRUE(dialog.loadConfig(R"({"address":"::1","port":9000})"));
+  EXPECT_EQ(dialog.endpoint().str(), "ws://[::1]:9000");
 }
 
 TEST(PjBridgeConnectionTest, DialogDefaultsToTheBridgeServersPort) {
   PjBridgeDialog dialog(testOptions());
-  EXPECT_EQ(dialog.endpoint(), "ws://127.0.0.1:9090");
+  EXPECT_EQ(dialog.endpoint().str(), "ws://127.0.0.1:9090");
   ASSERT_TRUE(dialog.loadConfig(R"({"address":"10.0.0.2"})"));
-  EXPECT_EQ(dialog.endpoint(), "ws://10.0.0.2:9090");
+  EXPECT_EQ(dialog.endpoint().str(), "ws://10.0.0.2:9090");
 }
 
-// --- BridgeEventQueue ---
+TEST(PjBridgeConnectionTest, DialogCompletesABareHostWithWsAndTheDefaultPort) {
+  fakeSockets().clear();
+  PjBridgeDialog dialog(testOptions());
+  dialog.onTextChanged("lineEditUrl", " robot.local ");
+  EXPECT_EQ(dialog.endpoint().str(), "ws://robot.local:9090");
+  dialog.onTextChanged("lineEditUrl", "10.0.0.2:9871/bridge");
+  ASSERT_TRUE(dialog.onClicked("buttonConnect"));
+  ASSERT_EQ(fakeSockets().size(), 1U);
+  EXPECT_EQ(fakeSockets().back()->url, "ws://10.0.0.2:9871/bridge");
+}
 
-TEST(BridgeEventQueueTest, PreservesArrivalOrderAcrossThreads) {
-  BridgeEventQueue queue;
-  constexpr int kCount = 1000;
-  std::thread writer([&queue] {
-    for (int index = 0; index < kCount; ++index) {
-      queue.push({EventType::kText, std::to_string(index)});
-    }
-  });
-  std::vector<std::string> received;
-  while (received.size() < static_cast<size_t>(kCount)) {
-    for (auto& event : queue.drain()) {
-      received.push_back(std::move(event.payload));
-    }
-    std::this_thread::yield();
+TEST(PjBridgeConnectionTest, DialogRefusesUserinfoAndDialsAQueryTokenAsTyped) {
+  fakeSockets().clear();
+  PjBridgeDialog dialog(testOptions());
+  dialog.onTextChanged("lineEditUrl", "wss://user:pw@robot:8443/b");
+  const auto data = nlohmann::json::parse(dialog.widget_data());
+  EXPECT_FALSE(data["buttonConnect"].value("enabled", true));
+  EXPECT_NE(data["labelConnectionStatus"].dump().find("Credentials in the URL are not supported"), std::string::npos);
+  dialog.onClicked("buttonConnect");
+  EXPECT_TRUE(fakeSockets().empty());
+
+  dialog.onTextChanged("lineEditUrl", "wss://robot:8443/b?token=t");
+  ASSERT_TRUE(dialog.onClicked("buttonConnect"));
+  EXPECT_EQ(fakeSockets().back()->url, "wss://robot:8443/b?token=t");
+}
+
+TEST(PjBridgeConnectionTest, DialogStatusLineHidesTheUrlsSecrets) {
+  fakeSockets().clear();
+  PjBridgeDialog dialog(testOptions());
+  dialog.onTextChanged("lineEditUrl", "ws://robot:9090/b?token=t&ns=a");
+  ASSERT_TRUE(dialog.onClicked("buttonConnect"));
+  auto status = nlohmann::json::parse(dialog.widget_data())["labelConnectionStatus"].dump();
+  EXPECT_NE(status.find("Connecting to ws://robot:9090/b..."), std::string::npos) << status;
+  fakeSockets().back()->acceptConnection();
+  dialog.onTick();
+  status = nlohmann::json::parse(dialog.widget_data())["labelConnectionStatus"].dump();
+  EXPECT_NE(status.find("Connected to ws://robot:9090/b"), std::string::npos) << status;
+  EXPECT_EQ(status.find("token"), std::string::npos) << status;
+}
+
+TEST(PjBridgeConnectionTest, DialogStatusLineHidesTheSecretsOfATransportErrorNamingTheUrl) {
+  fakeSockets().clear();
+  PjBridgeDialog dialog(testOptions());
+  dialog.onTextChanged("lineEditUrl", "wss://robot/b?token=SECRET");
+  ASSERT_TRUE(dialog.onClicked("buttonConnect"));
+  // IXWebSocket's handshake errors quote the URL it dialed.
+  fakeSockets().back()->sink->push({EventType::kError, "got 401 status connecting to wss://robot/b?token=SECRET"});
+  EXPECT_TRUE(dialog.onTick());
+  const auto status = nlohmann::json::parse(dialog.widget_data())["labelConnectionStatus"].dump();
+  EXPECT_NE(status.find("got 401 status connecting to wss://robot/b"), std::string::npos) << status;
+  EXPECT_EQ(status.find("token="), std::string::npos) << status;
+}
+
+TEST(PjBridgeConnectionTest, DialogInvalidUrlDisablesConnectAndSaysWhy) {
+  fakeSockets().clear();
+  PjBridgeDialog dialog(testOptions());
+  dialog.onTextChanged("lineEditUrl", "http://robot:9090");
+  const auto data = nlohmann::json::parse(dialog.widget_data());
+  EXPECT_FALSE(data["buttonConnect"].value("enabled", true));
+  EXPECT_NE(data["labelConnectionStatus"].dump().find("ws:// or wss://"), std::string::npos) << data.dump();
+  dialog.onClicked("buttonConnect");
+  EXPECT_TRUE(fakeSockets().empty());
+  EXPECT_FALSE(nlohmann::json::parse(dialog.saveConfig()).contains("url"));  // a saved config always loads
+
+  dialog.onTextChanged("lineEditUrl", "robot");
+  EXPECT_TRUE(nlohmann::json::parse(dialog.widget_data())["buttonConnect"].value("enabled", false));
+}
+
+// A saved url with userinfo or a fragment still loads, with its selection, and dials the url without them.
+TEST(PjBridgeConnectionTest, AnEarlierConfigWithUserinfoOrAFragmentStillLoads) {
+  for (const auto& [saved, dialed] : std::vector<std::pair<std::string, std::string>>{
+           {"ws://user:pw@robot:9090", "ws://robot:9090"}, {"ws://robot:9090/b#top", "ws://robot:9090/b"}}) {
+    BridgeFixture fixture;
+    ASSERT_TRUE(fixture.source.loadConfig(
+        nlohmann::json{{"url", saved}, {"topics", nlohmann::json::array({{{"name", "/imu"}}})}}.dump()))
+        << saved;
+    EXPECT_EQ(nlohmann::json::parse(fixture.source.saveConfig())["topics"][0].value("name", std::string{}), "/imu");
+    ASSERT_TRUE(fixture.source.start());
+    EXPECT_EQ(fixture.onlySocket().url, dialed);
   }
-  writer.join();
-  for (int index = 0; index < kCount; ++index) {
-    EXPECT_EQ(received[static_cast<size_t>(index)], std::to_string(index));
+}
+
+// --- The remembered URL (pj.settings.v1) ---
+TEST(PjBridgeConnectionTest, DialogStartsFromTheRememberedUrlUnlessTheConfigNamesOne) {
+  PJ::sdk::InMemorySettingsBackend backend;
+  PJ::sdk::SettingsStoreHost store(backend);
+  backend.setString(PJ::WebSocket::kLastUrlSettingsKey, "ws://remembered:9000");
+
+  BridgeFixture fixture(true, testOptions(), store.view());
+  EXPECT_EQ(fixture.dialog().endpoint().str(), "ws://remembered:9000");
+  ASSERT_TRUE(fixture.source.loadConfig(R"({"topics":[]})"));  // no endpoint: the remembered URL stays
+  EXPECT_EQ(fixture.dialog().endpoint().str(), "ws://remembered:9000");
+  ASSERT_TRUE(fixture.source.loadConfig(R"({"url":"ws://configured:1"})"));
+  EXPECT_EQ(fixture.dialog().endpoint().str(), "ws://configured:1");
+
+  // A config read before the store is bound still wins.
+  PjBridgeSource other(testOptions());
+  ASSERT_TRUE(other.loadConfig(R"({"address":"legacy","port":2})"));
+  PJ::ServiceRegistryBuilder registry;
+  registry.registerService<PJ::sdk::SettingsStoreService>(store.view());
+  (void)other.bind(PJ::sdk::ServiceRegistry(registry.view()));
+  EXPECT_EQ(
+      static_cast<PjBridgeDialog*>(static_cast<PJ::DialogPluginBase*>(other.getDialog().ctx))->endpoint().str(),
+      "ws://legacy:2");
+}
+
+TEST(PjBridgeConnectionTest, DialogRemembersTheCleanedUrlOnceConnected) {
+  PJ::sdk::InMemorySettingsBackend backend;
+  PJ::sdk::SettingsStoreHost store(backend);
+  BridgeFixture fixture(true, testOptions(), store.view());
+  PjBridgeDialog& dialog = fixture.dialog();
+  dialog.onTextChanged("lineEditUrl", " robot/b?token=t&ns=a ");
+  EXPECT_FALSE(backend.getString(PJ::WebSocket::kLastUrlSettingsKey));  // not per keystroke
+  ASSERT_TRUE(dialog.onClicked("buttonConnect"));
+  dialog.onTick();
+  EXPECT_FALSE(backend.getString(PJ::WebSocket::kLastUrlSettingsKey));  // not before it connected
+
+  fixture.onlySocket().acceptConnection();
+  dialog.onTick();
+  EXPECT_EQ(backend.getString(PJ::WebSocket::kLastUrlSettingsKey), "ws://robot:9090/b");
+  // The config keeps the URL normalized, its query token included.
+  EXPECT_EQ(nlohmann::json::parse(dialog.saveConfig()).value("url", std::string{}), "ws://robot:9090/b?token=t&ns=a");
+}
+
+TEST(PjBridgeConnectionTest, DialogRemembersTheUrlItDialedNotTheEditedLine) {
+  PJ::sdk::InMemorySettingsBackend backend;
+  PJ::sdk::SettingsStoreHost store(backend);
+  BridgeFixture fixture(true, testOptions(), store.view());
+  PjBridgeDialog& dialog = fixture.dialog();
+  dialog.onTextChanged("lineEditUrl", "ws://dialed:9090");
+  ASSERT_TRUE(dialog.onClicked("buttonConnect"));
+  dialog.onTextChanged("lineEditUrl", "ws://edited:9090");
+  fixture.onlySocket().acceptConnection();
+  dialog.onTick();
+  EXPECT_EQ(backend.getString(PJ::WebSocket::kLastUrlSettingsKey), "ws://dialed:9090");
+}
+
+TEST(PjBridgeConnectionTest, DialogWithoutASettingsStoreConnectsWithoutRemembering) {
+  BridgeFixture fixture;
+  EXPECT_EQ(fixture.dialog().endpoint().str(), "ws://127.0.0.1:9090");
+  fixture.dialog().onTextChanged("lineEditUrl", "robot");
+  ASSERT_TRUE(fixture.dialog().onClicked("buttonConnect"));
+  fixture.onlySocket().acceptConnection();
+  EXPECT_TRUE(fixture.dialog().onTick());
+}
+
+// --- Topic selection: Select All / Deselect All and the locked transform rows ---
+std::string typedTopicsResponse(const std::vector<std::pair<std::string, std::string>>& topics) {
+  auto response = nlohmann::json::parse(getTopicsResponse({}));
+  for (const auto& [name, type] : topics) {
+    response["topics"].push_back({{"name", name}, {"type", type}, {"encoding", "ros2msg"}, {"definition", ""}});
   }
+  return response.dump();
 }
 
-TEST(BridgeEventQueueTest, OverflowDropsTheOldestDataFramesOnly) {
-  BridgeEventQueue queue(2000);  // two 900-byte frames plus overhead fit, three do not
-  queue.push({EventType::kBinary, std::string(900, 'a')});
-  queue.push({EventType::kText, "control"});
-  queue.push({EventType::kBinary, std::string(900, 'b')});
-  queue.push({EventType::kBinary, std::string(900, 'c')});
-  queue.push({EventType::kClosed, "bye"});
-  queue.push({EventType::kText, std::string(5000, 't')});  // control frames never count against the cap
-  const auto pending = queue.drain();
-  ASSERT_EQ(pending.size(), 5U);
-  EXPECT_EQ(pending[0].payload, "control");
-  EXPECT_EQ(pending[1].payload, std::string(900, 'b'));
-  EXPECT_EQ(pending[2].payload, std::string(900, 'c'));
-  EXPECT_EQ(pending[3].type, EventType::kClosed);
-  EXPECT_EQ(pending[4].payload.size(), 5000U);
-  EXPECT_EQ(queue.dropped().frames, 1U);
-  EXPECT_EQ(queue.dropped().bytes, 900U);
+constexpr const char* kTf = "tf2_msgs/msg/TFMessage";
+constexpr const char* kFloat = "std_msgs/msg/Float64";
 
-  // The budget frees up on drain; the count is cumulative.
-  queue.push({EventType::kBinary, std::string(900, 'd')});
-  EXPECT_EQ(queue.drain().size(), 1U);
-  EXPECT_EQ(queue.dropped().frames, 1U);
+/// Connects `dialog` and delivers one get_topics answer.
+void connectDialog(PjBridgeDialog& dialog, const std::string& topics_response) {
+  fakeSockets().clear();
+  dialog.onTextChanged("lineEditUrl", "ws://robot:9090");
+  ASSERT_TRUE(dialog.onClicked("buttonConnect"));
+  fakeSockets().back()->acceptConnection();
+  dialog.onTick();
+  fakeSockets().back()->deliverText(topics_response);
+  dialog.onTick();
 }
 
-TEST(BridgeEventQueueTest, OversizedFrameReplacesOlderDataButIsKept) {
-  BridgeEventQueue queue(100);
-  queue.push({EventType::kBinary, std::string(1000, 'x')});
-  queue.push({EventType::kBinary, std::string(1000, 'y')});
-  const auto pending = queue.drain();
-  ASSERT_EQ(pending.size(), 1U);
-  EXPECT_EQ(pending[0].payload, std::string(1000, 'y'));
-  EXPECT_EQ(queue.dropped().frames, 1U);
+std::set<std::string> savedTopics(const PjBridgeDialog& dialog) {
+  std::set<std::string> names;
+  const auto saved = nlohmann::json::parse(dialog.saveConfig());
+  for (const auto& t : saved["topics"]) {
+    names.insert(t.value("name", std::string{}));
+  }
+  return names;
 }
 
-TEST(BridgeEventQueueTest, CloseDropsPendingAndLateEvents) {
-  BridgeEventQueue queue;
-  queue.push({EventType::kOpen, {}});
-  queue.close();
-  queue.push({EventType::kText, "late"});
-  EXPECT_TRUE(queue.drain().empty());
+/// The names of the rows the table shows.
+std::set<std::string> shownRows(PjBridgeDialog& dialog) {
+  std::set<std::string> names;
+  const auto rows = table(dialog.widget_data(), "topicsList")["rows"];
+  for (const auto& row : rows) {
+    names.insert(row[0].get<std::string>());
+  }
+  return names;
+}
+
+TEST(PjBridgeConnectionTest, ColumnsAreTopicAndType) {
+  PjBridgeDialog dialog(testOptions());
+  EXPECT_EQ(table(dialog.widget_data(), "topicsList")["headers"], (nlohmann::json{"Topic", "Type"}));
+}
+
+TEST(PjBridgeConnectionTest, SelectAllActsOnTheFilteredRowsAndTheFilterNeverHidesASelection) {
+  PjBridgeDialog dialog(testOptions());
+  connectDialog(dialog, typedTopicsResponse({{"/imu", kFloat}, {"/odom", kFloat}, {"/odom_raw", kFloat}}));
+
+  dialog.onTextChanged("lineEditFilter", "odom");
+  ASSERT_TRUE(dialog.onClicked("btnSelectAll"));  // the rows the filter shows
+  EXPECT_EQ(savedTopics(dialog), (std::set<std::string>{"/odom", "/odom_raw"}));
+
+  // A selected topic stays shown under any filter, so Deselect All always acts on what is shown.
+  dialog.onTextChanged("lineEditFilter", "imu");
+  EXPECT_EQ(shownRows(dialog), (std::set<std::string>{"/imu", "/odom", "/odom_raw"}));
+  ASSERT_TRUE(dialog.onClicked("btnDeselectAll"));
+  EXPECT_TRUE(shownSelection(table(dialog.widget_data(), "topicsList")).empty());
+  EXPECT_TRUE(savedTopics(dialog).empty());
+  EXPECT_EQ(shownRows(dialog), (std::set<std::string>{"/imu"}));
+}
+
+TEST(PjBridgeConnectionTest, OkNeedsOnlyTheConnectionNotASelection) {
+  PjBridgeDialog dialog(testOptions());
+  connectDialog(dialog, typedTopicsResponse({{"/tf", kTf}}));
+  ASSERT_TRUE(dialog.onClicked("btnDeselectAll"));
+  EXPECT_TRUE(nlohmann::json::parse(dialog.widget_data())["buttonBox"].value("ok_enabled", false));
+}
+
+TEST(PjBridgeConnectionTest, TransformRowsAreLockedShownUnderAFilterAndNeverSaved) {
+  PjBridgeDialog dialog(testOptions());
+  connectDialog(
+      dialog, typedTopicsResponse({{"/tf", kTf}, {"/tf_static", kTf}, {"/imu", kFloat}, {"/fake_tf", kFloat}}));
+  const auto tbl = table(dialog.widget_data(), "topicsList");
+  EXPECT_EQ(tbl.value("disabled_rows", std::set<int>{}), (std::set<int>{rowOf(tbl, "/tf"), rowOf(tbl, "/tf_static")}));
+  EXPECT_EQ(shownSelection(tbl), (std::set<std::string>{"/tf", "/tf_static"}));
+  EXPECT_TRUE(savedTopics(dialog).empty());
+
+  ASSERT_TRUE(dialog.onClicked("btnSelectAll"));
+  EXPECT_EQ(savedTopics(dialog), (std::set<std::string>{"/imu", "/fake_tf"}));
+  dialog.onTextChanged("lineEditFilter", "nothing");
+  EXPECT_EQ(shownRows(dialog), (std::set<std::string>{"/tf", "/tf_static", "/imu", "/fake_tf"}));
+}
+
+TEST(PjBridgeConnectionTest, ASavedSelectionOmittingTransformsStillShowsThem) {
+  PjBridgeDialog dialog(testOptions());
+  ASSERT_TRUE(dialog.loadConfig(R"({"url":"ws://robot:9090","topics":[{"name":"/imu"}]})"));
+  connectDialog(dialog, typedTopicsResponse({{"/tf", kTf}, {"/imu", kFloat}}));
+  EXPECT_EQ(shownSelection(table(dialog.widget_data(), "topicsList")), (std::set<std::string>{"/tf", "/imu"}));
+  EXPECT_EQ(savedTopics(dialog), (std::set<std::string>{"/imu"}));
+}
+
+// A saved selection may list /tf: it loads as an ordinary selected topic.
+TEST(PjBridgeConnectionTest, AnEarlierConfigListingTfLoadsAsAnOrdinarySelection) {
+  BridgeFixture fixture;
+  ASSERT_TRUE(fixture.source.loadConfig(
+      R"({"url":"ws://robot:9871","topics":[{"name":"/imu"},{"name":"/tf","schema_name":"tf2_msgs/msg/TFMessage"}]})"));
+  EXPECT_EQ(savedTopics(fixture.dialog()), (std::set<std::string>{"/imu", "/tf"}));
+  ASSERT_TRUE(fixture.source.start());
+  FakeSocket& socket = fixture.onlySocket();
+  socket.acceptConnection();
+  socket.deliverText(typedTopicsResponse({{"/imu", kFloat}, {"/odom", kFloat}, {"/tf", kTf}}));
+  ASSERT_TRUE(fixture.source.poll());
+  ASSERT_FALSE(fixture.host.advertisements.empty());
+  EXPECT_EQ(fixture.host.advertisements.back(), (std::vector<std::string>{"/imu", "/tf"}));
+}
+
+TEST(PjBridgeConnectionTest, ATfNameOfAnotherTypeIsNotLocked) {
+  PjBridgeDialog dialog(testOptions());
+  connectDialog(dialog, typedTopicsResponse({{"/tf", "std_msgs/msg/String"}, {"tf", kFloat}}));
+  const auto tbl = table(dialog.widget_data(), "topicsList");
+  EXPECT_TRUE(tbl.value("disabled_rows", std::set<int>{}).empty());
+  EXPECT_TRUE(shownSelection(tbl).empty());
+}
+
+// PlotJuggler subscribes the transforms itself: the source advertises them whatever the saved
+// selection and subscribes only what the host asks for.
+TEST(PjBridgeConnectionTest, TransformsAreAdvertisedWhateverTheSelectionAndSubscribedOnDemand) {
+  BridgeFixture fixture;
+  ASSERT_TRUE(fixture.source.loadConfig(R"({"url":"ws://robot:9871","topics":[{"name":"/imu"}]})"));
+  ASSERT_TRUE(fixture.source.start());
+  FakeSocket& socket = fixture.onlySocket();
+  socket.acceptConnection();
+  socket.deliverText(typedTopicsResponse({{"/imu", kFloat}, {"/odom", kFloat}, {"/tf", kTf}}));
+  ASSERT_TRUE(fixture.source.poll());
+  ASSERT_FALSE(fixture.host.advertisements.empty());
+  EXPECT_EQ(fixture.host.advertisements.back(), (std::vector<std::string>{"/imu", "/tf"}));
+  EXPECT_EQ(commands(socket), (std::vector<std::string>{"subscribe_topic_updates", "get_topics"}));
+
+  fixture.setActiveTopics({"/tf"});
+  ASSERT_TRUE(fixture.source.poll());
+  const auto subscribe = lastSent(socket);
+  EXPECT_EQ(subscribe.value("command", std::string{}), "subscribe");
+  EXPECT_EQ(subscribe.at("topics"), nlohmann::json::array({"/tf"}));
 }
 
 }  // namespace

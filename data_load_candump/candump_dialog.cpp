@@ -8,6 +8,7 @@
 #include <pj_base/time_format.hpp>
 #include <pj_can_dbc/dictionary_paths.hpp>
 #include <pj_plugins/sdk/widget_data.hpp>
+#include <pj_utf8_path/utf8_path.hpp>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -23,9 +24,34 @@ namespace candump_detail {
 
 namespace {
 
-/// Renders `value` with "," thousands separators (e.g. 16000 -> "16,000").
-/// No locale dependence, matching this file's existing no-double/no-locale
-/// number formatting.
+/// File name (no folder) of the capture the forced time mode was chosen for.
+constexpr char kTimeModeFileKey[] = "time_mode_file";
+
+/// Per-interface protocol: {"can0": "j1939"}; an interface without an entry is raw CAN.
+constexpr char kProtocolsKey[] = "iface_protocols";
+
+/// comboProtocol items, in pj_can_dbc::CanProtocol order, and their config names.
+struct ProtocolName {
+  pj_can_dbc::CanProtocol protocol;
+  const char* label;
+  const char* config;
+};
+constexpr ProtocolName kProtocols[] = {
+    {pj_can_dbc::CanProtocol::kRaw, "Raw CAN", "raw"},
+    {pj_can_dbc::CanProtocol::kJ1939, "J1939", "j1939"},
+    {pj_can_dbc::CanProtocol::kNmea2000, "NMEA 2000", "nmea2000"},
+};
+
+const ProtocolName& protocolName(pj_can_dbc::CanProtocol protocol) {
+  for (const auto& name : kProtocols) {
+    if (name.protocol == protocol) {
+      return name;
+    }
+  }
+  return kProtocols[0];
+}
+
+/// "," thousands separators (16000 -> "16,000"); no locale dependence.
 std::string formatThousands(std::uint64_t value) {
   const std::string digits = std::to_string(value);
   std::string out;
@@ -40,8 +66,7 @@ std::string formatThousands(std::uint64_t value) {
   return out;
 }
 
-/// Renders a non-negative nanosecond duration as "<seconds>.<decisecond> s"
-/// (e.g. "40.0 s"), using integer arithmetic only.
+/// A non-negative nanosecond duration as "<seconds>.<decisecond> s" (e.g. "40.0 s"), in integer arithmetic.
 std::string formatSecondsOneDecimal(std::int64_t duration_ns) {
   const std::uint64_t mag = duration_ns > 0 ? static_cast<std::uint64_t>(duration_ns) : 0;
   const std::uint64_t whole = mag / 1'000'000'000ull;
@@ -49,10 +74,7 @@ std::string formatSecondsOneDecimal(std::int64_t duration_ns) {
   return formatThousands(whole) + "." + std::to_string(tenths) + " s";
 }
 
-/// UTC calendar date-time "YYYY-MM-DD HH:MM:SS" (PJ::formatIso8601Utc with
-/// its "T" separator swapped for a space) -- the SDK's own no-locale
-/// date-time formatter, so this stays consistent with how the rest of the
-/// host displays absolute timestamps.
+/// UTC "YYYY-MM-DD HH:MM:SS": PJ::formatIso8601Utc (no locale, like the rest of the host) with a space for "T".
 std::string formatDateTime(std::int64_t ts_ns) {
   std::string iso = PJ::formatIso8601Utc(ts_ns);
   if (iso.size() > 10) {
@@ -61,19 +83,15 @@ std::string formatDateTime(std::int64_t ts_ns) {
   return iso;
 }
 
-/// Basename of a filesystem path (text after the last '/' or '\', or the
-/// whole string if neither is present).
+/// Text after the last '/' or '\', or the whole string if neither is present.
 std::string basenameOf(const std::string& path) {
   const std::size_t pos = path.find_last_of("/\\");
   return pos == std::string::npos ? path : path.substr(pos + 1);
 }
 
-/// Runs one of RecognizedCounters' `append*(std::string&) const` helpers --
-/// shared with CandumpSource's own one-line summary, where each writes
-/// "; <text>" as a continuation -- and, if it produced anything, appends its
-/// text as its OWN line instead (stripping the "; " continuation marker).
-/// Keeps the wording identical to CandumpSource's summary while giving the
-/// dialog's multi-line preview one warning per line.
+/// Runs one of RecognizedCounters' `append*` helpers, which write "; <text>" as a continuation of
+/// CandumpSource's one-line summary, and appends the text as its own line with the "; " stripped: same wording,
+/// one warning per line in the preview.
 void appendCounterLine(
     std::vector<std::string>& lines, void (RecognizedCounters::*appender)(std::string&) const,
     const RecognizedCounters& counters) {
@@ -84,13 +102,11 @@ void appendCounterLine(
   }
 }
 
-/// Reads the last `tail_bytes` of `path` and returns the raw timestamp of
-/// the LAST line (scanning backwards) that carries a numeric timestamp.
-/// Deliberately independent of the forward prescan below: a 200k-line
-/// prescan cap can stop long before the end of a multi-million-line file,
-/// so the displayed "end of capture" time comes from here instead.
+/// Raw timestamp of the last line carrying a numeric one, found by scanning the last `tail_bytes` of `path`
+/// backwards. Independent of the forward prescan, whose 200k-line cap can stop long before the end of a large
+/// file.
 std::optional<std::int64_t> readTailLastTimestampNs(const std::string& path, std::uint64_t tail_bytes) {
-  std::ifstream file(path, std::ios::binary);
+  std::ifstream file(PJ::utf8_path::pathFromUtf8(path), std::ios::binary);
   if (!file.is_open()) {
     return std::nullopt;
   }
@@ -160,6 +176,11 @@ std::string CandumpDialog::ui_content() const {
   return kCandumpDialogUi;
 }
 
+pj_can_dbc::CanProtocol CandumpDialog::protocolOf(const std::string& iface) const {
+  const auto it = iface_protocols_.find(iface);
+  return it == iface_protocols_.end() ? pj_can_dbc::CanProtocol::kRaw : it->second;
+}
+
 std::string CandumpDialog::currentInterface() const {
   if (selected_interface_index_ >= 0 && selected_interface_index_ < static_cast<int>(interface_names_.size())) {
     return interface_names_[static_cast<std::size_t>(selected_interface_index_)];
@@ -175,9 +196,7 @@ std::string CandumpDialog::widget_data() {
 
   PJ::WidgetData wd;
   wd.setText("labelSummary", summary_);
-  wd.setTableHeaders("tableInterfaces", {"Interface", "Frames", "Messages", "Dictionary"});
-  // The Dictionary column follows the live assignment (the picker edits it
-  // after the scan), so it is filled here rather than in scanFile().
+  wd.setTableHeaders("tableInterfaces", {"Interface", "Frames", "Messages", "Dictionary", "Protocol"});
   constexpr std::size_t kDictionaryColumn = 3;
   auto rows = interface_rows_;
   std::vector<std::string> dict_paths(rows.size());
@@ -186,6 +205,7 @@ std::string CandumpDialog::widget_data() {
       dict_paths[row] = it->second.front();
     }
     rows[row][kDictionaryColumn] = dict_paths[row].empty() ? "none" : basenameOf(dict_paths[row]);
+    rows[row][kDictionaryColumn + 1] = protocolName(protocolOf(interface_names_[row])).label;
   }
   wd.setTableRows("tableInterfaces", rows);
   for (std::size_t row = 0; row < dict_paths.size(); ++row) {
@@ -202,6 +222,13 @@ std::string CandumpDialog::widget_data() {
   const std::string iface = currentInterface();
   wd.setEnabled("buttonDictionary", !iface.empty());
   wd.setEnabled("buttonClearDictionary", !iface.empty());
+  std::vector<std::string> protocol_labels;
+  for (const auto& name : kProtocols) {
+    protocol_labels.emplace_back(name.label);
+  }
+  wd.setItems("comboProtocol", protocol_labels);
+  wd.setCurrentIndex("comboProtocol", static_cast<int>(protocolOf(iface)));
+  wd.setEnabled("comboProtocol", !iface.empty());
 
   wd.setChecked("checkRawUnassigned", raw_unassigned_);
 
@@ -226,8 +253,18 @@ std::string CandumpDialog::saveConfig() const {
   if (const auto base = pj_can_dbc::auxBaseDirToSave(filepath_, !mapping.empty())) {
     cfg[pj_can_dbc::kAuxBaseDirKey] = *base;
   }
+  if (!iface_protocols_.empty()) {
+    nlohmann::json protocols = nlohmann::json::object();
+    for (const auto& [iface, protocol] : iface_protocols_) {
+      protocols[iface] = protocolName(protocol).config;
+    }
+    cfg[kProtocolsKey] = protocols;
+  }
   cfg["raw_unassigned"] = raw_unassigned_;
   cfg["time_mode"] = time_mode_override_;
+  if (time_mode_override_ != 0) {
+    cfg[kTimeModeFileKey] = basenameOf(filepath_);
+  }
   return cfg.dump();
 }
 
@@ -260,6 +297,14 @@ bool CandumpDialog::applyConfigJson(std::string_view config_json, bool scan_now)
   if (time_mode_override_ < 0 || time_mode_override_ > 3) {
     time_mode_override_ = 0;
   }
+  // A forced mode belongs to the capture it was chosen for: the host pre-fills the next file's dialog with this
+  // config (filepath rewritten), and that file needs its own auto-detection. Captures are told apart by file name,
+  // not path, since a layout replay may find the capture in another folder (a moved layout, or a browser upload
+  // under a fresh backing path with no __pj_saved_filepath). A config without the key keeps its mode.
+  if (const auto chosen_for = cfg.value(kTimeModeFileKey, std::string{});
+      !chosen_for.empty() && basenameOf(chosen_for) != basenameOf(filepath_)) {
+    time_mode_override_ = 0;
+  }
   iface_dicts_.clear();
   if (cfg.contains("iface_dicts") && cfg["iface_dicts"].is_object()) {
     for (const auto& [key, value] : cfg["iface_dicts"].items()) {
@@ -273,6 +318,19 @@ bool CandumpDialog::applyConfigJson(std::string_view config_json, bool scan_now)
         }
       }
       paths = pj_can_dbc::resolveAuxPaths(paths, context);
+    }
+  }
+  iface_protocols_.clear();
+  if (cfg.contains(kProtocolsKey) && cfg[kProtocolsKey].is_object()) {
+    for (const auto& [key, value] : cfg[kProtocolsKey].items()) {
+      if (!isValidInterfaceKey(key) || !value.is_string()) {
+        continue;  // hand-edited config: skip the bad entry, keep the rest
+      }
+      for (const auto& name : kProtocols) {
+        if (value.get<std::string>() == name.config && name.protocol != pj_can_dbc::CanProtocol::kRaw) {
+          iface_protocols_[key] = name.protocol;
+        }
+      }
     }
   }
   if (!filepath_.empty()) {
@@ -338,6 +396,19 @@ bool CandumpDialog::onIndexChanged(std::string_view widget_name, int index) {
     time_mode_override_ = index;
     return true;
   }
+  if (widget_name == "comboProtocol") {
+    const std::string iface = currentInterface();
+    if (iface.empty() || index < 0 || index >= static_cast<int>(std::size(kProtocols))) {
+      return false;
+    }
+    const auto protocol = kProtocols[static_cast<std::size_t>(index)].protocol;
+    if (protocol == pj_can_dbc::CanProtocol::kRaw) {
+      iface_protocols_.erase(iface);
+    } else {
+      iface_protocols_[iface] = protocol;
+    }
+    return true;
+  }
   return false;
 }
 
@@ -351,15 +422,14 @@ void CandumpDialog::scanFile() {
     return;
   }
 
-  std::ifstream file(filepath_);
+  std::ifstream file(PJ::utf8_path::pathFromUtf8(filepath_));
   if (!file.is_open()) {
     summary_ = "Failed to open file.";
     return;
   }
 
-  // The one bounded-scan pass: interface/grammar/malformed counts and the
-  // TimeMode decision, shared verbatim with CandumpSource::importData()'s
-  // own (smaller) use of the same function.
+  // Bounded prescan: interface/grammar/malformed counts and the TimeMode decision, shared with
+  // CandumpSource::importData().
   const PrescanResult scan = prescanCandump(file, kScanCap);
 
   std::uint64_t total_frames = 0;
@@ -368,10 +438,10 @@ void CandumpDialog::scanFile() {
   for (const auto& iface : scan.interfaces) {
     total_frames += iface.frames;
     interface_names_.push_back(iface.interface);
-    // Dictionary column (index 3) is filled per render in widget_data().
+    // The Dictionary and Protocol columns (3, 4) follow live edits, so widget_data() fills them per render.
     interface_rows_.push_back(
         {iface.interface, formatThousands(iface.frames) + (scan.truncated ? "+" : ""),
-         formatThousands(iface.distinct_ids), std::string{}});
+         formatThousands(iface.distinct_ids), std::string{}, std::string{}});
   }
 
   if (scan.lines_scanned == 0) {

@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <functional>
 #include <iomanip>
 #include <limits>
+#include <optional>
 #include <queue>
 #include <set>
 #include <sstream>
@@ -75,9 +77,8 @@ DelimiterDetection DetectDelimiterEx(const std::string& first_line) {
     }
   }
 
-  // Ambiguous when >=2 hard delimiters are present. Space is deliberately
-  // excluded: it is only the delimiter when no hard delimiter appears, so a
-  // header like "time, value" (comma + trailing spaces) stays unambiguous.
+  // Space is deliberately not a hard delimiter: it is only the delimiter when none appears, so "time, value" stays
+  // unambiguous.
   const int hard_present = (comma_count >= 1 ? 1 : 0) + (semicolon_count >= 1 ? 1 : 0) + (tab_count >= 1 ? 1 : 0);
   const char delim = best != nullptr ? best->delim : ',';
   return {delim, hard_present >= 2};
@@ -89,11 +90,7 @@ char DetectDelimiter(const std::string& first_line) {
 
 void SplitLine(const std::string& line, char separator, std::vector<std::string>& parts) {
   parts.clear();
-  // Accumulate each field character by character so a doubled quote ("") inside
-  // a quoted field collapses to a single literal quote (RFC 4180). The previous
-  // scalar quote_start/quote_end were reset on every quote toggle, so an escaped
-  // "" emitted only the last quoted segment — or an empty string for a field
-  // that ends on the escape.
+  // A doubled quote ("") inside a quoted field collapses to one literal quote (RFC 4180).
   std::string field;
   bool inside_quotes = false;
 
@@ -324,19 +321,19 @@ CsvParseResult ParseCsvData(std::istream& input, const CsvParseConfig& config, s
     } else if (config.time_column_index >= 0 && config.time_column_index < static_cast<int>(num_columns)) {
       const std::string& t_str = Trim(parts[static_cast<size_t>(config.time_column_index)]);
 
+      std::optional<double> ts;
       if (!config.custom_time_format.empty()) {
-        if (auto ts = FormatParseTimestamp(t_str, config.custom_time_format)) {
-          timestamp_valid = true;
-          timestamp = *ts;
-        }
+        ts = FormatParseTimestamp(t_str, config.custom_time_format);
       } else {
         const auto& time_type = column_types[static_cast<size_t>(config.time_column_index)];
         if (time_type.type != ColumnType::STRING) {
-          if (auto ts = ParseWithType(t_str, time_type)) {
-            timestamp_valid = true;
-            timestamp = *ts;
-          }
+          ts = ParseWithType(t_str, time_type);
         }
+      }
+      // A "nan" / "inf" cell parses as a number but is no time: it would become a garbage nanosecond timestamp.
+      if (ts && std::isfinite(*ts)) {
+        timestamp_valid = true;
+        timestamp = *ts;
       }
 
       if (!timestamp_valid) {
@@ -376,12 +373,9 @@ CsvParseResult ParseCsvData(std::istream& input, const CsvParseConfig& config, s
       }
 
       if (col_type.type != ColumnType::STRING) {
-        // Epoch auto-detection/scaling is meaningful only for the column chosen
-        // as the time axis (parsed separately above). A DATA column of large
-        // integers that merely falls in an epoch range — a byte counter, an id,
-        // a fixed-point sensor value — must keep its raw value, not be silently
-        // divided by 1e3/1e6/1e9. So parse epoch-typed data columns as plain
-        // numbers here.
+        // Epoch scaling applies only to the time-axis column (parsed above). A data column of large integers that
+        // merely falls in an epoch range (byte counter, id, fixed-point value) must keep its raw value, not be
+        // divided by 1e3/1e6/1e9, so epoch-typed data columns parse as plain numbers.
         ColumnTypeInfo value_type = col_type;
         if (value_type.type == ColumnType::EPOCH_SECONDS || value_type.type == ColumnType::EPOCH_MILLIS ||
             value_type.type == ColumnType::EPOCH_MICROS || value_type.type == ColumnType::EPOCH_NANOS) {
@@ -457,8 +451,9 @@ bool ForEachRecord(
     return toNanoseconds(cursor.text ? data.string_points[cursor.next].first : data.numeric_points[cursor.next].first);
   };
 
-  // Min-heap on (timestamp, rank): equal timestamps pop in rank order, and a column's next cell at the same timestamp
-  // re-enters ahead of every later rank, which keeps its row order.
+  // Min-heap on (timestamp, rank): equal timestamps pop in rank order. A column advanced by a record re-enters the heap
+  // only after the record is emitted, so a record holds a column at most once (the datastore refuses a field named
+  // twice) and rows sharing a timestamp become consecutive records in row order.
   using Head = std::pair<int64_t, size_t>;
   std::priority_queue<Head, std::vector<Head>, std::greater<>> heads;
   for (size_t rank = 0; rank < cursors.size(); ++rank) {
@@ -468,9 +463,11 @@ bool ForEachRecord(
   }
 
   std::vector<RecordCell> cells;
+  std::vector<size_t> advanced;
   while (!heads.empty()) {
     const int64_t timestamp = heads.top().first;
     cells.clear();
+    advanced.clear();
     while (!heads.empty() && heads.top().first == timestamp) {
       const size_t rank = heads.top().second;
       heads.pop();
@@ -482,11 +479,14 @@ bool ForEachRecord(
         cells.push_back({.column = cursor.column, .number = &data.numeric_points[cursor.next].second});
       }
       if (++cursor.next < cursor.size) {
-        heads.emplace(timestampAt(cursor), rank);
+        advanced.push_back(rank);
       }
     }
     if (!emit(timestamp, cells)) {
       return false;
+    }
+    for (size_t rank : advanced) {
+      heads.emplace(timestampAt(cursors[rank]), rank);
     }
   }
   return true;

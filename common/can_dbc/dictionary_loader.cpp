@@ -1,4 +1,3 @@
-#include <filesystem>
 #include <pj_base/sdk/text_utils.hpp>
 #include <pj_can_dbc/csv_dictionary.hpp>
 #include <pj_can_dbc/dictionary_loader.hpp>
@@ -7,7 +6,9 @@
 namespace pj_can_dbc {
 
 PJ::Status loadDictionary(CanDecoder& decoder, const std::string& path, std::string& warnings) {
-  if (PJ::sdk::lowerAscii(std::filesystem::path(path).extension().string()) != ".csv") {
+  // On the UTF-8 string: a std::filesystem::path built from it would use the ANSI code page on Windows.
+  const bool is_csv = path.size() >= 4 && PJ::sdk::lowerAscii(path.substr(path.size() - 4)) == ".csv";
+  if (!is_csv) {
     return decoder.loadDbcFile(path);
   }
   auto csv_text = readAuxFile(path, "dictionary");

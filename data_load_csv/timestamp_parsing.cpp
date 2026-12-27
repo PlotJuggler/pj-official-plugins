@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <pj_base/number_parse.hpp>
 #include <sstream>
@@ -24,9 +25,8 @@ std::optional<double> toDouble(const std::string& str) {
     return std::nullopt;
   }
 
-  // Handle European comma decimal separator by replacing with dot.
-  // Only replace if there's exactly one comma and no dots (to avoid
-  // misinterpreting thousand separators).
+  // European comma decimal separator: replaced only when there is exactly one comma and no dots, so thousand
+  // separators are not misread.
   std::string normalized = str;
   auto comma_count = std::count(normalized.begin(), normalized.end(), ',');
   auto dot_count = std::count(normalized.begin(), normalized.end(), '.');
@@ -34,9 +34,8 @@ std::optional<double> toDouble(const std::string& str) {
     std::replace(normalized.begin(), normalized.end(), ',', '.');
   }
 
-  // PJ::parseNumber is a strict whole-string parse and, unlike std::strtod,
-  // ignores LC_NUMERIC — "1.5" parses as 1.5 even when the host application
-  // runs under a comma-decimal locale (fr_FR, es_ES, ...). See issue #238.
+  // Unlike std::strtod, PJ::parseNumber ignores LC_NUMERIC, so "1.5" parses even when the host runs under a
+  // comma-decimal locale (fr_FR, es_ES, ...).
   return PJ::parseNumber<double>(normalized);
 }
 
@@ -49,14 +48,8 @@ static constexpr size_t NUM_UNAMBIGUOUS_FORMATS = sizeof(UNAMBIGUOUS_FORMATS) / 
 static constexpr int64_t EPOCH_FIRST = 1400000000;
 static constexpr int64_t EPOCH_LAST = 2000000000;
 
-static std::pair<std::string, std::chrono::nanoseconds> ExtractFractionalSeconds(const std::string& input) {
-  size_t dot_pos = input.rfind('.');
-  size_t colon_pos = input.rfind(':');
-
-  if (dot_pos == std::string::npos || colon_pos == std::string::npos || dot_pos <= colon_pos) {
-    return {input, std::chrono::nanoseconds{0}};
-  }
-
+// Cuts the digits after input[dot_pos] (and the dot) out of `input`; they are the fraction of a second.
+static std::pair<std::string, std::chrono::nanoseconds> SplitFractionAt(const std::string& input, size_t dot_pos) {
   size_t frac_start = dot_pos + 1;
   size_t frac_end = frac_start;
 
@@ -83,6 +76,26 @@ static std::pair<std::string, std::chrono::nanoseconds> ExtractFractionalSeconds
 
   std::string base_str = input.substr(0, dot_pos) + input.substr(frac_end);
   return {base_str, fractional_ns};
+}
+
+// Position of the n-th (0-based) '.' of `input`, or npos.
+static size_t FindNthDot(const std::string& input, size_t n) {
+  size_t pos = input.find('.');
+  for (; n > 0 && pos != std::string::npos; --n) {
+    pos = input.find('.', pos + 1);
+  }
+  return pos;
+}
+
+// Guesses where the fraction is: the last '.', when a ':' precedes it (so a date's dots are not taken for it).
+static std::pair<std::string, std::chrono::nanoseconds> ExtractFractionalSeconds(const std::string& input) {
+  size_t dot_pos = input.rfind('.');
+  size_t colon_pos = input.rfind(':');
+
+  if (dot_pos == std::string::npos || colon_pos == std::string::npos || dot_pos <= colon_pos) {
+    return {input, std::chrono::nanoseconds{0}};
+  }
+  return SplitFractionAt(input, dot_pos);
 }
 
 static std::optional<double> TryParseFormat(
@@ -273,7 +286,7 @@ std::optional<double> FormatParseTimestamp(const std::string& str, const std::st
   std::chrono::nanoseconds fractional_ns{0};
   std::string adjusted_input = trimmed;
 
-  size_t zzz_pos = format.find(".zzz");
+  size_t zzz_pos = format.find(".z");
   if (zzz_pos != std::string::npos) {
     size_t z_count = 0;
     size_t z_start = zzz_pos + 1;
@@ -281,9 +294,12 @@ std::optional<double> FormatParseTimestamp(const std::string& str, const std::st
       z_count++;
     }
 
-    size_t input_dot_pos = adjusted_input.find('.', zzz_pos > 0 ? zzz_pos - 5 : 0);
+    // The dots before ".z" in the format are the input's leading dots (date separators), whatever separates the time
+    // fields; the fraction follows the next one.
+    const auto dots_before = std::count(format.begin(), format.begin() + static_cast<std::ptrdiff_t>(zzz_pos), '.');
+    size_t input_dot_pos = FindNthDot(adjusted_input, static_cast<size_t>(dots_before));
     if (input_dot_pos != std::string::npos) {
-      auto [base, frac] = ExtractFractionalSeconds(adjusted_input);
+      auto [base, frac] = SplitFractionAt(adjusted_input, input_dot_pos);
       fractional_ns = frac;
       adjusted_input = base;
       adjusted_format = format.substr(0, zzz_pos) + format.substr(z_start + z_count);
@@ -338,6 +354,13 @@ ColumnTypeInfo DetectColumnType(const std::string& str) {
       return info;
     } catch (...) {}
 
+    info.type = ColumnType::NUMBER;
+    return info;
+  }
+
+  // CheckNumeric only knows digits, but toDouble (what ParseWithType calls for NUMBER) also reads "nan", "inf" and
+  // "Infinity". A column whose first cell is one of them must not be typed STRING, which would drop its numbers.
+  if (const auto value = toDouble(trimmed); value && !std::isfinite(*value)) {
     info.type = ColumnType::NUMBER;
     return info;
   }

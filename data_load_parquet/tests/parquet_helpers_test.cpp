@@ -1,20 +1,3 @@
-/**
- * @file parquet_helpers_test.cpp
- * @brief Unit tests for Parquet/Arrow type handling helpers.
- *
- * These tests verify the helper functions used to read Parquet files:
- *   - basenameWithoutExt: extract filename from paths (Unix and Windows)
- *   - isSupportedArrowType: check if Arrow type can be plotted
- *   - arrowTypeToPrimitive: map Arrow types to PJ primitive types
- *   - findTimestampColumn: heuristic to detect timestamp columns by name/type
- *   - getArrowValueRef: extract native values from Arrow arrays
- *   - getTimestampNanos: convert various timestamp formats to nanoseconds
- *
- * All tests create Arrow arrays in memory using builders, so no disk I/O
- * or external files are needed. Path strings in basenameWithoutExt tests
- * are just input literals, not actual filesystem access.
- */
-
 #include "../parquet_helpers.hpp"
 
 #include <arrow/api.h>
@@ -25,8 +8,6 @@ namespace {
 
 using namespace PJ::ParquetHelpers;
 using namespace pj::arrow_helpers;
-
-// --- basenameWithoutExt ---
 
 TEST(ParquetHelpersTest, BasenameWithoutExtUnix) {
   EXPECT_EQ(basenameWithoutExt("/home/user/data/file.parquet"), "file");
@@ -55,8 +36,6 @@ TEST(ParquetHelpersTest, BasenameWithoutExtEmptyString) {
 TEST(ParquetHelpersTest, BasenameWithoutExtHiddenFile) {
   EXPECT_EQ(basenameWithoutExt("/path/.hidden"), ".hidden");
 }
-
-// --- isSupportedArrowType ---
 
 TEST(ParquetHelpersTest, IsSupportedArrowTypeBool) {
   EXPECT_TRUE(isSupportedArrowType(arrow::Type::BOOL));
@@ -94,8 +73,6 @@ TEST(ParquetHelpersTest, IsSupportedArrowTypeUnsupported) {
   EXPECT_FALSE(isSupportedArrowType(arrow::Type::MAP));
 }
 
-// --- arrowTypeToPrimitive ---
-
 TEST(ParquetHelpersTest, ArrowTypeToPrimitiveBool) {
   EXPECT_EQ(arrowTypeToPrimitive(arrow::Type::BOOL), PJ::PrimitiveType::kBool);
 }
@@ -126,11 +103,8 @@ TEST(ParquetHelpersTest, ArrowTypeToPrimitiveStrings) {
 }
 
 TEST(ParquetHelpersTest, ArrowTypeToPrimitiveDefault) {
-  // Unsupported types default to kFloat64
   EXPECT_EQ(arrowTypeToPrimitive(arrow::Type::BINARY), PJ::PrimitiveType::kFloat64);
 }
-
-// --- findTimestampColumn ---
 
 TEST(ParquetHelpersTest, FindTimestampColumnByType) {
   auto schema = arrow::schema({
@@ -160,7 +134,6 @@ TEST(ParquetHelpersTest, FindTimestampColumnByNameCaseInsensitive) {
 }
 
 TEST(ParquetHelpersTest, FindTimestampColumnVariousNames) {
-  // Test various timestamp name patterns
   std::vector<std::string> names = {"time", "t", "ts", "time_stamp", "datetime", "date_time", "_timestamp", "_time"};
   for (const auto& name : names) {
     auto schema = arrow::schema({
@@ -172,12 +145,11 @@ TEST(ParquetHelpersTest, FindTimestampColumnVariousNames) {
 }
 
 TEST(ParquetHelpersTest, FindTimestampColumnPrefersType) {
-  // Type should be preferred over name
   auto schema = arrow::schema({
       arrow::field("timestamp", arrow::int64()),                       // Name match
       arrow::field("value", arrow::timestamp(arrow::TimeUnit::NANO)),  // Type match
   });
-  EXPECT_EQ(findTimestampColumn(schema), 1);  // Should pick column 1 (type match)
+  EXPECT_EQ(findTimestampColumn(schema), 1);
 }
 
 TEST(ParquetHelpersTest, FindTimestampColumnNotFound) {
@@ -187,8 +159,6 @@ TEST(ParquetHelpersTest, FindTimestampColumnNotFound) {
   });
   EXPECT_EQ(findTimestampColumn(schema), -1);
 }
-
-// --- getTimestampNanos ---
 
 TEST(ParquetHelpersTest, GetTimestampNanosFromNano) {
   arrow::TimestampBuilder builder(arrow::timestamp(arrow::TimeUnit::NANO), arrow::default_memory_pool());
@@ -253,7 +223,61 @@ TEST(ParquetHelpersTest, GetTimestampNanosNull) {
   EXPECT_EQ(getTimestampNanos(array, 0, arrow::Type::INT64), 0);
 }
 
-// --- getArrowValueRef ---
+// MATLAB writes a timetable's time column as Parquet TIME(MICROS), which Arrow reads as time64[us].
+TEST(ParquetHelpersTest, GetTimestampNanosFromTime64Micro) {
+  arrow::Time64Builder builder(arrow::time64(arrow::TimeUnit::MICRO), arrow::default_memory_pool());
+  ASSERT_TRUE(builder.Append(100'000).ok());  // 00:00:00.1
+  std::shared_ptr<arrow::Array> array;
+  ASSERT_TRUE(builder.Finish(&array).ok());
+
+  EXPECT_EQ(getTimestampNanos(array, 0, arrow::Type::TIME64), 100'000'000LL);
+}
+
+TEST(ParquetHelpersTest, GetTimestampNanosFromTime32Milli) {
+  arrow::Time32Builder builder(arrow::time32(arrow::TimeUnit::MILLI), arrow::default_memory_pool());
+  ASSERT_TRUE(builder.Append(1'500).ok());
+  std::shared_ptr<arrow::Array> array;
+  ASSERT_TRUE(builder.Finish(&array).ok());
+
+  EXPECT_EQ(getTimestampNanos(array, 0, arrow::Type::TIME32), 1'500'000'000LL);
+}
+
+// A value whose nanosecond count does not fit in int64 reads as 0, like a null cell.
+TEST(ParquetHelpersTest, GetTimestampNanosOverflowIsZero) {
+  arrow::DurationBuilder builder(arrow::duration(arrow::TimeUnit::SECOND), arrow::default_memory_pool());
+  ASSERT_TRUE(builder.Append(10'000'000'000LL).ok());  // ~317 years, past int64 nanoseconds
+  std::shared_ptr<arrow::Array> array;
+  ASSERT_TRUE(builder.Finish(&array).ok());
+
+  EXPECT_EQ(getTimestampNanos(array, 0, arrow::Type::DURATION), 0);
+}
+
+TEST(ParquetHelpersTest, GetTimestampNanosFromDuration) {
+  arrow::DurationBuilder builder(arrow::duration(arrow::TimeUnit::MILLI), arrow::default_memory_pool());
+  ASSERT_TRUE(builder.Append(250).ok());
+  std::shared_ptr<arrow::Array> array;
+  ASSERT_TRUE(builder.Finish(&array).ok());
+
+  EXPECT_EQ(getTimestampNanos(array, 0, arrow::Type::DURATION), 250'000'000LL);
+}
+
+TEST(ParquetHelpersTest, GetTimestampNanosFromDate32) {
+  arrow::Date32Builder builder;
+  ASSERT_TRUE(builder.Append(2).ok());  // 1970-01-03, in days since the epoch
+  std::shared_ptr<arrow::Array> array;
+  ASSERT_TRUE(builder.Finish(&array).ok());
+
+  EXPECT_EQ(getTimestampNanos(array, 0, arrow::Type::DATE32), 2LL * 86'400'000'000'000LL);
+}
+
+TEST(ParquetHelpersTest, GetTimestampNanosFromDate64) {
+  arrow::Date64Builder builder;
+  ASSERT_TRUE(builder.Append(86'400'000LL).ok());  // 1970-01-02, in milliseconds since the epoch
+  std::shared_ptr<arrow::Array> array;
+  ASSERT_TRUE(builder.Finish(&array).ok());
+
+  EXPECT_EQ(getTimestampNanos(array, 0, arrow::Type::DATE64), 86'400'000'000'000LL);
+}
 
 TEST(ParquetHelpersTest, GetArrowValueRefInt32) {
   arrow::Int32Builder builder;

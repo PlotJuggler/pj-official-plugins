@@ -9,11 +9,13 @@
 #include <pj_base/builtin/mesh3d_codec.hpp>
 #include <pj_base/builtin/point_cloud_codec.hpp>
 #include <pj_base/sdk/data_source_patterns.hpp>
+#include <pj_utf8_path/utf8_path.hpp>
 #include <string>
 #include <vector>
 
 #include "cloud_common.hpp"
 #include "data_load_3d_manifest.hpp"
+#include "las_reader.hpp"
 #include "loader_helpers.hpp"
 #include "pcd_reader.hpp"
 #include "ply_reader.hpp"
@@ -47,7 +49,7 @@ class Load3dSource : public PJ::FileSourceBase {
   }
 
   PJ::Status importData() override {
-    std::ifstream in(filepath_, std::ios::binary);
+    std::ifstream in(PJ::utf8_path::pathFromUtf8(filepath_), std::ios::binary);
     if (!in) {
       return PJ::unexpected("cannot open file: " + filepath_);
     }
@@ -76,13 +78,20 @@ class Load3dSource : public PJ::FileSourceBase {
       }
       return emitMesh(stem, *r->mesh, r->num_faces);
     }
+    if (ext == ".las") {
+      auto r = pj3d::readLas(bytes, stem);
+      if (!r) {
+        return PJ::unexpected(r.error());
+      }
+      std::vector<uint8_t>().swap(raw);  // the cloud owns a copy; LAS files reach GBs
+      return emitCloud(stem, r->cloud, r->origin);
+    }
     return PJ::unexpected("unsupported extension for 3D loader: " + ext);
   }
 
  private:
-  // Register <stem> as an object topic of `type` and push the serialized bytes
-  // at t=0. When no object-write host is bound, warn and no-op (the caller still
-  // emits the scalar summary). Returns an error only if a bound host rejects.
+  // With no object-write host bound, warns and no-ops (the caller still emits the summary); errors only if a
+  // bound host rejects.
   PJ::Status pushObject(const std::string& stem, PJ::sdk::BuiltinObjectType type, PJ::Span<const uint8_t> payload) {
     const auto* owh = objectWriteHost();
     if (owh == nullptr) {
@@ -96,19 +105,21 @@ class Load3dSource : public PJ::FileSourceBase {
     return owh->pushOwned(*handle, PJ::Timestamp{0}, payload);
   }
 
-  PJ::Status emitCloud(const std::string& stem, const PJ::sdk::PointCloud& cloud) {
+  // `origin` (LAS only) is what the reader subtracted from the file coordinates; the summary publishes it.
+  PJ::Status emitCloud(
+      const std::string& stem, const PJ::sdk::PointCloud& cloud,
+      const std::optional<std::array<double, 3>>& origin = std::nullopt) {
     const uint64_t num_points = static_cast<uint64_t>(cloud.width) * static_cast<uint64_t>(cloud.height);
     auto payload = PJ::serializePointCloud(cloud);
-    // Note: object push and summary emit are not transactional; on a summary
-    // failure after a successful object push, importData returns an error and
-    // the partial entry is abandoned (the user retries the load).
+    // Not transactional: a summary failure after a successful object push errors out and abandons the partial
+    // entry (the user retries).
     if (auto st = pushObject(
             stem, PJ::sdk::BuiltinObjectType::kPointCloud, PJ::Span<const uint8_t>(payload.data(), payload.size()));
         !st) {
       return st;
     }
     auto centroid = pj3d::computeCentroid(cloud);
-    return emitSummary(stem, num_points, /*num_faces=*/0, centroid);
+    return emitSummary(stem, num_points, /*num_faces=*/0, centroid, origin);
   }
 
   PJ::Status emitMesh(const std::string& stem, const PJ::sdk::Mesh3D& mesh, uint64_t num_faces) {
@@ -118,29 +129,33 @@ class Load3dSource : public PJ::FileSourceBase {
         !st) {
       return st;
     }
-    return emitSummary(stem, /*num_points=*/0, num_faces, std::nullopt);
+    return emitSummary(stem, /*num_points=*/0, num_faces, std::nullopt, std::nullopt);
   }
 
   PJ::Status emitSummary(
       const std::string& stem, uint64_t num_points, uint64_t num_faces,
-      const std::optional<std::array<double, 3>>& centroid) {
+      const std::optional<std::array<double, 3>>& centroid, const std::optional<std::array<double, 3>>& origin) {
     auto topic = writeHost().ensureTopic(stem + "/summary");
     if (!topic) {
       return PJ::unexpected(topic.error());
     }
     std::vector<PJ::sdk::NamedFieldValue> fields;
-    // num_points is a cloud metric; a mesh reports num_faces instead. Clouds
-    // always have num_faces == 0 (a positive face count routes to the mesh path).
+    // num_points is a cloud metric; a mesh reports num_faces instead (a positive face count routes to the mesh path).
     if (num_faces == 0) {
-      fields.push_back({"num_points", PJ::sdk::ValueRef{num_points}});  // num_points is uint64_t
+      fields.push_back({"num_points", PJ::sdk::ValueRef{num_points}});
     }
     if (num_faces > 0) {
-      fields.push_back({"num_faces", PJ::sdk::ValueRef{num_faces}});  // uint64_t
+      fields.push_back({"num_faces", PJ::sdk::ValueRef{num_faces}});
     }
     if (centroid.has_value()) {
       fields.push_back({"centroid/x", PJ::sdk::ValueRef{(*centroid)[0]}});
       fields.push_back({"centroid/y", PJ::sdk::ValueRef{(*centroid)[1]}});
       fields.push_back({"centroid/z", PJ::sdk::ValueRef{(*centroid)[2]}});
+    }
+    if (origin.has_value()) {
+      fields.push_back({"origin/x", PJ::sdk::ValueRef{(*origin)[0]}});
+      fields.push_back({"origin/y", PJ::sdk::ValueRef{(*origin)[1]}});
+      fields.push_back({"origin/z", PJ::sdk::ValueRef{(*origin)[2]}});
     }
     return writeHost().appendRecord(
         *topic, PJ::Timestamp{0}, PJ::Span<const PJ::sdk::NamedFieldValue>(fields.data(), fields.size()));

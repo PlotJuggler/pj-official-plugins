@@ -3,6 +3,40 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `data_load_mcap/`.
 
+## [1.3.7] - 2026-11-28
+
+### Fixed
+- ROS 2 bags recorded with per-message compression (`compression_mode: message`, zstd) load, also after `mcap filter`; every message used to fail with "Invalid CDR header".
+
+## [1.3.6] - 2026-11-26
+
+### Changed
+- Requires PlotJuggler 4.2.0 or newer (earlier hosts keep 1.3.5).
+
+### Fixed
+- On Windows, a file in a folder or with a name that has non-ASCII characters (Cyrillic, Chinese, accents) opens instead of failing with "cannot open file".
+
+## [1.3.5] - 2026-11-26
+
+### Fixed
+- Opening an MCAP whose index has many chunks (one per message, hundreds of thousands in total) no longer freezes the window while the dialog reads it: the dialog takes its channels, schemas and message counts from the summary's offset records instead of parsing every chunk index.
+
+## [1.3.4] - 2026-11-24
+
+### Changed
+- The tooltip of an always-loaded transform channel reads "Always loaded: required for 3D transform rendering.", the same as in the streamers' dialogs.
+
+## [1.3.3] - 2026-11-23
+
+### Changed
+- Messages read back from the file after the import (images, point clouds) load about a fifth faster: their chunk is decompressed once and the message is read at its recorded offset, without copying and indexing the rest of the chunk.
+
+## [1.3.2] - 2026-11-19
+
+### Fixed
+- A topic whose messages fail to decode no longer aborts the whole import. Failures are counted per topic; a topic with 100 failures in a row is skipped while the others keep loading. Each topic with failures is reported once, with its count and first error.
+- A file whose every message fails to decode reports "MCAP import loaded no messages" and no longer leaves an empty topic behind.
+
 ## [1.3.1] - 2026-11-08
 
 ### Fixed

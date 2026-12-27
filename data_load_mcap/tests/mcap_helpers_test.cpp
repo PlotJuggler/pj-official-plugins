@@ -1,19 +1,3 @@
-/**
- * @file mcap_helpers_test.cpp
- * @brief Unit tests for MCAP file reading helpers.
- *
- * These tests verify the MCAP summary reading functions work correctly by
- * creating MCAP data entirely in memory (no disk I/O). We use MemoryWritable
- * and MemoryReadable helper classes to simulate file operations, making the
- * tests fast and portable across machines.
- *
- * What we test:
- *   - Reading schemas and channels from MCAP summary
- *   - Iterating through messages
- *   - Handling multi-channel MCAP files
- *   - Empty MCAP files
- */
-
 #define MCAP_IMPLEMENTATION
 #include "../mcap_helpers.hpp"
 
@@ -22,8 +6,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mcap/writer.hpp>
 #include <sstream>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifndef _WIN32
@@ -34,7 +21,7 @@ namespace {
 
 using namespace PJ::McapHelpers;
 
-// Helper class to write MCAP data to an in-memory buffer
+// In-memory MCAP writer/reader: no disk I/O, so the tests are fast and portable.
 class MemoryWritable : public mcap::IWritable {
  public:
   void handleWrite(const std::byte* data, uint64_t size) override {
@@ -56,7 +43,6 @@ class MemoryWritable : public mcap::IWritable {
   std::vector<uint8_t> buffer_;
 };
 
-// Helper class to read MCAP data from an in-memory buffer
 class MemoryReadable : public mcap::IReadable {
  public:
   explicit MemoryReadable(const std::vector<uint8_t>& data) : data_(data) {}
@@ -82,11 +68,12 @@ class MemoryReadable : public mcap::IReadable {
   std::vector<std::byte> read_buffer_;
 };
 
-// Create a minimal valid MCAP file with schema, channel, messages and summary.
-// The writer chunks by default; pass chunked=false for a flat recording, or
-// with_message_index=false to suppress Message Index records — a valid,
-// spec-conformant writer mode that the read-order tests below depend on.
-std::vector<uint8_t> createTestMcap(uint64_t message_count = 10, bool chunked = true, bool with_message_index = true) {
+// A minimal valid MCAP file with one schema, one channel, messages and a summary. Chunked by default; chunked=false
+// gives a flat recording, with_message_index=false suppresses Message Index records (a valid, spec-conformant writer
+// mode that the read-order tests below depend on).
+std::vector<uint8_t> createTestMcap(
+    uint64_t message_count = 10, bool chunked = true, bool with_message_index = true,
+    const std::function<void(mcap::McapWriterOptions&)>& tweak_options = {}) {
   MemoryWritable writable;
   mcap::McapWriter writer;
 
@@ -95,23 +82,23 @@ std::vector<uint8_t> createTestMcap(uint64_t message_count = 10, bool chunked = 
   options.chunkSize = 1024;  // small, so a multi-message fixture spans many chunks
   options.noChunking = !chunked;
   options.noMessageIndex = !with_message_index;
+  if (tweak_options) {
+    tweak_options(options);
+  }
   writer.open(writable, options);
 
-  // Add a schema
   mcap::Schema schema;
   schema.name = "test_msg";
   schema.encoding = "json";
   schema.data.assign(reinterpret_cast<const std::byte*>("{}"), reinterpret_cast<const std::byte*>("{}") + 2);
   writer.addSchema(schema);
 
-  // Add a channel
   mcap::Channel channel;
   channel.topic = "/test/topic";
   channel.schemaId = schema.id;
   channel.messageEncoding = "json";
   writer.addChannel(channel);
 
-  // Write some messages
   mcap::Message msg;
   msg.channelId = channel.id;
   msg.sequence = 0;
@@ -130,8 +117,6 @@ std::vector<uint8_t> createTestMcap(uint64_t message_count = 10, bool chunked = 
   return writable.data();
 }
 
-// --- McapReader basic tests ---
-
 TEST(McapHelpersTest, ReadMcapBasic) {
   auto mcap_data = createTestMcap(5);
   MemoryReadable readable(mcap_data);
@@ -140,15 +125,12 @@ TEST(McapHelpersTest, ReadMcapBasic) {
   auto status = reader.open(readable);
   ASSERT_TRUE(status.ok()) << status.message;
 
-  // Read summary via standard method
   status = reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan);
   ASSERT_TRUE(status.ok()) << status.message;
 
-  // Verify we got schema and channel
   EXPECT_EQ(reader.schemas().size(), 1u);
   EXPECT_EQ(reader.channels().size(), 1u);
 
-  // Verify statistics
   auto stats = reader.statistics();
   ASSERT_TRUE(stats.has_value());
   EXPECT_EQ(stats->messageCount, 5u);
@@ -163,11 +145,9 @@ TEST(McapHelpersTest, ReadSelectiveSummaryValid) {
   McapSummaryInfo info;
   auto status = readSelectiveSummary(readable, info);
 
-  // Note: readSelectiveSummary requires SummaryOffset records which may not
-  // be present in minimal MCAP files. The fallback path in the plugin handles this.
-  // If the test fails, it's expected for minimal files without SummaryOffset.
+  // readSelectiveSummary needs SummaryOffset records, which minimal MCAP files may lack (the plugin falls back to the
+  // full summary read then).
   if (!status.ok()) {
-    // This is expected for minimal MCAP files - they may not have SummaryOffset section
     EXPECT_TRUE(status.code == mcap::StatusCode::MissingStatistics || status.code == mcap::StatusCode::InvalidFooter)
         << "Unexpected error: " << status.message;
   } else {
@@ -194,15 +174,281 @@ TEST(McapHelpersTest, PopulateSummaryFromReader) {
   EXPECT_TRUE(info.statistics.has_value());
   EXPECT_EQ(info.statistics->messageCount, 3u);
 
-  // Verify channel details
   auto& channel = info.channels.begin()->second;
   EXPECT_EQ(channel->topic, "/test/topic");
   EXPECT_EQ(channel->messageEncoding, "json");
 
-  // Verify schema details
   auto& schema = info.schemas.begin()->second;
   EXPECT_EQ(schema->name, "test_msg");
   EXPECT_EQ(schema->encoding, "json");
+}
+
+// Records every read, so a test can tell which parts of the file were touched.
+class RecordingReadable : public MemoryReadable {
+ public:
+  using MemoryReadable::MemoryReadable;
+
+  uint64_t read(std::byte** output, uint64_t offset, uint64_t size) override {
+    const uint64_t n = MemoryReadable::read(output, offset, size);
+    ranges.emplace_back(offset, offset + n);
+    return n;
+  }
+
+  std::vector<std::pair<uint64_t, uint64_t>> ranges;
+};
+
+// [start, end) of the ChunkIndex group, from the summary's SummaryOffset records.
+std::pair<uint64_t, uint64_t> chunkIndexGroup(const std::vector<uint8_t>& data) {
+  MemoryReadable readable(data);
+  mcap::Footer footer;
+  EXPECT_TRUE(mcap::McapReader::ReadFooter(readable, data.size() - mcap::internal::FooterLength, &footer).ok());
+  mcap::RecordReader records(readable, footer.summaryOffsetStart, data.size() - mcap::internal::FooterLength);
+  while (auto record = records.next()) {
+    mcap::SummaryOffset offset{};
+    if (record->opcode == mcap::OpCode::SummaryOffset && mcap::McapReader::ParseSummaryOffset(*record, &offset).ok() &&
+        offset.groupOpCode == mcap::OpCode::ChunkIndex) {
+      return {offset.groupStart, offset.groupStart + offset.groupLength};
+    }
+  }
+  ADD_FAILURE() << "no ChunkIndex SummaryOffset";
+  return {0, 0};
+}
+
+// The dialog needs schemas, channels and counts only: parsing the chunk indexes of a bag with one chunk per message
+// (300k of them) would freeze the GUI for half a second per call.
+TEST(McapReadChannelSummaryTest, DoesNotReadTheChunkIndexes) {
+  const auto data = createTestMcap(
+      /*message_count=*/200, /*chunked=*/true, /*with_message_index=*/true,
+      [](mcap::McapWriterOptions& options) { options.chunkSize = 1; });
+  const auto [index_start, index_end] = chunkIndexGroup(data);
+  ASSERT_GT(index_end - index_start, 200u) << "fixture needs a chunk index to skip";
+
+  RecordingReadable readable(data);
+  mcap::McapReader reader;
+  ASSERT_TRUE(reader.open(readable).ok());
+  readable.ranges.clear();
+
+  McapSummaryInfo info;
+  ASSERT_TRUE(readChannelSummary(reader, info).ok());
+
+  EXPECT_EQ(info.schemas.size(), 1u);
+  ASSERT_EQ(info.channels.size(), 1u);
+  EXPECT_EQ(info.channels.begin()->second->topic, "/test/topic");
+  ASSERT_TRUE(info.statistics.has_value());
+  EXPECT_EQ(info.statistics->messageCount, 200u);
+  EXPECT_EQ(info.statistics->channelMessageCounts.at(info.channels.begin()->first), 200u);
+
+  const auto overlapping = std::count_if(readable.ranges.begin(), readable.ranges.end(), [&](const auto& range) {
+    return range.first < index_end && range.second > index_start;
+  });
+  EXPECT_EQ(overlapping, 0) << "reads inside the chunk indexes [" << index_start << ", " << index_end << ")";
+}
+
+// The summaries below cannot be used by the selective read; the full read must still deliver the same channels and
+// counts.
+void expectChannelSummaryViaFallback(const std::vector<uint8_t>& data) {
+  MemoryReadable readable(data);
+  mcap::McapReader reader;
+  ASSERT_TRUE(reader.open(readable).ok());
+
+  McapSummaryInfo info;
+  ASSERT_TRUE(readChannelSummary(reader, info).ok());
+
+  EXPECT_EQ(info.schemas.size(), 1u);
+  ASSERT_EQ(info.channels.size(), 1u);
+  EXPECT_EQ(info.channels.begin()->second->topic, "/test/topic");
+  ASSERT_TRUE(info.statistics.has_value());
+  EXPECT_EQ(info.statistics->messageCount, 20u);
+  EXPECT_EQ(info.statistics->channelMessageCounts.at(info.channels.begin()->first), 20u);
+}
+
+TEST(McapReadChannelSummaryTest, FallsBackWithoutSummaryOffsets) {
+  expectChannelSummaryViaFallback(
+      createTestMcap(20, true, true, [](mcap::McapWriterOptions& options) { options.noSummaryOffsets = true; }));
+}
+
+TEST(McapReadChannelSummaryTest, FallsBackWithoutStatistics) {
+  // The scan rebuilds the statistics the writer left out.
+  expectChannelSummaryViaFallback(
+      createTestMcap(20, true, true, [](mcap::McapWriterOptions& options) { options.noStatistics = true; }));
+}
+
+TEST(McapReadChannelSummaryTest, FallsBackWithoutASummary) {
+  expectChannelSummaryViaFallback(
+      createTestMcap(20, true, true, [](mcap::McapWriterOptions& options) { options.noSummary = true; }));
+}
+
+TEST(McapReadChannelSummaryTest, FallsBackWhenTheFooterIsDamaged) {
+  auto data = createTestMcap(20);
+  data[data.size() - 4] ^= 0xFF;  // trailing magic
+  expectChannelSummaryViaFallback(data);
+}
+
+// Two channels with different message counts, so a lost one shows in the table and the counts.
+std::vector<uint8_t> createTwoChannelMcap() {
+  MemoryWritable writable;
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions options("test_profile");
+  options.compression = mcap::Compression::None;
+  writer.open(writable, options);
+
+  mcap::Schema schema("test_msg", "json", "{}");
+  writer.addSchema(schema);
+  mcap::Channel a("/a", "json", schema.id);
+  mcap::Channel b("/b", "json", schema.id);
+  writer.addChannel(a);
+  writer.addChannel(b);
+
+  const std::string payload = "{}";
+  const std::pair<mcap::ChannelId, int> counts[] = {{a.id, 3}, {b.id, 5}};
+  for (const auto& [channel_id, count] : counts) {
+    for (int i = 0; i < count; ++i) {
+      mcap::Message msg;
+      msg.channelId = channel_id;
+      msg.logTime = msg.publishTime = static_cast<mcap::Timestamp>(1000 + i);
+      msg.data = reinterpret_cast<const std::byte*>(payload.data());
+      msg.dataSize = payload.size();
+      EXPECT_TRUE(writer.write(msg).ok());
+    }
+  }
+  writer.close();
+  return writable.data();
+}
+
+uint64_t readU64(const std::vector<uint8_t>& data, uint64_t pos) {
+  uint64_t value = 0;
+  std::memcpy(&value, data.data() + pos, sizeof(value));  // MCAP is little-endian, like the hosts that run this
+  return value;
+}
+
+void writeU64(std::vector<uint8_t>& data, uint64_t pos, uint64_t value) {
+  std::memcpy(data.data() + pos, &value, sizeof(value));
+}
+
+// File offset of the SummaryOffset record that describes the group of `group`.
+uint64_t summaryOffsetRecordOf(const std::vector<uint8_t>& data, mcap::OpCode group) {
+  MemoryReadable readable(data);
+  mcap::Footer footer;
+  EXPECT_TRUE(mcap::McapReader::ReadFooter(readable, data.size() - mcap::internal::FooterLength, &footer).ok());
+  mcap::RecordReader records(readable, footer.summaryOffsetStart, data.size() - mcap::internal::FooterLength);
+  while (auto record = records.next()) {
+    mcap::SummaryOffset offset{};
+    if (record->opcode == mcap::OpCode::SummaryOffset && mcap::McapReader::ParseSummaryOffset(*record, &offset).ok() &&
+        offset.groupOpCode == group) {
+      return records.curRecordOffset();
+    }
+  }
+  ADD_FAILURE() << "no SummaryOffset record for the group";
+  return 0;
+}
+
+// SummaryOffset body: group opcode (1), group start (8), group length (8), after the 9-byte record header.
+constexpr uint64_t kGroupStartField = 9 + 1;
+constexpr uint64_t kGroupLengthField = 9 + 1 + 8;
+
+// Both channels, with their counts, whatever damage the summary has; and the selective read itself must
+// refuse the file so the full read gets to run.
+void expectBothChannels(const std::vector<uint8_t>& data) {
+  {
+    MemoryReadable readable(data);
+    McapSummaryInfo selective;
+    EXPECT_FALSE(readSelectiveSummary(readable, selective).ok()) << "a damaged summary must not pass as complete";
+  }
+
+  MemoryReadable readable(data);
+  mcap::McapReader reader;
+  ASSERT_TRUE(reader.open(readable).ok());
+  McapSummaryInfo info;
+  ASSERT_TRUE(readChannelSummary(reader, info).ok());
+
+  ASSERT_TRUE(info.statistics.has_value());
+  std::unordered_map<std::string, uint64_t> count_by_topic;
+  for (const auto& [id, channel] : info.channels) {
+    count_by_topic[channel->topic] = info.statistics->channelMessageCounts.at(id);
+  }
+  EXPECT_EQ(count_by_topic, (std::unordered_map<std::string, uint64_t>{{"/a", 3}, {"/b", 5}}));
+}
+
+TEST(McapReadChannelSummaryTest, UndamagedTwoChannelFileIsReadSelectively) {
+  const auto data = createTwoChannelMcap();
+  MemoryReadable readable(data);
+  McapSummaryInfo info;
+  ASSERT_TRUE(readSelectiveSummary(readable, info).ok());
+  EXPECT_EQ(info.channels.size(), 2u);
+}
+
+// A Channel record that does not parse must not be skipped: its topic would vanish from the picker.
+TEST(McapReadChannelSummaryTest, ACorruptChannelRecordInTheSummaryFallsBack) {
+  auto data = createTwoChannelMcap();
+  const uint64_t offset_record = summaryOffsetRecordOf(data, mcap::OpCode::Channel);
+  const uint64_t group_start = readU64(data, offset_record + kGroupStartField);
+  const uint64_t second_record = group_start + 9 + readU64(data, group_start + 1);
+  const uint64_t topic_length_field = second_record + 9 + 2 + 2;  // after the id and the schema id
+  const uint32_t absurd = 0xFFFFFFFFu;
+  std::memcpy(data.data() + topic_length_field, &absurd, sizeof(absurd));
+  expectBothChannels(data);
+}
+
+// A SummaryOffset that stops short of the last Channel record drops it without any read error: only the
+// Statistics count gives it away.
+TEST(McapReadChannelSummaryTest, AChannelGroupCutShortFallsBack) {
+  auto data = createTwoChannelMcap();
+  const uint64_t offset_record = summaryOffsetRecordOf(data, mcap::OpCode::Channel);
+  const uint64_t group_start = readU64(data, offset_record + kGroupStartField);
+  writeU64(data, offset_record + kGroupLengthField, 9 + readU64(data, group_start + 1));  // first record only
+  expectBothChannels(data);
+}
+
+TEST(McapReadChannelSummaryTest, AChannelGroupRunningPastTheSummaryFallsBack) {
+  auto data = createTwoChannelMcap();
+  const uint64_t offset_record = summaryOffsetRecordOf(data, mcap::OpCode::Channel);
+  writeU64(data, offset_record + kGroupLengthField, readU64(data, offset_record + kGroupLengthField) + 100000);
+  expectBothChannels(data);
+}
+
+// Two SummaryOffset records for one opcode, each covering part of the channels (a writer that emits the
+// group in two runs): the first run's channels must not be lost to the last record.
+TEST(McapReadChannelSummaryTest, ChannelGroupsSplitAcrossTwoSummaryOffsetsAreBothRead) {
+  auto data = createTwoChannelMcap();
+  const uint64_t offset_record = summaryOffsetRecordOf(data, mcap::OpCode::Channel);
+  const uint64_t group_start = readU64(data, offset_record + kGroupStartField);
+  const uint64_t group_length = readU64(data, offset_record + kGroupLengthField);
+  const uint64_t first_length = 9 + readU64(data, group_start + 1);
+  writeU64(data, offset_record + kGroupLengthField, first_length);
+
+  std::vector<uint8_t> second(9 + 17, 0);
+  second[0] = static_cast<uint8_t>(mcap::OpCode::SummaryOffset);
+  writeU64(second, 1, 17);
+  second[9] = static_cast<uint8_t>(mcap::OpCode::Channel);
+  writeU64(second, 9 + 1, group_start + first_length);
+  writeU64(second, 9 + 1 + 8, group_length - first_length);
+  data.insert(data.end() - static_cast<std::ptrdiff_t>(mcap::internal::FooterLength), second.begin(), second.end());
+
+  MemoryReadable readable(data);
+  McapSummaryInfo info;
+  ASSERT_TRUE(readSelectiveSummary(readable, info).ok());
+  EXPECT_EQ(info.channels.size(), 2u);
+}
+
+// Some writers count only the channels that hold messages in Statistics: that is no reason to fall back.
+TEST(McapReadChannelSummaryTest, MoreChannelsThanStatisticsCountsIsStillReadSelectively) {
+  auto data = createTwoChannelMcap();
+  const uint64_t stats_start = readU64(data, summaryOffsetRecordOf(data, mcap::OpCode::Statistics) + kGroupStartField);
+  const uint32_t one = 1;
+  // Statistics body: message_count (u64), schema_count (u16), channel_count (u32).
+  std::memcpy(data.data() + stats_start + 9 + 8 + 2, &one, sizeof(one));
+
+  MemoryReadable readable(data);
+  McapSummaryInfo info;
+  ASSERT_TRUE(readSelectiveSummary(readable, info).ok());
+  EXPECT_EQ(info.channels.size(), 2u);
+  EXPECT_EQ(info.statistics->channelCount, 1u);
+}
+
+TEST(McapReadChannelSummaryTest, FailsOnAReaderThatWasNotOpened) {
+  mcap::McapReader reader;
+  McapSummaryInfo info;
+  EXPECT_FALSE(readChannelSummary(reader, info).ok());
 }
 
 TEST(McapHelpersTest, ReadMessagesIteration) {
@@ -213,7 +459,6 @@ TEST(McapHelpersTest, ReadMessagesIteration) {
   ASSERT_TRUE(reader.open(readable).ok());
   ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
 
-  // Iterate through messages
   uint64_t count = 0;
   for (const auto& msg_view : reader.readMessages()) {
     EXPECT_EQ(msg_view.channel->topic, "/test/topic");
@@ -230,35 +475,30 @@ TEST(McapHelpersTest, McapWithMultipleChannels) {
   mcap::McapWriterOptions options("test");
   writer.open(writable, options);
 
-  // Schema 1
   mcap::Schema schema1;
   schema1.name = "type_a";
   schema1.encoding = "json";
   schema1.data.assign(reinterpret_cast<const std::byte*>("{}"), reinterpret_cast<const std::byte*>("{}") + 2);
   writer.addSchema(schema1);
 
-  // Schema 2
   mcap::Schema schema2;
   schema2.name = "type_b";
   schema2.encoding = "json";
   schema2.data.assign(reinterpret_cast<const std::byte*>("{}"), reinterpret_cast<const std::byte*>("{}") + 2);
   writer.addSchema(schema2);
 
-  // Channel 1
   mcap::Channel channel1;
   channel1.topic = "/sensor/imu";
   channel1.schemaId = schema1.id;
   channel1.messageEncoding = "json";
   writer.addChannel(channel1);
 
-  // Channel 2
   mcap::Channel channel2;
   channel2.topic = "/sensor/gps";
   channel2.schemaId = schema2.id;
   channel2.messageEncoding = "json";
   writer.addChannel(channel2);
 
-  // Write messages to both channels
   mcap::Message msg;
   const char* data = "{}";
   msg.data = reinterpret_cast<const std::byte*>(data);
@@ -277,7 +517,6 @@ TEST(McapHelpersTest, McapWithMultipleChannels) {
   writer.close();
   auto mcap_data = writable.data();
 
-  // Read and verify
   MemoryReadable readable(mcap_data);
   mcap::McapReader reader;
   ASSERT_TRUE(reader.open(readable).ok());
@@ -319,19 +558,12 @@ TEST(McapHelpersTest, EmptyMcap) {
   EXPECT_EQ(stats->messageCount, 0u);
 }
 
-// ---------------------------------------------------------------------------
-// Message-index detection — which read order a recording can actually replay.
-//
-// LogTimeOrder requires Message Index records. Two very different recordings
-// lack them while still reporting a non-empty chunkIndexes() list:
-//   * a valid file written with McapWriterOptions::noMessageIndex = true;
-//   * any file whose summary had to be reconstructed by a fallback scan,
-//     because synthesized chunk indexes always carry messageIndexLength == 0.
-// Asking "are there chunk indexes?" answers neither. These tests pin the
-// distinction, because getting it wrong imports zero messages.
-// ---------------------------------------------------------------------------
+// Message-index detection: LogTimeOrder requires Message Index records, and two recordings lack them while still
+// reporting a non-empty chunkIndexes() list: a valid file written with McapWriterOptions::noMessageIndex = true, and
+// any file whose summary was reconstructed by a fallback scan (synthesized chunk indexes always carry
+// messageIndexLength == 0). "Are there chunk indexes?" answers neither; getting it wrong imports zero messages.
 
-// Count messages actually delivered by an iteration in the given read order.
+// Messages actually delivered by an iteration in the given read order.
 uint64_t countDeliveredMessages(mcap::McapReader& reader, mcap::ReadMessageOptions::ReadOrder order) {
   mcap::ReadMessageOptions opts;
   opts.readOrder = order;
@@ -363,13 +595,12 @@ TEST(McapMessageIndexTest, ChunkedRecordingWithIndexesHasThem) {
 
   ASSERT_FALSE(reader.chunkIndexes().empty());
   EXPECT_FALSE(lacksMessageIndexes(reader.chunkIndexes()));
-  // The fast path stays available for healthy indexed recordings.
+  // Healthy indexed recordings keep the fast path.
   EXPECT_EQ(countDeliveredMessages(reader, mcap::ReadMessageOptions::ReadOrder::LogTimeOrder), 400u);
 }
 
-// A perfectly valid recording — no corruption at all — that simply opted out
-// of message indexes. chunkIndexes() is non-empty, so an "is it empty?" test
-// wrongly concludes log-time replay is possible.
+// A valid, undamaged recording that opted out of message indexes: chunkIndexes() is non-empty, so an "is it empty?"
+// test wrongly concludes log-time replay is possible.
 TEST(McapMessageIndexTest, ValidRecordingWrittenWithoutMessageIndexes) {
   auto data = createTestMcap(/*message_count=*/400, /*chunked=*/true, /*with_message_index=*/false);
   MemoryReadable readable(data);
@@ -381,8 +612,8 @@ TEST(McapMessageIndexTest, ValidRecordingWrittenWithoutMessageIndexes) {
   EXPECT_TRUE(lacksMessageIndexes(reader.chunkIndexes()));
 }
 
-// Damaging the trailing magic forces readSummary() down the fallback-scan
-// path, which synthesizes chunk indexes with messageIndexLength == 0.
+// Damaging the trailing magic forces readSummary() down the fallback scan, which synthesizes chunk indexes with
+// messageIndexLength == 0.
 TEST(McapMessageIndexTest, SummaryReconstructedByFallbackScanLacksIndexes) {
   auto data = createTestMcap(/*message_count=*/400);
   ASSERT_GT(data.size(), 8u);
@@ -398,8 +629,7 @@ TEST(McapMessageIndexTest, SummaryReconstructedByFallbackScanLacksIndexes) {
   EXPECT_TRUE(lacksMessageIndexes(reader.chunkIndexes()));
 }
 
-// Why the distinction matters: asking for LogTimeOrder without message indexes
-// silently yields nothing, while FileOrder recovers every message.
+// LogTimeOrder without message indexes silently yields nothing, while FileOrder recovers every message.
 TEST(McapMessageIndexTest, LogTimeOrderYieldsNothingWithoutMessageIndexes) {
   auto data = createTestMcap(/*message_count=*/400, /*chunked=*/true, /*with_message_index=*/false);
   MemoryReadable readable(data);
@@ -436,15 +666,8 @@ TEST(McapMessageIndexTest, FileOrderRecoversFooterDamagedRecording) {
   EXPECT_EQ(countDeliveredMessages(reader, mcap::ReadMessageOptions::ReadOrder::FileOrder), 400u);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Import outcome policy
-//
-// These pin the rule that decides whether an import is reported as a success,
-// a partial recovery, or a failure. The rule lives here rather than inline in
-// McapSource::importData precisely so it can be tested: importData needs a
-// live runtime host, so the branches below were previously unreachable from
-// any test.
-// ─────────────────────────────────────────────────────────────────────────────
+// The rule that reports an import as a success, a partial recovery or a failure lives in classifyImportOutcome rather
+// than inline in McapSource::importData, which needs a live runtime host to test.
 
 TEST(ImportOutcome, CleanRunWithAcceptedMessagesSucceeds) {
   EXPECT_EQ(
@@ -452,22 +675,19 @@ TEST(ImportOutcome, CleanRunWithAcceptedMessagesSucceeds) {
       ImportOutcome::kSuccess);
 }
 
-// A selection whose topics genuinely hold no messages is not an error: the
-// reader offered nothing, so there is nothing to have failed at.
+// A selection whose topics hold no messages is not an error: the reader offered nothing.
 TEST(ImportOutcome, CleanRunOfferingNothingSucceeds) {
   EXPECT_EQ(classifyImportOutcome(true, /*pushed=*/0, /*accepted=*/0, false), ImportOutcome::kSuccess);
 }
 
-// The trap this rule exists for: the reader finishes cleanly, but every push
-// was rejected. Below kMaxConsecutivePushFailures nothing aborts the run, so
-// without this the load is announced as a success over an empty dataset.
+// The trap this rule exists for: the reader finishes cleanly but every push was rejected. Below
+// kMaxConsecutivePushFailures nothing aborts the run, so the load would be announced as a success over an empty
+// dataset.
 TEST(ImportOutcome, CleanRunWithEverythingRejectedFails) {
   EXPECT_EQ(classifyImportOutcome(true, /*pushed=*/50, /*accepted=*/0, false), ImportOutcome::kFailed);
 }
 
-// Deliberately independent of Statistics: a recording may carry an absent,
-// empty or untruthful Statistics record, and one push is enough to prove the
-// reader offered data regardless of what the metadata claims.
+// Independent of Statistics, which may be absent, empty or untruthful: one push proves the reader offered data.
 TEST(ImportOutcome, RejectionFailureDoesNotDependOnMessageCounts) {
   EXPECT_EQ(classifyImportOutcome(true, /*pushed=*/1, /*accepted=*/0, false), ImportOutcome::kFailed);
 }
@@ -477,14 +697,12 @@ TEST(ImportOutcome, FailedViewWithNothingAcceptedFails) {
       classifyImportOutcome(/*view_status_ok=*/false, /*pushed=*/0, /*accepted=*/0, false), ImportOutcome::kFailed);
 }
 
-// Data that did land is kept — matching the pre-SDK plugin — but the caller
-// must tell the user the dataset is incomplete.
+// Data that did land is kept, but the caller must tell the user the dataset is incomplete.
 TEST(ImportOutcome, FailedViewWithSomeAcceptedIsPartial) {
   EXPECT_EQ(classifyImportOutcome(false, /*pushed=*/10, /*accepted=*/4, false), ImportOutcome::kPartial);
 }
 
-// A cancel is never a failure and never a partial-recovery warning: the
-// truncation was requested, so whatever landed before it is legitimate.
+// A cancel is never a failure nor a partial-recovery warning: the truncation was requested.
 TEST(ImportOutcome, CancelIsNeverAFailure) {
   EXPECT_EQ(
       classifyImportOutcome(true, /*pushed=*/50, /*accepted=*/0, /*stop_requested=*/true), ImportOutcome::kSuccess);
@@ -492,14 +710,8 @@ TEST(ImportOutcome, CancelIsNeverAFailure) {
       classifyImportOutcome(false, /*pushed=*/50, /*accepted=*/7, /*stop_requested=*/true), ImportOutcome::kSuccess);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// File-order retry after a failed indexed read
-// ─────────────────────────────────────────────────────────────────────────────
-
-// The summary advertised message indexes, so the indexed path was taken, but
-// the index records themselves were unreadable and nothing came out. A serial
-// file-order scan ignores message indexes entirely and can still recover the
-// file.
+// The summary advertised message indexes but the index records are unreadable and nothing came out: a serial
+// file-order scan ignores message indexes and can still recover the file.
 TEST(ShouldRetryInFileOrder, FailedReadThatProducedNothingIsRetried) {
   EXPECT_TRUE(shouldRetryInFileOrder(
       /*view_status_ok=*/false, /*pushed=*/0, /*accepted=*/0,
@@ -522,13 +734,8 @@ TEST(ShouldRetryInFileOrder, NoRetryOnSuccessOrCancel) {
   EXPECT_FALSE(shouldRetryInFileOrder(false, 0, 0, /*stop_requested=*/true));
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Recoverable vs terminal reader problems
-// ─────────────────────────────────────────────────────────────────────────────
-
-// LinearMessageView::onMessage reports these per message and keeps iterating,
-// so one stray record must not turn a complete import into "partially
-// recovered".
+// LinearMessageView::onMessage reports these per message and keeps iterating, so one stray record must not turn a
+// complete import into "partially recovered".
 TEST(ProblemIsTerminal, PerMessageProblemsAreRecoverable) {
   EXPECT_FALSE(problemIsTerminal(mcap::StatusCode::InvalidChannelId));
   EXPECT_FALSE(problemIsTerminal(mcap::StatusCode::InvalidSchemaId));
@@ -540,10 +747,6 @@ TEST(ProblemIsTerminal, EverythingElseEndsTheScan) {
   EXPECT_TRUE(problemIsTerminal(mcap::StatusCode::ReadFailed));
   EXPECT_TRUE(problemIsTerminal(mcap::StatusCode::NoMessageIndexesAvailable));
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Progress denominator
-// ─────────────────────────────────────────────────────────────────────────────
 
 TEST(ProgressTotal, CountsOnlySelectedChannels) {
   mcap::Statistics stats;
@@ -581,22 +784,12 @@ TEST(ProgressTotal, EmptySelectionIsZeroNotTheFileTotal) {
   EXPECT_EQ(progressTotal(stats, {}), 0u);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Schemaless channels
-// ─────────────────────────────────────────────────────────────────────────────
-
-// Schema ids are 1-based, so 0 is the spec's "no schema" sentinel (schemaless
-// JSON), not a dangling reference. Shared by the dialog's channel filter and
-// the source's binding loop so they cannot disagree.
+// Schema ids are 1-based, so 0 is the spec's "no schema" sentinel (schemaless JSON), not a dangling reference.
 TEST(IsSchemaless, ZeroIsTheNoSchemaSentinel) {
   EXPECT_TRUE(isSchemaless(0));
   EXPECT_FALSE(isSchemaless(1));
   EXPECT_FALSE(isSchemaless(42));
 }
-
-// ---------------------------------------------------------------------------
-// rosbag2 metadata.yaml resolution
-// ---------------------------------------------------------------------------
 
 TEST(Rosbag2Metadata, ParsesStorageAndFileListFromRealLayout) {
   // Trimmed from a real `ros2 bag record --max-bag-size` output; the QoS

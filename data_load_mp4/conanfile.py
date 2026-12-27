@@ -16,18 +16,16 @@ class DataLoadMp4Conan(ConanFile):
     generators = "CMakeDeps", "CMakeToolchain"
     requires = (
         f"plotjuggler_sdk/{_SDK_VERSION}",
-        "gtest/1.17.0",
+        "gtest/1.18.0",
         "nlohmann_json/3.12.0",
         "fmt/12.1.0",
-        "ffmpeg/8.1",
+        "ffmpeg/8.1.2",
     )
     default_options = {
         "*:shared": False,
-        # FFmpeg: this plugin only OPENS the container to read metadata
-        # (creation_time, duration, codec name). It does not decode any frame
-        # — decoding happens later in the host via FileVideoSource. Keep the
-        # build lean and LGPL-clean: no encoders/muxers/devices/audio/codecs,
-        # only the mov demuxer + file protocol + codec-id-to-name table.
+        # FFmpeg only opens the container to read metadata and index access units; the host decodes.
+        # Keep the build lean and LGPL-clean: no encoders/muxers/devices/audio/codecs, only the mov
+        # demuxer + file protocol + codec-id-to-name table.
         "ffmpeg/*:avcodec": True,
         "ffmpeg/*:avformat": True,
         "ffmpeg/*:swscale": False,

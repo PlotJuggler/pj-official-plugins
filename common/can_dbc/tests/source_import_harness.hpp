@@ -1,10 +1,9 @@
 #pragma once
 
-// Shared by the layout-path tests of data_load_blf / data_load_candump /
-// data_load_mf4: drives a BUILT data-source plugin the way the host does
-// (bind -> loadConfig -> start -> saveConfig -> stop) against an in-memory
-// write host and runtime host, and returns what the plugin wrote, said and
-// saved. Header-only so each plugin's test target stays self-contained.
+// Shared by the layout-path tests of data_load_blf / data_load_candump / data_load_mf4: drives a
+// BUILT data-source plugin the way the host does (bind -> loadConfig -> start -> saveConfig ->
+// stop) against an in-memory write host and runtime host, and returns what the plugin wrote,
+// said and saved.
 
 #include <gtest/gtest.h>
 
@@ -36,10 +35,11 @@ struct ImportCapture {
   };
 
   bool ok = false;
-  std::string error;                          ///< bind/loadConfig/start failure
-  std::string saved_config;                   ///< saveConfig() after the import
-  std::map<std::string, std::uint64_t> rows;  ///< topic name -> records appended
-  std::vector<Message> messages;              ///< report_message calls, in order
+  std::string error;                                            ///< bind/loadConfig/start failure
+  std::string saved_config;                                     ///< saveConfig() after the import
+  std::map<std::string, std::uint64_t> rows;                    ///< topic name -> records appended
+  std::map<std::string, std::vector<std::int64_t>> timestamps;  ///< topic name -> record times (ns), in order
+  std::vector<Message> messages;                                ///< report_message calls, in order
 
   bool hasTopic(const std::string& name) const {
     return rows.find(name) != rows.end();
@@ -59,6 +59,7 @@ class CaptureHost {
   std::map<std::uint32_t, std::string> topic_names;
   std::map<std::string, std::uint64_t> rows;
   std::map<std::string, std::uint64_t> last_field_count;  ///< topic name -> field count of its latest record
+  std::map<std::string, std::vector<std::int64_t>> timestamps;
   std::vector<ImportCapture::Message> messages;
 
   PJ_source_write_host_t writeHost() {
@@ -100,11 +101,12 @@ class CaptureHost {
     return view.data == nullptr ? std::string{} : std::string(view.data, view.size);
   }
 
-  void count(PJ_topic_handle_t topic, std::uint64_t field_count) {
+  void count(PJ_topic_handle_t topic, int64_t timestamp_ns, std::uint64_t field_count) {
     const auto it = topic_names.find(topic.id);
     const std::string name = it == topic_names.end() ? std::string() : it->second;
     ++rows[name];
     last_field_count[name] = field_count;
+    timestamps[name].push_back(timestamp_ns);
   }
 
   static bool ensureTopic(void* ctx, PJ_string_view_t name, PJ_topic_handle_t* out, PJ_error_t*) noexcept {
@@ -127,15 +129,15 @@ class CaptureHost {
     return true;
   }
   static bool appendRecord(
-      void* ctx, PJ_topic_handle_t topic, int64_t, const PJ_named_field_value_t*, uint64_t count,
+      void* ctx, PJ_topic_handle_t topic, int64_t timestamp_ns, const PJ_named_field_value_t*, uint64_t count,
       PJ_error_t*) noexcept {
-    static_cast<CaptureHost*>(ctx)->count(topic, count);
+    static_cast<CaptureHost*>(ctx)->count(topic, timestamp_ns, count);
     return true;
   }
   static bool appendBoundRecord(
-      void* ctx, PJ_topic_handle_t topic, int64_t, const PJ_bound_field_value_t*, uint64_t count,
+      void* ctx, PJ_topic_handle_t topic, int64_t timestamp_ns, const PJ_bound_field_value_t*, uint64_t count,
       PJ_error_t*) noexcept {
-    static_cast<CaptureHost*>(ctx)->count(topic, count);
+    static_cast<CaptureHost*>(ctx)->count(topic, timestamp_ns, count);
     return true;
   }
   static bool appendArrowStream(
@@ -200,6 +202,7 @@ inline ImportCapture runImport(const std::string& plugin_path, const std::string
     }
   }
   result.rows = host.rows;
+  result.timestamps = host.timestamps;
   result.messages = host.messages;
   return result;
 }
@@ -305,6 +308,17 @@ class LayoutPathsFixture : public ::testing::Test {
 
     const auto result =
         runWith(moved / place.data, json::array({old_dbc}), {{pj_can_dbc::kSavedFilepathKey, old_data}});
+    ASSERT_TRUE(result.ok) << result.error;
+    EXPECT_TRUE(result.hasTopic(topic("Engine")));
+    EXPECT_FALSE(result.hasMessage(PJ_DATA_SOURCE_MESSAGE_WARNING, "not found"));
+  }
+
+  /// The data file and its dictionary sit in a folder with non-ASCII characters in its name. The host hands the
+  /// path over as UTF-8; a narrow open would read it in the ANSI code page on Windows and miss the file.
+  void checkNonAsciiFolderImports() {
+    const fs::path folder(u8"utf8_\u043f\u0443\u0442\u044c_\u98db\u884c");
+    const auto place = layOutOld(folder, folder, "Engine");
+    const auto result = runWith(old_ / place.data, json::array({"vehicle.dbc"}));
     ASSERT_TRUE(result.ok) << result.error;
     EXPECT_TRUE(result.hasTopic(topic("Engine")));
     EXPECT_FALSE(result.hasMessage(PJ_DATA_SOURCE_MESSAGE_WARNING, "not found"));

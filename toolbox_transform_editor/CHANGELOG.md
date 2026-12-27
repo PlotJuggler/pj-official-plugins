@@ -3,6 +3,52 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `toolbox_transform_editor/`.
 
+## [1.4.0] - 2026-12-20
+
+### Added
+- **Hold other inputs**: with two series or more, a check under the inputs runs the function at every sample of
+  `value`, with `v1`, `v2`... at their newest sample at or before it, so series sampled at different times no longer
+  give an empty result. Unchecked, the function runs only at the timestamps all the inputs share, as before. It needs
+  PlotJuggler 4.2.3 or later; an older one ignores it. Modify can switch it, and a formula an AI agent created with a
+  hold join opens with the check set.
+
+## [1.3.2] - 2026-12-08
+
+### Fixed
+- With two recordings loaded that both have a field of the same name, dropping that field from either one adds
+  an input that reads that recording, so the preview runs and Create is enabled; the same field from both is two
+  inputs. On a PlotJuggler that does not say which recording a field was dragged from, such a field is not added
+  and the status line says why. This applies to the batch inputs too.
+
+## [1.3.1] - 2026-11-26
+
+### Fixed
+- On Windows, a function library can be imported from and exported to a folder or file name that has non-ASCII characters (Cyrillic, Chinese, accents).
+
+## [1.3.0] - 2026-11-23
+
+### Added
+- **Text output**: a series function can return labels such as `"walking"` or `"standing"` instead of numbers
+  (PlotJuggler 4.2.0 and later; an older one says it cannot run text outputs). The State Transitions panel shows the
+  new series; plots do not. The preview plots each label at its index and names them on the status line. A series
+  opened for Modify keeps its choice: the host cannot switch a series between text and numbers, so the check is locked
+  there. A function saved to the library keeps its choice.
+- A custom topic made by someone else (an AI agent over MCP, another plugin) opens read-only: the pencil
+  shows its script, inputs and params with "Read-only: created by <owner>", and nothing can be edited,
+  previewed or created from it. A formula the editor can read shows its globals and function body as usual
+  and can be saved to the function library as a template. The manifest declares `custom_topics_viewer`, so
+  PlotJuggler hands these views only to an editor that shows them read-only (PlotJuggler 4.2.0 and later). The
+  script stays selectable, so it can be copied.
+
+## [1.2.2] - 2026-11-15
+
+### Fixed
+- Creating a series no longer recomputes the preview over the whole source just before the editor
+  closes, which shortens the pause after OK on long series.
+
+### Changed
+- Emphasised words in the help use DemiBold (600) instead of Bold, matching the app.
+
 ## [1.2.1] - 2026-10-27
 
 ### Fixed

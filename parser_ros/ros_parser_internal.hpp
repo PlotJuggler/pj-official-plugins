@@ -8,6 +8,7 @@
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <numbers>
+#include <optional>
 #include <pj_base/builtin/builtin_object.hpp>
 #include <pj_base/number_parse.hpp>
 #include <pj_grid_map/grid_map_transcoder.hpp>
@@ -15,6 +16,7 @@
 #include <pj_plugins/sdk/message_parser_plugin_base.hpp>
 #include <rosx_introspection/ros_parser.hpp>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -22,10 +24,6 @@
 #include "bound_field_cache.hpp"
 
 namespace ros_parser_detail {
-
-// ---------------------------------------------------------------------------
-// Quaternion to Roll-Pitch-Yaw conversion
-// ---------------------------------------------------------------------------
 
 struct RPY {
   double roll;
@@ -62,13 +60,108 @@ inline RPY quaternionToRPY(double x, double y, double z, double w) {
   return {roll, pitch, yaw};
 }
 
-// ---------------------------------------------------------------------------
-// Helper types
-// ---------------------------------------------------------------------------
+/// Appends a segment to a field-name buffer for one scope, and truncates the
+/// buffer back to its previous size when the scope ends (also on a throw).
+class PathSegment {
+ public:
+  PathSegment(std::string& path, std::string_view segment) : path_(path), size_(path.size()) {
+    path_.append(segment);
+  }
+  ~PathSegment() {
+    path_.resize(size_);
+  }
+  PathSegment(const PathSegment&) = delete;
+  PathSegment& operator=(const PathSegment&) = delete;
 
-struct FlattenedField {
-  std::string name;
-  PJ::sdk::ValueRef value;
+ private:
+  std::string& path_;
+  size_t size_;
+};
+
+/// The fields of the message being parsed, in the shape the write host takes.
+/// Slots, name strings and text storage are reused from message to message, so a
+/// steady stream allocates nothing here. String values point into `text_`, a deque
+/// (it never moves an element), and stay valid until the next clear().
+class FieldBuffer {
+ public:
+  void clear() {
+    size_ = 0;
+    text_size_ = 0;
+  }
+  /// A name id never handed out before. An id names exactly one string: the
+  /// caller that takes one never changes the string it stands for.
+  [[nodiscard]] uint64_t newNameId() {
+    return ++last_name_id_;
+  }
+  /// Every slot's name carries such an id, which lets BoundFieldCache skip
+  /// comparing names (nameIds()). `name_id`, when not 0, is the caller's id for
+  /// `name` (from newNameId()): a slot that holds that id already holds that
+  /// name, so it is neither compared nor copied. Otherwise the name is copied
+  /// only when it differs from the slot's, and a slot whose name changed without
+  /// a caller id gets a new id.
+  void add(std::string_view name, PJ::sdk::ValueRef value, uint64_t name_id = 0) {
+    if (size_ == fields_.size()) {
+      // name_ids_ grows first and to an exact size, so a throw at either step
+      // leaves it at least as long as fields_, and the next call completes it.
+      name_ids_.resize(size_ + 1);
+      fields_.emplace_back();
+    }
+    auto& field = fields_[size_];
+    auto& slot_id = name_ids_[size_];
+    if (name_id == 0 || slot_id != name_id) {
+      const bool renamed = slot_id == 0 || field.name != name;
+      if (renamed) {
+        field.name.assign(name);
+      }
+      if (name_id != 0) {
+        slot_id = name_id;
+      } else if (renamed) {
+        slot_id = newNameId();
+      }
+    }
+    field.value = value;
+    ++size_;
+  }
+  void addString(std::string_view name, std::string_view text, uint64_t name_id = 0) {
+    if (text_size_ == text_.size()) {
+      text_.emplace_back();
+    }
+    auto& stored = text_[text_size_++];
+    stored.assign(text);
+    add(name, std::string_view(stored), name_id);
+  }
+  void setValue(size_t i, PJ::sdk::ValueRef value) {
+    fields_[i].value = value;
+  }
+  [[nodiscard]] bool empty() const {
+    return size_ == 0;
+  }
+  [[nodiscard]] size_t size() const {
+    return size_;
+  }
+  [[nodiscard]] const PJ::sdk::NamedFieldValue& operator[](size_t i) const {
+    return fields_[i];
+  }
+  [[nodiscard]] const PJ::sdk::NamedFieldValue* begin() const {
+    return fields_.data();
+  }
+  [[nodiscard]] const PJ::sdk::NamedFieldValue* end() const {
+    return fields_.data() + size_;
+  }
+  [[nodiscard]] PJ::Span<const PJ::sdk::NamedFieldValue> span() const {
+    return {fields_.data(), size_};
+  }
+  [[nodiscard]] PJ::Span<const uint64_t> nameIds() const {
+    return {name_ids_.data(), size_};
+  }
+
+ private:
+  std::vector<PJ::sdk::NamedFieldValue> fields_;
+  std::vector<uint64_t> name_ids_;  ///< parallel to fields_ (at least as long); 0 = slot never named
+  uint64_t last_name_id_ = 0;
+  size_t size_ = 0;
+  std::deque<std::string> text_;
+  size_t text_size_ = 0;
 };
 
 inline PJ::sdk::ValueRef variantToValueRef(const RosMsgParser::Variant& variant) {
@@ -126,9 +219,7 @@ inline double valueRefAsDouble(const PJ::sdk::ValueRef& v) {
 }
 
 inline std::pair<double, bool> tryParseDouble(const std::string& s) {
-  // Strict whole-string parse: succeed only if every byte is consumed.
-  // PJ::parseNumber is locale-independent (unlike std::strtod, which respects
-  // LC_NUMERIC) and backs the float branch with fast_float.
+  // Whole-string parse; locale-independent, unlike std::strtod (LC_NUMERIC).
   if (auto val = PJ::parseNumber<double>(s)) {
     return {*val, true};
   }
@@ -137,13 +228,9 @@ inline std::pair<double, bool> tryParseDouble(const std::string& s) {
 
 /// Absolute nanoseconds -> seconds as a double, keeping the integral second exact.
 ///
-/// A plain `ts_ns * 1e-9` is NOT good enough for a stamp series: an epoch-scale
-/// value (~1.8e18 ns) is far beyond 2^53, so the conversion to double quantizes
-/// the result to ~200 ns steps — visible the moment anyone zooms into the series
-/// this exists to make plottable. Splitting the quotient from the remainder
-/// first keeps the seconds exact and the fraction full-resolution. Correct for
-/// negative stamps too: integer division and modulo both truncate toward zero in
-/// C++, so the two terms carry the same sign and sum to the right value.
+/// A plain `ts_ns * 1e-9` quantizes an epoch-scale stamp (~1.8e18 ns, beyond 2^53)
+/// to ~200 ns steps. Splitting quotient and remainder keeps the seconds exact; both
+/// truncate toward zero, so negative stamps sum correctly too.
 inline double nanosecondsToSeconds(int64_t ts_ns) {
   return static_cast<double>(ts_ns / 1000000000LL) + static_cast<double>(ts_ns % 1000000000LL) * 1e-9;
 }
@@ -158,17 +245,10 @@ inline std::string palStatisticsKey(const std::string& topic) {
   return topic;
 }
 
-// ---------------------------------------------------------------------------
-// RosParser
-// ---------------------------------------------------------------------------
-
 class RosParser : public PJ::MessageParserPluginBase {
  public:
-  /// Default-constructed. The class-level catalog (see catalog() below) holds
-  /// the schemas this plugin understands; bindSchema looks the bound type up
-  /// in the catalog and registers exactly one SchemaHandler tailored to it
-  /// (or a generic flatten handler when the bound type is unknown). No
-  /// per-instance handler table populated at construction time.
+  /// bindSchema looks the bound type up in catalog() and registers exactly one
+  /// SchemaHandler for it (the generic flatten handler for an unknown type).
   RosParser() = default;
 
   PJ::Status bindSchema(std::string_view type_name, PJ::Span<const uint8_t> schema) override;
@@ -176,48 +256,33 @@ class RosParser : public PJ::MessageParserPluginBase {
   PJ::Status loadConfig(std::string_view config_json) override;
   PJ::Status parse(PJ::Timestamp timestamp_ns, PJ::Span<const uint8_t> payload) override;
 
-  // ----- Class-level schema catalog -----
-  //
-  // Pure data, mirrors PJ::sdk::SchemaHandler field naming. Each entry
-  // holds member-function pointers describing what this plugin does for a
-  // given schema. bindSchema looks the entry up, binds the pointers to
-  // `this` via std::bind_front, and registers a single SchemaHandler.
-  // Per-instance handlers_ table ends up with one entry.
-  //
-  // Catalog is uniform: every entry uses the same `parse_scalars` field,
-  // whose value is a member-fn-ptr matching SchemaHandler::parse_scalars.
-  // For schemas served by an imperative handle*() void method, the entry
-  // points directly at the wrapVoidHandler<Handler> template instantiation
-  // — that gives a member-fn-ptr of the right shape, no per-entry
-  // wrapping logic needed at bind time.
+  // Per-schema member-function pointers, named after PJ::sdk::SchemaHandler.
+  // bindSchema binds them to `this` with std::bind_front. A schema served by an
+  // imperative handle*() void method points `parse_scalars` at the matching
+  // wrapVoidHandler<Handler> instantiation, which has the right signature.
   struct CatalogEntry {
-    // Catalog key reserved for the default (catch-all) entry. When
-    // bindSchema() looks up a schema name and finds no specific
-    // match, it resolves to the entry keyed by this value instead.
+    // Catalog key of the catch-all entry bindSchema falls back to.
     static constexpr const char* kDefault = "*";
 
     PJ::sdk::BuiltinObjectType object_type = PJ::sdk::BuiltinObjectType::kNone;
 
-    PJ::Expected<std::vector<PJ::sdk::NamedFieldValue>> (RosParser::*parse_scalars)(
-        PJ::Timestamp, PJ::Span<const uint8_t>) = nullptr;
+    PJ::Status (RosParser::*parse_scalars)(PJ::Timestamp, PJ::Span<const uint8_t>) = nullptr;
 
     PJ::Expected<PJ::sdk::ObjectRecord> (RosParser::*parse_object)(PJ::Timestamp, PJ::sdk::PayloadView) = nullptr;
   };
 
   static const std::unordered_map<std::string, CatalogEntry>& catalog();
 
-  // Configuration
   size_t max_array_size_ = 500;
   bool discard_large_arrays_ = false;
   bool use_embedded_timestamp_ = false;
   bool use_ros1_ = false;
-  // String-to-number conversion toggles applied at the
-  // `RosMsgParser::STRING` write path in flattenGeneric.
+  // String-to-number conversions at the `RosMsgParser::STRING` write path in flattenGeneric.
   bool boolean_strings_to_number_ = false;
   bool remove_suffix_from_strings_ = false;
   std::string topic_name_;
+  std::string pal_statistics_key_;  ///< palStatisticsKey(topic_name_)
 
-  // Schema state
   std::string type_name_;
   std::string schema_definition_;
   std::string schema_encoding_ = "ros2msg";
@@ -226,190 +291,182 @@ class RosParser : public PJ::MessageParserPluginBase {
   bool schema_bound_ = false;
   bool schema_compiled_ = false;
   bool has_header_ = false;
-  std::vector<std::string> quaternion_prefixes_;
+  // One geometry_msgs/Quaternion of the generic walk (not inside an array): the
+  // names its roll/pitch/yaw are computed from and written under, built once per
+  // schema, and where each component was found in the previous message.
+  struct QuaternionLeaves {
+    std::array<std::string, 4> component;  ///< <prefix>/x, /y, /z, /w
+    std::array<std::string, 3> angle;      ///< <prefix>/roll, /pitch, /yaw
+    std::array<uint64_t, 3> angle_id{};    ///< FieldBuffer name ids of `angle`
+    std::array<size_t, 4> index{};         ///< position of each component last time; checked by name
+  };
+  std::vector<QuaternionLeaves> quaternions_;
 
-  // visualization_msgs/Marker layout flags, sniffed from the bound .msg
-  // definition in bindSchema. The Marker wire layout gained a texture block
-  // (texture_resource / texture / uv_coordinates) and a mesh_file field in
-  // ROS 2 humble; EOL foxy/galactic and ROS 1 lack them. These gate the
-  // variable-tail decode so it stays aligned on every layout.
+  // visualization_msgs/Marker layout flags, sniffed from the bound .msg in bindSchema.
+  // ROS 2 humble and later carry a texture block (texture_resource / texture /
+  // uv_coordinates) and a mesh_file field; foxy/galactic and ROS 1 do not. They
+  // gate the variable-tail decode so it stays aligned on every layout.
   bool marker_has_texture_block_ = false;
   bool marker_has_mesh_file_ = false;
 
-  // Latches the one-time "trailing bytes" warning in parseYoloDetectionArray
-  // (#4): a corrupt-but-in-bounds count can desync the positional CDR decode
-  // without overrunning, so the try/catch never sees it. We warn once instead
-  // of throwing — a strict end-of-buffer check would risk rejecting valid
-  // frames on CDR alignment slack (no other handler asserts bytesLeft()==0).
+  // diagnostic_msgs/DiagnosticStatus: the order of its four leading fields as the
+  // bound schema declares them, read in compileBoundSchema. The standard order is
+  // level, name, message, hardware_id; Waymo's MCAP converter writes name first.
+  // Empty for a layout handleDiagnosticArray cannot follow: the generic walker binds.
+  enum class DiagField : uint8_t { kLevel, kName, kMessage, kHardwareId };
+  using DiagOrder = std::array<DiagField, 4>;
+  std::optional<DiagOrder> diag_order_ =
+      DiagOrder{DiagField::kLevel, DiagField::kName, DiagField::kMessage, DiagField::kHardwareId};
+
+  // Latches the one-time "trailing bytes" warning in parseYoloDetectionArray: a
+  // corrupt-but-in-bounds count can desync the positional CDR decode without
+  // overrunning, so the try/catch never sees it. It warns instead of throwing
+  // because a strict end-of-buffer check would reject valid frames on CDR
+  // alignment slack (no other handler asserts bytesLeft()==0).
   bool yolo_trailing_warned_ = false;
 
-  // Parse state
   std::optional<RosMsgParser::Parser> parser_;
   std::unique_ptr<RosMsgParser::Deserializer> deserializer_;
-  RosMsgParser::FlatMessage flat_msg_;
   PJ::Timestamp current_timestamp_ = 0;
 
-  // LaserScan -> PointCloud projector. One per parser instance (= per topic),
-  // so its cos/sin LUT — keyed on (ray_count, angle_min, angle_increment) —
-  // is computed once for a whole recording of a fixed scanner config.
+  // One per parser instance (= per topic): its cos/sin LUT, keyed on (ray_count,
+  // angle_min, angle_increment), is computed once per fixed scanner config.
   PJ::laser_scan::LaserScanProjector laser_projector_;
-  // Reusable parseLaserScan scratch (cleared per call): avoids two per-message
-  // heap allocations on the hot path, same pattern as owned_fields_ below.
+  // parseLaserScan scratch, reused across messages.
   std::vector<float> laserscan_ranges_scratch_;
   std::vector<float> laserscan_intensities_scratch_;
-  // grid_map_msgs/GridMap scratch: one float vector per layer, reused across
-  // messages so a 200x200x9 map does not reallocate nine arrays per frame.
+  // grid_map_msgs/GridMap scratch: one float vector per layer, reused across messages.
   std::vector<std::vector<float>> gridmap_layer_scratch_;
 
-  // Output accumulation
-  std::vector<FlattenedField> owned_fields_;
-  std::vector<PJ::sdk::NamedFieldValue> named_fields_;
-  std::deque<std::string> string_storage_;
+  FieldBuffer fields_;
+  // The scalar route of the bound schema; parse() calls it directly and appends
+  // fields_ as they are, without the copy the functional parseScalars returns.
+  PJ::Status (RosParser::*scalar_route_)(PJ::Timestamp, PJ::Span<const uint8_t>) = nullptr;
   // Direct ingest (parse / emitRecord) appends by handle through this cache.
   BoundFieldCache bound_field_cache_;
 
-  // Setup helpers
+  std::optional<DiagOrder> readDiagnosticLayout() const;
   PJ::Status compileBoundSchema(bool register_specialized_handler);
   void registerBoundSchemaHandler(const CatalogEntry& entry);
   // Resolve the catalog entry for a bound schema, applying topic-conditional
   // overrides (e.g. std_msgs/String on a robot_description topic -> RobotDescription).
   CatalogEntry selectCatalogEntry(const std::string& msg_type) const;
   void ensureDeserializer();
-  // Reads a CDR byte sequence (uint8[] / sequence<uint8>) and validates its
-  // wire-declared length against the bytes remaining in the message. NanoCDR's
-  // byte-sequence reader trusts the declared length and does not clamp it to the
-  // buffer (unlike the ROS1 deserializer and NanoCDR's own string reader): on a
-  // truncated/corrupt message it advances the cursor past the end and returns a span
-  // longer than the payload. Reading that span — or any field the handler reads
-  // after it, since the cursor is now past the end — is an out-of-bounds access.
-  // Throws std::runtime_error on overrun (matching the ROS1 reader) so the decode is
-  // aborted at once. Every object handler wraps its body in try/catch and the scalar
-  // void-handler path is guarded in wrapVoidHandler(), so the throw becomes an
-  // Expected error (no frame, no crash), never a std::terminate across the C ABI.
-  // Read all bulk uint8[] fields through this, never the deserializer directly.
+  // Reads a CDR byte sequence (uint8[]) and checks its declared length against the
+  // bytes left. NanoCDR's byte-sequence reader trusts the declared length (the ROS1
+  // deserializer and NanoCDR's string reader clamp it): on a truncated/corrupt
+  // message the cursor moves past the end, the returned span outruns the payload and
+  // every later read is out of bounds. Throws std::runtime_error on overrun; object
+  // handlers catch it and wrapVoidHandler() guards the scalar path, so it becomes an
+  // Expected error, never a std::terminate across the C ABI. Read all bulk uint8[]
+  // fields through this, never the deserializer directly.
   RosMsgParser::Span<const uint8_t> readByteSequence();
   void detectSchemaFeatures();
   void findQuaternionPrefixes(
       const RosMsgParser::ROSMessage* msg, const std::string& prefix, const RosMsgParser::RosMessageLibrary& lib);
 
-  // Field accumulation helpers
-  void addField(const std::string& name, double value);
-  void addField(const std::string& name, PJ::sdk::ValueRef value);
-  void addStringField(const std::string& name, const std::string& value);
+  void addField(std::string_view name, double value);
+  void addField(std::string_view name, PJ::sdk::ValueRef value);
+  void addStringField(std::string_view name, std::string_view value);
 
-  // Emit record
   PJ::Status emitRecord(PJ::Timestamp ts);
 
-  // Header helpers
   struct HeaderData {
     uint32_t seq = 0;
-    // Seconds since the epoch. Signed and 64-bit so BOTH wire encodings fit
-    // losslessly: ROS 2's builtin_interfaces/Time.sec is an int32 (pre-1970 and
-    // relative stamps are legal and do occur), while ROS 1's ros::Time.sec is a
-    // uint32 whose upper half would overflow an int32.
+    // Seconds since the epoch. Signed 64-bit to fit both wire encodings: ROS 2's
+    // Time.sec is an int32 (pre-1970 and relative stamps occur), ROS 1's is a uint32.
     int64_t sec = 0;
     uint32_t nsec = 0;
     std::string frame_id;
   };
 
-  HeaderData readHeader();
+  // Valid until the next readHeader(); copy it to keep it longer.
+  const HeaderData& readHeader();
+  HeaderData header_;
+  // Per-message scratch of the specialized handlers, reused for its capacity.
+  std::string child_frame_id_;
+  std::vector<std::string> joint_names_;
+  std::vector<double> joint_positions_;
+  std::vector<double> joint_velocities_;
+  std::vector<double> joint_efforts_;
+  std::string diag_name_;
+  std::string diag_message_text_;
+  std::string diag_hardware_id_;
+  std::string diag_key_;
+  std::string diag_value_;
+  // DiagnosticArray name -> {message it was last seen in, times seen there}.
+  std::unordered_map<std::string, std::pair<uint64_t, int>> diag_seen_;
+  uint64_t diag_message_ = 0;
+  std::vector<double> statistics_values_;  ///< PAL / TSL values of one message
+  // Reads an array length and checks it against the bytes left, given the
+  // smallest wire size of one element, before anything is sized from it:
+  // scratch vectors live as long as the parser, so a corrupt count must not
+  // stay resident. Throws std::runtime_error (a decode error) on overrun.
+  size_t readArrayCount(size_t min_element_wire_size);
   void emitHeader(const HeaderData& h);
 
-  // Reads a BARE stamp (sec, nsec) at the cursor — the head of the
-  // foxglove_msgs schemas, which carry a raw time instead of a std_msgs/Header
-  // — and returns it as absolute nanoseconds. Adopts it as current_timestamp_
-  // under the usual use_embedded_timestamp_ && ts_ns > 0 contract, so every
-  // bare-time schema behaves like readHeader(). Same signedness split as the
-  // header stamp: ROS 2 builtin_interfaces/Time.sec is int32, ROS 1 ros::Time
-  // (`time` in the .msg) is uint32.
+  // Reads a BARE stamp (sec, nsec) at the cursor, the head of the foxglove_msgs
+  // schemas (a raw time instead of a std_msgs/Header), and returns absolute
+  // nanoseconds. Adopts it as current_timestamp_ under the same
+  // use_embedded_timestamp_ && ts_ns > 0 contract as readHeader(). Same sec
+  // signedness split as HeaderData: int32 on ROS 2, uint32 on ROS 1.
   int64_t readBareTime();
 
-  // Composition parse helpers (used by specialization handlers)
-  void parseVector3(const std::string& prefix);
-  void parsePoint(const std::string& prefix);
-  void parseQuaternion(const std::string& prefix);
+  // Composition helpers of the specialized handlers. Field names are built in the
+  // reused buffer path_: each helper appends `segment` for its own fields and
+  // truncates it on return (PathSegment). A handler sets path_ to its prefix
+  // (usually empty) once, then calls them.
+  void addFieldAt(std::string_view segment, double value);
+  void parseVector3(std::string_view segment);
+  void parsePoint(std::string_view segment);
+  void parseQuaternion(std::string_view segment);
   template <size_t N>
-  void parseCovariance(const std::string& prefix);
-  void parseTwist(const std::string& prefix);
-  void parsePose(const std::string& prefix);
-  // Emits an already-read Pose under `prefix` exactly as parsePose does
+  void parseCovariance(std::string_view segment);
+  void parseTwist(std::string_view segment);
+  void parsePose(std::string_view segment);
+  // Emits an already-read Pose under `segment` exactly as parsePose does
   // (position x/y/z, orientation x/y/z/w + roll/pitch/yaw).
-  void emitPose(const std::string& prefix, const PJ::sdk::Pose& pose);
-  void parseTransform(const std::string& prefix);
-  void parsePoseWithCovariance(const std::string& prefix);
-  void parseTwistWithCovariance(const std::string& prefix);
+  void emitPose(std::string_view segment, const PJ::sdk::Pose& pose);
+  void parseTransform(std::string_view segment);
+  void parsePoseWithCovariance(std::string_view segment);
+  void parseTwistWithCovariance(std::string_view segment);
+  std::string path_;  ///< field-name buffer of the specialized handlers
 
-  // ----- Canonical-object handlers (route: parseScalars / parseObject) -----
-  //
-  // Each schema maps one ROS canonical type to its sdk::X counterpart via
-  // a single parse<X>() entry point that returns a BuiltinObject ready
-  // for ObjectStore ingestion. The scalar-side companion is shared across
-  // all object-bearing schemas: parseScalarsDiscardingLargeArrays() reuses
-  // the generic flattenGeneric path with a forced DISCARD_LARGE_ARRAYS
-  // policy, so the bulk byte payload (data[]) is dropped automatically and
-  // we keep only the small metadata as scalar columns. No per-schema
-  // hand-written scalar walker.
+  // Canonical-object handlers: each parse<X>() returns the object for one ROS schema.
+  // The scalar side of most is parseScalarsDiscardingLargeArrays(): the generic
+  // flatten with DISCARD_LARGE_ARRAYS forced, so the bulk data[] is dropped and only
+  // the small metadata stays as columns.
+  PJ::Status parseScalarsDiscardingLargeArrays(PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
 
-  // Shared scalar-side handler registered by every object-bearing schema.
-  PJ::Expected<std::vector<PJ::sdk::NamedFieldValue>> parseScalarsDiscardingLargeArrays(
-      PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
+  // Default scalar route: flattenGeneric over any schema rosx_introspection knows,
+  // honoring the configured array policy. Serves every type not in the catalog.
+  PJ::Status parseScalarsGeneric(PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
 
-  // Default-handler scalar route. Walks any ROS message whose schema is
-  // known via rosx_introspection (flattenGeneric) and harvests all fields
-  // honoring the user-configured array policy. Registered as the default
-  // SchemaHandler in the constructor — fires for every type name not in
-  // the specific table.
-  PJ::Expected<std::vector<PJ::sdk::NamedFieldValue>> parseScalarsGeneric(
-      PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
+  // Slim scalar route for object-only schemas (markers): returns an EMPTY field set.
+  // Without a parse_scalars, parseScalars fails and the push aborts on non-kPureLazy
+  // ingest policies (e.g. live sources, which set no override); with it the object
+  // reaches the ObjectStore under any policy.
+  PJ::Status parseScalarsObjectOnly(PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
 
-  // Slim scalar route for object-only schemas (markers) that carry no
-  // meaningful scalar columns. Returns an EMPTY field set: enough for the
-  // host's eager-scalar ingest path (parse() returns ok on empty fields) to
-  // succeed so the canonical object still reaches the ObjectStore under ANY
-  // ObjectIngestPolicy — not only kPureLazy. Without a parse_scalars, an
-  // object-only handler makes parseScalars fail and the message push aborts on
-  // non-kPureLazy policies (e.g. live streaming sources, which set no override).
-  PJ::Expected<std::vector<PJ::sdk::NamedFieldValue>> parseScalarsObjectOnly(
-      PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
-
-  // ----- Slim direct-CDR scalar routes -----
-  //
-  // Shared prologue for every hand-written scalar route that reads the CDR wire
-  // directly (no rosx_introspection flatten): resets the field accumulators —
-  // emitHeader()/addStringField() write into owned_fields_ + string_storage_ —
-  // seeds current_timestamp_ with the host time, and points the deserializer at
-  // the payload. Mirrors the setup half of wrapVoidHandler().
+  // Shared prologue of the hand-written scalar routes that read the CDR wire directly:
+  // clears fields_, seeds current_timestamp_ with the host time and points the
+  // deserializer at the payload. The setup half of wrapVoidHandler().
   void beginDirectScalarRead(PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
 
-  // Copies owned_fields_ into the vector shape parse_scalars returns. The
-  // string_view values keep pointing into string_storage_, which stays alive
-  // until the next parse on this instance — the same lifetime contract
-  // parseScalarsGeneric and wrapVoidHandler already rely on.
-  std::vector<PJ::sdk::NamedFieldValue> harvestOwnedFields() const;
+  // Emits just the emitHeader() series, for object-bearing schemas that lead with a
+  // std_msgs/Header and carry nothing else worth plotting: visualization_msgs/Marker
+  // and point_cloud_interfaces/CompressedPointCloud2 (compressed blob, no point count).
+  PJ::Status parseHeaderOnlyScalars(PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
 
-  // Header-only scalar route: emits just the emitHeader() series. For
-  // object-bearing schemas that lead with a std_msgs/Header but carry nothing
-  // else worth plotting — visualization_msgs/Marker and
-  // point_cloud_interfaces/CompressedPointCloud2 (whose blob is compressed, so
-  // no point count can be measured from it).
-  PJ::Expected<std::vector<PJ::sdk::NamedFieldValue>> parseHeaderOnlyScalars(
-      PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
+  // sensor_msgs/PointCloud2: the header series plus /num_points = len(data) / point_step,
+  // the points actually present, NOT the width*height the producer declares. Avoids a
+  // full schema walk per message for a flatten whose bulk data[] is dropped anyway.
+  PJ::Status parsePointCloud2Scalars(PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
 
-  // sensor_msgs/PointCloud2: the header series plus /num_points, measured as
-  // len(data) / point_step — the points actually present, NOT the width*height
-  // the producer declares. A full introspection flatten of a cloud is worthless
-  // as time series (the bulk data[] is dropped anyway) and costs an entire
-  // schema walk per message.
-  PJ::Expected<std::vector<PJ::sdk::NamedFieldValue>> parsePointCloud2Scalars(
-      PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
-
-  // foxglove_msgs/CompressedPointCloud: leads with a BARE
-  // builtin_interfaces/Time (NOT a std_msgs/Header — readHeader() must not be
-  // used, its ROS1 seq branch would consume the wrong word), then frame_id.
-  // Emits /timestamp + /frame_id; the wire carries no point count (the cloud is
-  // an opaque compressed blob), so there is nothing else to emit.
-  PJ::Expected<std::vector<PJ::sdk::NamedFieldValue>> parseFoxgloveCompressedPointCloudScalars(
-      PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
+  // foxglove_msgs/CompressedPointCloud: leads with a BARE builtin_interfaces/Time, not a
+  // std_msgs/Header (readHeader() would misread the word its ROS1 seq branch consumes),
+  // then frame_id. Emits /timestamp + /frame_id only: the compressed blob has no point count.
+  PJ::Status parseFoxgloveCompressedPointCloudScalars(PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
 
   // sensor_msgs/Image
   PJ::Expected<PJ::sdk::ObjectRecord> parseImage(PJ::Timestamp ts, PJ::sdk::PayloadView payload);
@@ -452,6 +509,18 @@ class RosParser : public PJ::MessageParserPluginBase {
   // builtin_interfaces/Time (not a Header), then frame_id, then the poses.
   PJ::Expected<PJ::sdk::ObjectRecord> parseFoxglovePosesInFrame(PJ::Timestamp ts, PJ::sdk::PayloadView payload);
 
+  // rcl_interfaces/Log (ROS 2) and rosgraph_msgs/Log (ROS 1) -> sdk::Log. Dual
+  // route: keeps the generic scalar flatten alongside the object.
+  PJ::Expected<PJ::sdk::ObjectRecord> parseLogObject(PJ::Timestamp ts, PJ::sdk::PayloadView payload);
+
+  // foxglove_msgs/Log, mavros_msgs/StatusText, px4_msgs/LogMessage and
+  // px4_msgs/MavlinkLog -> sdk::Log. Same dual route as parseLogObject.
+  PJ::Expected<PJ::sdk::ObjectRecord> parseFoxgloveLogObject(PJ::Timestamp ts, PJ::sdk::PayloadView payload);
+  PJ::Expected<PJ::sdk::ObjectRecord> parseStatusTextLogObject(PJ::Timestamp ts, PJ::sdk::PayloadView payload);
+  PJ::Expected<PJ::sdk::ObjectRecord> parsePx4LogMessageObject(PJ::Timestamp ts, PJ::sdk::PayloadView payload);
+  PJ::Expected<PJ::sdk::ObjectRecord> parsePx4MavlinkLogObject(PJ::Timestamp ts, PJ::sdk::PayloadView payload);
+  PJ::Expected<PJ::sdk::ObjectRecord> parsePx4Log(PJ::Timestamp ts, PJ::sdk::PayloadView payload, bool severity_first);
+
   // geometry_msgs/PoseStamped -> sdk::PosesInFrame (single element). Dual route:
   // keeps its per-axis scalar flatten (handlePoseStamped) alongside the object.
   PJ::Expected<PJ::sdk::ObjectRecord> parsePoseStampedObject(PJ::Timestamp ts, PJ::sdk::PayloadView payload);
@@ -465,6 +534,25 @@ class RosParser : public PJ::MessageParserPluginBase {
   // frame_id + stamp; each PoseStamped's own header is read and dropped (a
   // PosesInFrame is one frame at one instant).
   PJ::Expected<PJ::sdk::ObjectRecord> parsePath(PJ::Timestamp ts, PJ::sdk::PayloadView payload);
+
+  // geometry_msgs/PoseWithCovarianceStamped -> sdk::PosesInFrame (single element; the
+  // covariance stays on the generic scalar route).
+  PJ::Expected<PJ::sdk::ObjectRecord> parsePoseWithCovarianceStampedObject(
+      PJ::Timestamp ts, PJ::sdk::PayloadView payload);
+
+  // nav2_msgs/ParticleCloud -> sdk::PosesInFrame, one pose per particle (weights dropped).
+  PJ::Expected<PJ::sdk::ObjectRecord> parseParticleCloud(PJ::Timestamp ts, PJ::sdk::PayloadView payload);
+
+  // geometry_msgs/PolygonStamped -> sdk::SceneEntities: one frame-locked entity holding a
+  // closed line loop through the points.
+  PJ::Expected<PJ::sdk::ObjectRecord> parsePolygonStamped(PJ::Timestamp ts, PJ::sdk::PayloadView payload);
+
+  // nav2_msgs/Costmap -> sdk::OccupancyGrid. Costs 0..255 are translated to occupancy
+  // percent with nav2's own costmap publisher table, so the cells are newly generated and owned.
+  PJ::Expected<PJ::sdk::ObjectRecord> parseNav2Costmap(PJ::Timestamp ts, PJ::sdk::PayloadView payload);
+
+  // nav2_msgs/CostmapUpdate -> sdk::OccupancyGridUpdate, costs translated like parseNav2Costmap.
+  PJ::Expected<PJ::sdk::ObjectRecord> parseNav2CostmapUpdate(PJ::Timestamp ts, PJ::sdk::PayloadView payload);
 
   // nav_msgs/OccupancyGrid -> sdk::OccupancyGrid (byte-backed, zero-copy cells)
   PJ::Expected<PJ::sdk::ObjectRecord> parseOccupancyGrid(PJ::Timestamp ts, PJ::sdk::PayloadView payload);
@@ -481,8 +569,7 @@ class RosParser : public PJ::MessageParserPluginBase {
   // GridMapInfo scalars (resolution, lengths, pose), /num_layers and the
   // /size_x, /size_y read from the first layer's layout. The float arrays are
   // never walked.
-  PJ::Expected<std::vector<PJ::sdk::NamedFieldValue>> parseGridMapScalars(
-      PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
+  PJ::Status parseGridMapScalars(PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
 
   // foxglove_msgs/Grid -> sdk::GridMap (zero-copy view of data[], anchored to
   // the payload). Leads with a BARE time (readBareTime), not a Header.
@@ -490,8 +577,7 @@ class RosParser : public PJ::MessageParserPluginBase {
 
   // Slim scalar companion for foxglove_msgs/Grid: /timestamp, /frame_id,
   // /column_count, /row_count (derived), strides and /data_size.
-  PJ::Expected<std::vector<PJ::sdk::NamedFieldValue>> parseFoxgloveGridScalars(
-      PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
+  PJ::Status parseFoxgloveGridScalars(PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
 
   // Reads the whole grid_map_msgs/GridMap body after the deserializer has
   // been positioned at the start of the message. `center` receives the full
@@ -522,14 +608,12 @@ class RosParser : public PJ::MessageParserPluginBase {
   PJ::Expected<PJ::sdk::ObjectRecord> parseMarkerArray(PJ::Timestamp ts, PJ::sdk::PayloadView payload);
 
   // yolo_msgs/DetectionArray -> sdk::ImageAnnotations (boxes, labels, mask
-  // outline, 2D keypoints). Third-party message, net-new — see YOLO_NOTES.md.
+  // outline, 2D keypoints). Third-party message; see YOLO_NOTES.md.
   PJ::Expected<PJ::sdk::ObjectRecord> parseYoloDetectionArray(PJ::Timestamp ts, PJ::sdk::PayloadView payload);
 
-  // Slim scalar companion for yolo_msgs/DetectionArray: emits `num_detections`
-  // so the object ingests under ANY policy (see parseScalarsObjectOnly) and
-  // gives a useful plottable count. parse_object is unchanged.
-  PJ::Expected<std::vector<PJ::sdk::NamedFieldValue>> parseYoloScalars(
-      PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
+  // Slim scalar companion for yolo_msgs/DetectionArray: emits `num_detections`, so the
+  // object ingests under ANY policy (see parseScalarsObjectOnly).
+  PJ::Status parseYoloScalars(PJ::Timestamp ts, PJ::Span<const uint8_t> payload);
 
   // Reads one visualization_msgs/Marker from the deserializer at the current
   // cursor and appends the resulting entity (ADD/MODIFY) or deletion
@@ -546,29 +630,17 @@ class RosParser : public PJ::MessageParserPluginBase {
   // object handlers (PoseArray / foxglove PosesInFrame / PoseStamped / Path).
   PJ::sdk::Pose readPose();
 
-  // ----- Specialized scalar handlers -----
-  //
-  // Each one walks a specific ROS message type and pushes its decoded fields
-  // into owned_fields_ via addField/addStringField. They are imperative
-  // (return void, side-effect on the parser's accumulators).
-  //
-  // wrapVoidHandler<Handler> is a member-function template that decorates
-  // such a handler with the standard setup + harvest boilerplate, yielding
-  // a member function whose signature matches PJ::sdk::SchemaHandler
-  // ::parse_scalars exactly. Each instantiation has its own member-fn-ptr
-  // address: write `&RosParser::wrapVoidHandler<&RosParser::handleImu>`
-  // and you have a parse_scalars callable suitable for direct catalog
-  // registration.
+  // Specialized scalar handlers: each walks one ROS message type and pushes its fields
+  // into fields_ via addField/addStringField. wrapVoidHandler<Handler> adds the setup
+  // boilerplate and yields a member function with the SchemaHandler::parse_scalars
+  // signature, e.g. `&RosParser::wrapVoidHandler<&RosParser::handleImu>`.
   template <void (RosParser::*Handler)()>
-  PJ::Expected<std::vector<PJ::sdk::NamedFieldValue>> wrapVoidHandler(
-      PJ::Timestamp ts, PJ::Span<const uint8_t> payload) {
+  PJ::Status wrapVoidHandler(PJ::Timestamp ts, PJ::Span<const uint8_t> payload) {
     if (!parser_.has_value()) {
       return PJ::unexpected(std::string("no schema bound"));
     }
     ensureDeserializer();
-    owned_fields_.clear();
-    string_storage_.clear();
-    named_fields_.clear();
+    fields_.clear();
     current_timestamp_ = ts;
     // The object handlers each carry their own try/catch; the scalar void handlers
     // do not, and this wrapper is the C-ABI-facing entry for them. A CDR decode
@@ -580,12 +652,7 @@ class RosParser : public PJ::MessageParserPluginBase {
     } catch (const std::exception& e) {
       return PJ::unexpected(std::string("ROS scalar decode error: ") + e.what());
     }
-    std::vector<PJ::sdk::NamedFieldValue> out;
-    out.reserve(owned_fields_.size());
-    for (const auto& f : owned_fields_) {
-      out.push_back({.name = f.name, .value = f.value});
-    }
-    return out;
+    return PJ::okStatus();
   }
 
   void handleEmpty();
@@ -605,23 +672,34 @@ class RosParser : public PJ::MessageParserPluginBase {
   void handleTSLDefinition();
   void handleTSLValues();
 
-  // Generic path
-  void flattenGeneric(PJ::Span<const uint8_t> payload);
+  // Generic path. An error when the payload does not deserialize against the bound schema.
+  PJ::Status flattenGeneric(PJ::Span<const uint8_t> payload);
+  // Name of the value at walk position `index`. Rendered only when `leaf`
+  // (schema node + array indexes + @key suffixes) differs from the leaf seen
+  // at that position in the previous message; otherwise the cached name.
+  struct CachedLeaf {
+    RosMsgParser::FieldLeaf leaf;
+    std::string name;
+    uint64_t name_id = 0;  ///< fields_.newNameId() at every rendering, so it names this exact string
+  };
+  const CachedLeaf& leafName(size_t index, const RosMsgParser::FieldLeaf& leaf);
+  std::vector<CachedLeaf> leaf_names_;  ///< by walk position; cleared with each new parser_
   void addQuaternionRPY();
 };
 
-// parseCovariance is a template — define it here.
 template <size_t N>
-void RosParser::parseCovariance(const std::string& prefix) {
+void RosParser::parseCovariance(std::string_view segment) {
+  static_assert(N <= 10, "cell names are built from single-digit indexes");
   std::array<double, N * N> cov{};
   for (auto& val : cov) {
     val = deserializer_->deserialize(RosMsgParser::FLOAT64).convert<double>();
   }
+  PathSegment matrix(path_, segment);
   for (size_t i = 0; i < N; i++) {
     for (size_t j = i; j < N; j++) {
-      size_t index = i * N + j;
-      std::string name = prefix + "/[" + std::to_string(i) + ";" + std::to_string(j) + "]";
-      addField(name, cov[index]);
+      // "/[i;j]": the upper triangle, row-major.
+      const std::array<char, 6> cell = {'/', '[', static_cast<char>('0' + i), ';', static_cast<char>('0' + j), ']'};
+      addFieldAt(std::string_view(cell.data(), cell.size()), cov[i * N + j]);
     }
   }
 }

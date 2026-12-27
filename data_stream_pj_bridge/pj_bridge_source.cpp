@@ -1,7 +1,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <cstdio>
 #include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -9,6 +8,7 @@
 #include <pj_base/sdk/data_source_patterns.hpp>
 #include <pj_plugins/sdk/parser_array_policy.hpp>
 #include <pj_plugins/sdk/streaming_source.hpp>
+#include <pj_websocket/source_connection.hpp>
 #include <set>
 #include <string>
 #include <string_view>
@@ -18,7 +18,6 @@
 #include "pj_bridge_manifest.hpp"
 #include "pj_bridge_protocol.hpp"
 #include "pj_bridge_topic_subscription.hpp"
-#include "pj_bridge_websocket.hpp"
 
 namespace {
 
@@ -26,24 +25,40 @@ using namespace PJ::BridgeProtocol;
 
 class PjBridgeSource : public PJ::StreamSourceBase {
  public:
-  explicit PjBridgeSource(BridgeConnectionOptions options = {}) : dialog_(options), options_(options) {}
+  explicit PjBridgeSource(BridgeConnectionOptions options = {})
+      : dialog_(options),
+        options_(options),
+        connection_(
+            {.name = "PJ bridge",
+             .connect = options.connect,
+             .reconnect = std::nullopt,  // a lost connection stops the stream
+             .inbound_queue_bytes = options.inbound_queue_bytes},
+            {[this](bool /*reconnected: never, a loss is fatal*/) { beginDiscovery(); },
+             [this](const std::string& text) { onTextMessage(text); },
+             [this](std::string&& frame) { onBinaryFrame(frame); },
+             [this](PJ::DataSourceMessageLevel level, const std::string& message) {
+               runtimeHost().reportMessage(level, message);
+             }}) {}
+
+  /// The default services, plus the optional settings store the dialog remembers its last URL in.
+  PJ::Status bind(PJ::sdk::ServiceRegistry services) override {
+    auto status = StreamSourceBase::bind(services);
+    dialog_.endpoint().bind(services);
+    return status;
+  }
 
   PJ_borrowed_dialog_t getDialog() override {
     return PJ::borrowDialog(dialog_);
   }
 
   uint64_t extraCapabilities() const override {
-    // kCapabilitySupportsPause keeps the connection-global pause()/resume() wire
-    // commands the host toolbar drives; kCapabilityPerTopicPause adds the
-    // demand-driven per-topic subscription control (pj.topic_subscription.v1).
+    // SupportsPause: the host toolbar's connection-global pause()/resume(). PerTopicPause: demand-driven per-topic
+    // subscription (pj.topic_subscription.v1).
     return PJ::kCapabilityDelegatedIngest | PJ::kCapabilityHasDialog | PJ::kCapabilitySupportsPause |
            PJ::kCapabilityPerTopicPause;
   }
 
-  /// pj.topic_subscription.v1 (host -> plugin): the host pushes the full active-
-  /// topic set here (see setActiveTopicsThunk). Every other extension id is
-  /// unknown -> nullptr, the default DataSourcePluginBase::pluginExtension()
-  /// behavior for a host that doesn't ask for this one.
+  /// pj.topic_subscription.v1: the host pushes the full active-topic set here (see setActiveTopicsThunk).
   const void* pluginExtension(std::string_view id) override {
     if (id == PJ_TOPIC_SUBSCRIPTION_EXTENSION_V1) {
       static const PJ_topic_subscription_v1_t ext{sizeof(PJ_topic_subscription_v1_t), &setActiveTopicsThunk};
@@ -52,20 +67,15 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     return nullptr;
   }
 
-  /// Remembered while connecting; beginDiscovery() applies it once the socket opens.
+  /// Any thread: the next onPoll() tells the server, once the connection is open, so the host
+  /// must keep polling while paused (PJ4's worker loop polls until stop).
   PJ::Status pause() override {
     paused_ = true;
-    if (socket_ && socket_->isOpen()) {
-      socket_->sendText(buildRequest("pause", generateRequestId()));
-    }
     return PJ::okStatus();
   }
 
   PJ::Status resume() override {
     paused_ = false;
-    if (socket_ && socket_->isOpen()) {
-      socket_->sendText(buildRequest("resume", generateRequestId()));
-    }
     return PJ::okStatus();
   }
 
@@ -77,8 +87,8 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     if (!dialog_.loadConfig(config_json)) {
       return PJ::unexpected(
           std::string(
-              "invalid config: expected a JSON object with a ws:// or wss:// \"url\", or "
-              "\"address\" and \"port\""));
+              "invalid config: expected a JSON object with a ws:// or wss:// \"url\" (or the legacy "
+              "\"address\" and \"port\")"));
     }
     return PJ::okStatus();
   }
@@ -89,13 +99,11 @@ class PjBridgeSource : public PJ::StreamSourceBase {
       return PJ::unexpected("invalid dialog config");
     }
 
-    endpoint_ = dialog_.endpoint();
     array_limit_ = PJ::sdk::arrayLimitFromJson(cfg);
     use_timestamp_ = cfg.value("use_timestamp", false);
 
-    // Read the saved topic selection. On a legacy host this is the subscribe
-    // set (exactly as before); on a demand-capable host it is only an OPTIONAL
-    // advertise filter (empty = advertise everything).
+    // The saved selection is the subscribe set on a legacy host; on a demand-capable host only an optional advertise
+    // filter (empty = advertise everything).
     selected_topics_.clear();
     if (cfg.contains("topics") && cfg["topics"].is_array()) {
       for (const auto& t : cfg["topics"]) {
@@ -110,42 +118,26 @@ class PjBridgeSource : public PJ::StreamSourceBase {
       }
     }
 
-    // Adopt the dialog's connection when it hands over an open one (one socket serves both
-    // dialog and streaming, as in the original plugin); otherwise connect fresh, e.g. for a
-    // configured start without the dialog. Either way start() returns before the connection
-    // completes: onPoll() drives connecting -> discovery -> streaming.
-    phase_ = ConnectionPhase::kConnecting;
-    auto handoff = dialog_.takeConnection();
-    const bool adopted = handoff.socket && handoff.socket->isOpen();
+    // One socket serves dialog and streaming: adopt the dialog's open connection, else connect fresh (configured start
+    // without the dialog). Either way start() returns before the connection completes; onPoll() drives
+    // connecting -> discovery -> streaming.
+    const bool adopted = connection_.adopt(dialog_.takeConnection());
     if (adopted) {
-      socket_ = std::move(handoff.socket);
-      events_ = std::move(handoff.events);
-      // Seed the advertise catalog from the topics the dialog already discovered, so demand mode
-      // can list them immediately instead of waiting for our own get_topics round-trip.
-      // Discarded if the host turns out to be legacy.
+      // Lets demand mode list topics before our own get_topics round-trip; discarded on a legacy host.
       for (auto& info : dialog_.allDiscoveredTopics()) {
         advertised_topics_[info.name] = std::move(info);
       }
-    } else {
-      events_ = std::make_shared<BridgeEventQueue>(options_.inbound_queue_bytes);
-      socket_ = std::make_unique<BridgeWebSocket>();
-      if (auto status = socket_->start(endpoint_, events_); !status) {
-        return PJ::unexpected("failed to connect to PJ bridge at " + endpoint_ + ": " + status.error());
-      }
-      connect_deadline_ = Clock::now() + options_.connect;
+    } else if (auto status = connection_.start(dialog_.endpoint().str()); !status) {
+      return status;
     }
 
-    // Demand mode is decided ONCE per start by the first notify_available_topics
-    // attempt: a host that lacks the tail slot (old PJ4) returns an error, so a
-    // new plugin degrades to the legacy selection-driven subscribe path below,
-    // byte-for-byte. A host that accepts it drives subscriptions solely through
+    // Decided once per start by the first notify_available_topics attempt: a host without the tail slot returns an
+    // error and the selection-driven legacy subscribe path is used; otherwise subscriptions are driven solely through
     // pj.topic_subscription.v1 (see onPoll / applyDesiredTopics).
     demand_mode_ = static_cast<bool>(refreshAdvertisedTopics());
 
     if (!demand_mode_) {
-      // --- Legacy host: preserve the original behavior. ---
-      // The dialog seed is only for demand mode; drop it so the legacy schema
-      // lookup resolves from selected_topics_ alone.
+      // The dialog seed is for demand mode only: legacy schema lookup must resolve from selected_topics_ alone.
       advertised_topics_.clear();
       if (selected_topics_.empty()) {
         runtimeHost().reportMessage(
@@ -156,49 +148,45 @@ class PjBridgeSource : public PJ::StreamSourceBase {
       }
     }
 
-    if (adopted) {
-      beginDiscovery();
-    }
     return PJ::okStatus();
   }
 
   PJ::Status onPoll() override {
-    pumpEvents();
-    if (phase_ == ConnectionPhase::kConnecting && Clock::now() >= connect_deadline_) {
-      failConnection("timed out");
+    // A failed or lost connection stops the stream.
+    if (auto status = connection_.poll(); !status) {
+      return status;
     }
-    if (!fatal_error_.empty()) {
-      return PJ::unexpected(fatal_error_);  // stops the stream; latched until stop()
-    }
-    if (phase_ == ConnectionPhase::kConnecting) {
+    if (!connection_.isOpen()) {
       return PJ::okStatus();  // nothing can be sent yet; host commands wait in their slot
     }
-    if (phase_ == ConnectionPhase::kDiscovery && !demand_mode_) {
+    if (const bool paused = paused_; paused != server_paused_) {
+      server_paused_ = paused;
+      connection_.sendText(buildRequest(paused ? "pause" : "resume", generateRequestId()));
+    }
+    if (awaiting_subscribe_response_) {
       if (subscribe_response_received_) {
-        phase_ = ConnectionPhase::kStreaming;
+        awaiting_subscribe_response_ = false;
       } else if (Clock::now() >= subscribe_deadline_) {
         runtimeHost().reportMessage(
             PJ::DataSourceMessageLevel::kWarning, "Subscribe response not received; parsers may lack schemas");
-        phase_ = ConnectionPhase::kStreaming;
+        awaiting_subscribe_response_ = false;
       }
     }
 
-    // Heartbeat: send every ~1s (30 polls at 33ms each)
+    // ~1 s: 30 polls at 33 ms
     if (++heartbeat_tick_ >= 30) {
       heartbeat_tick_ = 0;
-      socket_->sendText(buildRequest("heartbeat", generateRequestId()));
+      connection_.sendText(buildRequest("heartbeat", generateRequestId()));
     }
 
     if (demand_mode_) {
-      // Re-advertise + reconcile only on a genuine advertise delta, so a
-      // desired-but-not-yet-advertised topic subscribes as soon as the server
-      // announces it (topics_changed) without waiting for another host command.
+      // Only on a real advertise delta, so a desired-but-not-yet-advertised topic subscribes as soon as the server
+      // announces it, without waiting for another host command.
       if (advertise_dirty_) {
         advertise_dirty_ = false;
         refreshAdvertisedTopicsAndWarn();
         reconcileSubscriptions();
       }
-      // Apply the host's latest desired active-topic set, if it wrote one.
       applyDesiredTopics();
     }
 
@@ -206,12 +194,8 @@ class PjBridgeSource : public PJ::StreamSourceBase {
   }
 
   void onStop() override {
-    if (socket_) {
-      socket_->stop();
-      socket_.reset();
-    }
-    events_.reset();  // a fresh queue per start: nothing from this session reaches the next
-    phase_ = ConnectionPhase::kConnecting;
+    connection_.stop();  // nothing from this session reaches the next
+    awaiting_subscribe_response_ = false;
     bindings_.clear();
     selected_topics_.clear();
     advertised_topics_.clear();
@@ -220,132 +204,38 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     last_applied_desired_.clear();
     demand_mode_ = false;
     advertise_dirty_ = false;
-    fatal_error_.clear();
     server_info_logged_ = false;
-    reported_dropped_frames_ = 0;
     paused_ = false;
+    server_paused_ = false;
     (void)desired_topics_slot_.take();  // drop any pending host command so it can't leak into the next start
   }
 
  private:
   using Clock = std::chrono::steady_clock;
 
-  static constexpr std::chrono::seconds kDropWarningInterval{5};
-
-  /// Where the connection is. Advances only from onPoll() (or onStart() for an adopted socket).
-  enum class ConnectionPhase {
-    kConnecting,  ///< waiting for kOpen until connect_deadline_
-    kDiscovery,   ///< open; the legacy subscribe response is in flight (demand mode stays here)
-    kStreaming,   ///< legacy mode: the subscribe response arrived or timed out
-  };
-
-  // [start or poll thread] The socket is open: request what this mode needs before streaming.
+  // [poll thread] Fresh server session on an open socket: request what this mode needs before streaming.
   void beginDiscovery() {
-    phase_ = ConnectionPhase::kDiscovery;
+    server_paused_ = false;  // onPoll() re-sends a pause() that came while connecting
     if (demand_mode_) {
-      // Ask the server for the authoritative full topic set WITH schemas, and
-      // opt into topics_changed pushes (also WITH schemas). Old servers ignore
-      // include_schemas and just answer name+type — the subscribe response is
-      // still the authoritative schema source, so binding works regardless.
-      // Order matters: opt into topics_changed pushes BEFORE taking the
-      // snapshot. The reverse leaves a gap — a topic appearing between the
-      // snapshot and the opt-in is folded into the server's baseline without
-      // ever being pushed to us. A duplicate (pushed AND in the snapshot) is
-      // harmless: applyAdvertiseDelta upserts.
-      socket_->sendText(buildDiscoveryRequest("subscribe_topic_updates"));
-      socket_->sendText(buildDiscoveryRequest("get_topics"));
+      // Old servers ignore include_schemas and answer name+type only; the subscribe response is still the
+      // authoritative schema source.
+      // Order matters: opt into topics_changed BEFORE the snapshot. Otherwise a topic appearing between the two is
+      // folded into the server's baseline and never pushed to us. A duplicate (pushed and in the snapshot) is harmless:
+      // applyAdvertiseDelta upserts.
+      connection_.sendText(buildDiscoveryRequest("subscribe_topic_updates"));
+      connection_.sendText(buildDiscoveryRequest("get_topics"));
     } else {
-      // Legacy: subscribe to the selected topics — the response carries the schemas needed for
-      // parsing. onPoll() waits for it until subscribe_deadline_.
+      // The response carries the schemas needed for parsing; onPoll() waits for it until subscribe_deadline_.
       subscribe_response_received_ = false;
       std::vector<std::string> names;
       names.reserve(selected_topics_.size());
       for (const auto& info : selected_topics_) {
         names.push_back(info.name);
       }
-      socket_->sendText(buildSubscribeMessage(names, generateRequestId()));
+      connection_.sendText(buildSubscribeMessage(names, generateRequestId()));
       subscribe_deadline_ = Clock::now() + options_.subscribe;
+      awaiting_subscribe_response_ = true;
     }
-    if (paused_) {
-      socket_->sendText(buildRequest("pause", generateRequestId()));  // pause() came while connecting
-    }
-  }
-
-  /// The first stream-stopping failure wins; a close after a timeout does not replace it.
-  void fail(std::string message) {
-    if (fatal_error_.empty()) {
-      fatal_error_ = std::move(message);
-    }
-  }
-
-  void failConnection(const std::string& reason) {
-    const char* what = phase_ == ConnectionPhase::kConnecting ? "failed to connect to PJ bridge at "
-                                                              : "lost connection to PJ bridge at ";
-    fail(what + endpoint_ + (reason.empty() ? std::string{} : ": " + reason));
-  }
-
-  // [poll thread] Apply every queued transport event in arrival order. Parser bindings are only
-  // created and read here, never on a transport thread.
-  void pumpEvents() {
-    if (!events_) {
-      return;
-    }
-    // Pop each event as it is applied, so a long batch frees its frames as it goes.
-    auto pending = events_->drain();
-    while (!pending.empty()) {
-      const BridgeWebSocketEvent event = std::move(pending.front());
-      pending.pop_front();
-      switch (event.type) {
-        case BridgeWebSocketEvent::Type::kOpen:
-          if (phase_ == ConnectionPhase::kConnecting) {
-            beginDiscovery();
-          }
-          break;
-        case BridgeWebSocketEvent::Type::kText:
-          // Wire data can be arbitrarily malformed (nlohmann accessors throw on wrong-typed
-          // fields): drop the frame with a warning, never fail the host's poll.
-          try {
-            onTextMessage(event.payload);
-          } catch (const std::exception& e) {
-            runtimeHost().reportMessage(
-                PJ::DataSourceMessageLevel::kWarning, std::string("Dropped malformed control frame: ") + e.what());
-          }
-          break;
-        case BridgeWebSocketEvent::Type::kBinary:
-          onBinaryFrame(event.payload);
-          break;
-        case BridgeWebSocketEvent::Type::kClosed:
-          failConnection(event.payload.empty() ? "closed by the server" : event.payload);
-          break;
-        case BridgeWebSocketEvent::Type::kError:
-          failConnection(event.payload);
-          break;
-      }
-    }
-    reportDroppedData();
-  }
-
-  // [poll thread] The queue drops the oldest data frames when this thread falls behind (see
-  // BridgeEventQueue). Warn at the first drop, then at most once per kDropWarningInterval, each
-  // time with the running total of this session.
-  void reportDroppedData() {
-    const auto dropped = events_->dropped();
-    if (dropped.frames == reported_dropped_frames_) {
-      return;
-    }
-    const auto now = Clock::now();
-    if (reported_dropped_frames_ > 0 && now - last_drop_warning_ < kDropWarningInterval) {
-      return;
-    }
-    reported_dropped_frames_ = dropped.frames;
-    last_drop_warning_ = now;
-    char mebibytes[32];
-    std::snprintf(mebibytes, sizeof(mebibytes), "%.1f", static_cast<double>(dropped.bytes) / (1024.0 * 1024.0));
-    runtimeHost().reportMessage(
-        PJ::DataSourceMessageLevel::kWarning, "PlotJuggler fell behind the PJ bridge stream at " + endpoint_ +
-                                                  " and dropped the oldest " + std::to_string(dropped.frames) +
-                                                  " data frames (" + mebibytes +
-                                                  " MiB) so far; the plots have gaps where they were.");
   }
 
   // [poll thread] Decode one PJRB data frame and push each message to its topic's parser.
@@ -357,11 +247,9 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     for (const auto& msg : messages) {
       auto it = bindings_.find(msg.topic_name);
       if (it != bindings_.end()) {
-        // msg.cdr_data points into decompress_buffer_ which is reused for the
-        // next frame, so we own the bytes through a shared_ptr-owned buffer.
-        // The fetcher must be idempotent (ObjectIngestPolicy may dispatch
-        // it more than once / asynchronously) and must return a PayloadView
-        // whose anchor keeps the bytes alive past the call.
+        // cdr_data points into decompress_buffer_, reused for the next frame, so copy. The fetcher must be idempotent
+        // (ObjectIngestPolicy may dispatch it more than once, asynchronously) and its PayloadView anchor must keep the
+        // bytes alive past the call.
         auto payload = std::make_shared<std::vector<uint8_t>>(msg.cdr_data, msg.cdr_data + msg.cdr_size);
         auto status = runtimeHost().pushMessage(
             it->second, PJ::Timestamp{msg.timestamp_ns},
@@ -374,10 +262,8 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     }
   }
 
-  // Build a subscribe frame for a set of topic names. `subscribe` is ADDITIVE:
-  // the server merges these into the session's set without disturbing the rest.
-  // The caller supplies the request id so it can remember which subscribe was
-  // the LAST one sent per topic (see failureIsStale).
+  // `subscribe` is additive: the server merges these into the session's set. The caller supplies the request id so it
+  // can remember the last subscribe sent per topic (see failureIsStale).
   std::string buildSubscribeMessage(const std::vector<std::string>& topics, const std::string& request_id) const {
     nlohmann::json cmd;
     cmd["command"] = "subscribe";
@@ -387,8 +273,7 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     return cmd.dump();
   }
 
-  // Build an unsubscribe frame for a set of topic names. Unknown names are
-  // silently ignored by the server.
+  // The server silently ignores unknown names.
   std::string buildUnsubscribeMessage(const std::vector<std::string>& topics) const {
     nlohmann::json cmd;
     cmd["command"] = "unsubscribe";
@@ -396,9 +281,7 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     return cmd.dump();
   }
 
-  // Build a get_topics / subscribe_topic_updates frame that opts into per-topic
-  // schemas. Old servers ignore include_schemas (graceful degradation to
-  // name+type-only entries).
+  // Old servers ignore include_schemas and answer with name+type-only entries.
   std::string buildDiscoveryRequest(const std::string& command) const {
     nlohmann::json cmd;
     cmd["command"] = command;
@@ -408,10 +291,8 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     return cmd.dump();
   }
 
-  // Resolve the ROS 2 type name for `topic`. In demand mode it comes from the
-  // advertise catalog (get_topics/topics_changed); in legacy mode the catalog is
-  // empty, so this falls back to the saved selection — identical to the original
-  // per-topic schema_name lookup.
+  // Demand mode resolves from the advertise catalog; legacy mode has an empty catalog and falls back to the saved
+  // selection.
   std::string resolveSchemaName(const std::string& topic) const {
     auto it = advertised_topics_.find(topic);
     if (it != advertised_topics_.end() && !it->second.schema_name.empty()) {
@@ -425,19 +306,15 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     return {};
   }
 
-  // stringField with a non-empty fallback (wire fields default like json::value
-  // used to, but wrong-typed values degrade instead of throwing).
+  // stringField with a fallback for absent, empty or wrong-typed values (json::value would throw on the latter).
   static std::string stringFieldOr(const nlohmann::json& entry, const char* key, const char* fallback) {
     std::string value = stringField(entry, key);
     return value.empty() ? std::string(fallback) : value;
   }
 
-  // [poll thread] An applied topic whose advertised type/schema CHANGED keeps
-  // streaming bytes the old parser binding would misparse. Drop it from
-  // applied_/bindings_ so the reconcile armed by this catalog change
-  // re-subscribes it: the fresh subscribe response re-binds with the new schema
-  // (the host mints a fresh binding when the signature changed). The server
-  // treats the re-subscribe of a still-live topic idempotently.
+  // [poll thread] An applied topic whose advertised type/schema changed keeps streaming bytes the old parser binding
+  // would misparse. Dropping it from applied_/bindings_ makes the reconcile re-subscribe it, and the fresh response
+  // re-binds with the new schema. The server treats re-subscribing a live topic idempotently.
   void dropRetypedApplied(const std::map<std::string, TopicInfo>& before) {
     for (const auto& topic : retypedTopics(before, advertised_topics_, applied_)) {
       applied_.erase(topic);
@@ -446,9 +323,7 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     }
   }
 
-  // The advertise filter: just the names of the saved selection (empty = no
-  // filter, advertise everything). Derived from selected_topics_ so the two
-  // can't drift; recomputed per advertise/reconcile, both cold paths.
+  // Names of the saved selection (empty = no filter). Derived from selected_topics_ so the two can't drift.
   std::vector<std::string> advertiseFilter() const {
     std::vector<std::string> names;
     names.reserve(selected_topics_.size());
@@ -458,16 +333,14 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     return names;
   }
 
-  // Build the AvailableTopic list for notify_available_topics from the advertise
-  // catalog, restricted by the (optional) advertise filter. Schema bytes alias
-  // the TopicInfo::schema strings held in advertised_topics_, which outlive the
-  // synchronously-consumed notify_available_topics call. Mirrors the ros2 /
-  // foxglove parameter shape: {topic, parser_encoding, type_name, schema}.
+  // Schema bytes alias the TopicInfo::schema strings in advertised_topics_, which outlive the synchronous
+  // notify_available_topics call.
   std::vector<PJ::AvailableTopic> buildAvailableTopics() const {
+    const auto filter = advertiseFilter();
     std::vector<PJ::AvailableTopic> topics;
     topics.reserve(advertised_topics_.size());
     for (const auto& [name, info] : advertised_topics_) {
-      if (!passesAdvertiseFilter(name, advertiseFilter())) {
+      if (!passesAdvertiseFilter(info, filter)) {
         continue;
       }
       const auto schema_bytes = reinterpret_cast<const uint8_t*>(info.schema.data());
@@ -478,11 +351,8 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     return topics;
   }
 
-  // Advertise the current (filtered) full topic set to the host. The FIRST call,
-  // from onStart(), also decides demand_mode_ via the returned status. Later
-  // calls (from onPoll, after an advertise delta) are only made when demand_mode_
-  // is already true — no point re-probing a host that has already been found to
-  // lack the slot.
+  // The first call (onStart) also decides demand_mode_ via the returned status; later calls are made only when
+  // demand_mode_ is already true.
   PJ::Status refreshAdvertisedTopics() {
     const auto topics = buildAvailableTopics();
     return runtimeHost().notifyAvailableTopics(PJ::Span<const PJ::AvailableTopic>(topics.data(), topics.size()));
@@ -495,19 +365,15 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     }
   }
 
-  // [poll thread] The single reconciliation point for demand mode: diff the
-  // applied subscriptions against last_applied_desired_ over the currently
-  // advertised (and filter-passing) topics, sending ONE additive subscribe for
-  // the newly wanted topics and ONE unsubscribe for the dropped ones. Called
-  // after every advertise delta (onPoll) AND when a new desired set lands
-  // (applyDesiredTopics) — so desired-then-advertised and advertised-then-desired
-  // converge on one code path. Empty send lists are suppressed.
+  // [poll thread] The single reconciliation point for demand mode: diffs applied_ against last_applied_desired_ over
+  // the advertised, filter-passing topics and sends one subscribe and one unsubscribe. Runs after every advertise delta
+  // and every new desired set, so desired-then-advertised and advertised-then-desired converge.
   void reconcileSubscriptions() {
     const auto advertised = filteredAdvertisedTopics(advertised_topics_, advertiseFilter());
     const auto diff = computeSubscriptionDiff(applied_, advertised, last_applied_desired_);
 
     if (!diff.to_unsubscribe.empty()) {
-      socket_->sendText(buildUnsubscribeMessage(diff.to_unsubscribe));
+      connection_.sendText(buildUnsubscribeMessage(diff.to_unsubscribe));
       for (const auto& topic : diff.to_unsubscribe) {
         applied_.erase(topic);
         bindings_.erase(topic);
@@ -517,12 +383,9 @@ class PjBridgeSource : public PJ::StreamSourceBase {
 
     if (!diff.to_subscribe.empty()) {
       const std::string request_id = generateRequestId();
-      socket_->sendText(buildSubscribeMessage(diff.to_subscribe, request_id));
-      // Optimistically mark applied; a per-topic failure in the subscribe
-      // response strips it back off (see handleSubscribeResponse), and it
-      // retries on the next advertise delta rather than in a tight loop.
-      // Remember the id so a STALE failure (from a subscribe this one
-      // superseded) cannot erase applied_'s truth for the live subscription.
+      connection_.sendText(buildSubscribeMessage(diff.to_subscribe, request_id));
+      // Optimistic: a per-topic failure strips it back off (see handleSubscribeResponse) and it retries on the next
+      // advertise delta, not in a tight loop. The id lets a stale failure be ignored (see failureIsStale).
       for (const auto& topic : diff.to_subscribe) {
         applied_.insert(topic);
         last_subscribe_id_by_topic_[topic] = request_id;
@@ -530,8 +393,7 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     }
   }
 
-  // [poll thread] Apply the host's latest desired active-topic set, if it wrote
-  // one since the last poll (latest-wins slot — see setActiveTopicsThunk).
+  // [poll thread] Latest-wins slot, see setActiveTopicsThunk.
   void applyDesiredTopics() {
     auto desired = desired_topics_slot_.take();
     if (!desired) {
@@ -541,27 +403,23 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     reconcileSubscriptions();
   }
 
-  // [poll thread] Dispatch one inbound text frame by SHAPE (not by request id —
-  // the plugin never correlates ids): a subscribe response carries "schemas", a
-  // topics_changed push carries "notification", a get_topics response carries a
-  // "topics" array. Anything else is tolerated and ignored.
+  // [poll thread] Dispatches by shape, not request id: a subscribe response has "schemas", a topics_changed push
+  // "notification", a get_topics response a "topics" array. Anything else is ignored.
   void onTextMessage(const std::string& message) {
     auto json = nlohmann::json::parse(message, nullptr, false);
     if (json.is_discarded() || !json.is_object()) {
       return;
     }
 
-    // The ONE hard compatibility gate: a response from a KNOWN-newer protocol
-    // may carry semantics this client cannot interpret, so stop the stream
-    // instead of guessing. Everything additive is feature-detected via the
-    // `server` capability list instead (see handleGetTopicsResponse).
+    // The one hard compatibility gate: a newer protocol may carry semantics this client cannot interpret. Additive
+    // features are feature-detected via the `server` capability list (see handleGetTopicsResponse).
     if (const auto newer = unsupportedProtocolVersion(json, kSupportedProtocolVersion)) {
       const std::string upgrade = "server speaks protocol_version " + std::to_string(*newer) +
                                   " but this plugin supports " + std::to_string(kSupportedProtocolVersion) +
                                   " — upgrade PlotJuggler (or run an older plotjuggler_bridge)";
       runtimeHost().reportMessage(PJ::DataSourceMessageLevel::kError, upgrade);
-      fail(upgrade);
-      return;  // do not interpret the frame
+      connection_.fail(upgrade);
+      return;
     }
 
     if (json.contains("notification")) {
@@ -571,12 +429,9 @@ class PjBridgeSource : public PJ::StreamSourceBase {
       return;
     }
 
-    // Any response carrying "schemas" is a subscribe response — INCLUDING the
-    // all-failed shape (status "error" + ALL_SUBSCRIPTIONS_FAILED, schemas:{}),
-    // whose failures must still strip applied_, or the rejected topics stay
-    // "applied" forever and are never retried. Binding is gated on applied_
-    // membership and failures on staleness, so processing is safe for every
-    // status.
+    // Any response with "schemas" is a subscribe response, including the all-failed shape (status "error" +
+    // ALL_SUBSCRIPTIONS_FAILED, schemas:{}): its failures must still strip applied_ or the rejected topics stay
+    // "applied" forever. Binding is gated on applied_ membership and failures on staleness, so every status is safe.
     if (json.contains("schemas")) {
       handleSubscribeResponse(json);
       return;
@@ -588,18 +443,15 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     }
   }
 
-  // Subscribe response: bind a parser per schema entry (exactly as the original
-  // plugin did — the host reuses bindings by signature, so re-binding an
-  // unchanged topic is cheap) and strip any per-topic failures back off applied_.
+  // Binds a parser per schema entry (the host reuses bindings by signature, so re-binding an unchanged topic is cheap)
+  // and strips per-topic failures off applied_.
   void handleSubscribeResponse(const nlohmann::json& json) {
     const auto& schemas = json["schemas"];
     if (schemas.is_object()) {
       for (auto it = schemas.begin(); it != schemas.end(); ++it) {
         const std::string& topic_name = it.key();
-        // A LATE response for a topic the host has since paused must not
-        // resurrect its binding — in-flight frames would ingest into an
-        // inactive topic. (Legacy mode never populates applied_, so the gate
-        // only applies in demand mode.)
+        // A late response for a topic the host has since paused must not resurrect its binding: in-flight frames would
+        // ingest into an inactive topic. Legacy mode never populates applied_, so the gate is demand-mode only.
         if (demand_mode_ && applied_.count(topic_name) == 0) {
           continue;
         }
@@ -608,12 +460,9 @@ class PjBridgeSource : public PJ::StreamSourceBase {
         const std::string definition = stringField(schema_obj, "definition");
         const std::string schema_name = resolveSchemaName(topic_name);
 
-        // Per-topic parser config, mirroring the foxglove source: parser_ros
-        // needs schema_encoding to compile with the RIGHT schema language —
-        // without it, it falls back to its ros2msg default, which happens to
-        // work for the ROS2 backend but miscompiles the FastDDS backend's
-        // omgidl schemas. use_embedded_timestamp is the key parser_ros reads
-        // (use_timestamp kept for parsers using the older name).
+        // parser_ros needs schema_encoding to pick the schema language: without it it defaults to ros2msg, which
+        // miscompiles the FastDDS backend's omgidl schemas. use_embedded_timestamp is the key parser_ros reads;
+        // use_timestamp is its older name, kept for other parsers.
         nlohmann::json parser_cfg;
         PJ::sdk::arrayLimitToJson(parser_cfg, array_limit_);
         parser_cfg["use_timestamp"] = use_timestamp_;
@@ -639,11 +488,9 @@ class PjBridgeSource : public PJ::StreamSourceBase {
       }
     }
 
-    // Per-topic failures: the server forgets a failed subscribe (no sticky
-    // retry), so drop it from applied_ — the next advertise delta re-proposes it.
-    // Unless the failure is STALE (its request id predates the last subscribe we
-    // sent for that topic): a newer subscribe superseded it, and erasing
-    // applied_ would leave a live server-side subscription no pause can stop.
+    // The server forgets a failed subscribe (no sticky retry), so drop it from applied_; the next advertise delta
+    // re-proposes it. A stale failure (see failureIsStale) is skipped: erasing applied_ would leave a live server-side
+    // subscription no pause can stop.
     if (json.contains("failures") && json["failures"].is_array()) {
       const std::string response_id = stringField(json, "id");
       for (const auto& f : json["failures"]) {
@@ -664,7 +511,6 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     subscribe_response_received_ = true;
   }
 
-  // topics_changed push: apply the added/removed delta to the advertise catalog.
   // A real change arms a re-advertise + reconcile on the next poll.
   void handleTopicsChanged(const nlohmann::json& json) {
     std::vector<TopicInfo> added;
@@ -683,9 +529,7 @@ class PjBridgeSource : public PJ::StreamSourceBase {
         }
       }
     }
-    // retypedTopics only inspects entries whose name is in applied_, so snapshot
-    // just those — copying the whole catalog would clone every topic's multi-KB
-    // schema definition to compare a handful of subscribed ones.
+    // Snapshot only applied_ entries: copying the whole catalog would clone every topic's multi-KB schema.
     std::map<std::string, TopicInfo> before_applied;
     for (const auto& name : applied_) {
       if (const auto it = advertised_topics_.find(name); it != advertised_topics_.end()) {
@@ -698,10 +542,8 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     }
   }
 
-  // get_topics response: the authoritative FULL current topic set. Replace the
-  // advertise catalog wholesale; a real change arms a re-advertise + reconcile.
-  // Also the server-identity touchpoint: log who we're talking to ONCE and
-  // warn (once) when a capability the demand UX relies on is missing.
+  // The authoritative full topic set: replaces the catalog wholesale; a real change arms a re-advertise + reconcile.
+  // Also logs the server identity once and warns once when a capability the demand UX relies on is missing.
   void handleGetTopicsResponse(const nlohmann::json& json) {
     if (!server_info_logged_) {
       server_info_logged_ = true;
@@ -715,8 +557,7 @@ class PjBridgeSource : public PJ::StreamSourceBase {
             PJ::DataSourceMessageLevel::kInfo,
             "Connected to " + info->name + " " + info->version + " (capabilities: " + caps + ")");
       }
-      // Feature-detect by capability NAME; a pre-capability server (no
-      // `server` object) is treated as having none. Never compare versions.
+      // A pre-capability server (no `server` object) has none.
       if (demand_mode_ && (!info || !info->hasCapability("include_schemas"))) {
         runtimeHost().reportMessage(
             PJ::DataSourceMessageLevel::kWarning,
@@ -739,10 +580,8 @@ class PjBridgeSource : public PJ::StreamSourceBase {
     }
   }
 
-  // [host GUI thread] pj.topic_subscription.v1's set_active_topics: stash the
-  // full desired set into desired_topics_slot_ and return. ctx is the
-  // PjBridgeSource instance (DataSourceHandle::context()), per the ABI doc —
-  // NOT the extension pointer returned by pluginExtension().
+  // [host GUI thread] set_active_topics: stash the full desired set in desired_topics_slot_. `ctx` is the
+  // PjBridgeSource (DataSourceHandle::context()), not the extension pointer from pluginExtension().
   static bool setActiveTopicsThunk(
       void* ctx, const PJ_string_view_t* names, uint64_t count, PJ_error_t* /*out_error*/) noexcept {
     auto* self = static_cast<PjBridgeSource*>(ctx);
@@ -753,72 +592,54 @@ class PjBridgeSource : public PJ::StreamSourceBase {
   PjBridgeDialog dialog_;
   BridgeConnectionOptions options_;
 
-  std::string endpoint_;  ///< the ws:// or wss:// URL of this start, for connection and messages
+  // The connection of this start; its handlers run on the poll thread, from onPoll().
+  PJ::WebSocket::SourceConnection connection_;
   PJ::sdk::ArrayLimit array_limit_;
   bool use_timestamp_ = false;
 
-  // Saved topic selection: the legacy subscribe list AND the demand-mode advertise
-  // filter (see onStart). Keeps per-topic schema info for the legacy schema_name
-  // lookup; the advertise filter is just its names, derived on demand.
+  // Legacy subscribe list and demand-mode advertise filter (see onStart); per-topic schema info serves the legacy
+  // schema_name lookup.
   std::vector<TopicInfo> selected_topics_;
 
-  std::unique_ptr<BridgeWebSocket> socket_;
-  // Transport thread -> poll thread handoff of every inbound event, text and binary alike.
-  // Fresh per start, so a late callback of a stopped session lands in a queue nobody drains.
-  EventSink events_;
   std::map<std::string, PJ::ParserBindingHandle> bindings_;  // poll-thread-only
 
-  ConnectionPhase phase_ = ConnectionPhase::kConnecting;
-  Clock::time_point connect_deadline_{};
+  // Legacy mode: the subscribe response is in flight, until it arrives or subscribe_deadline_.
+  bool awaiting_subscribe_response_ = false;
   Clock::time_point subscribe_deadline_{};
 
   std::vector<uint8_t> decompress_buffer_;
   int heartbeat_tick_ = 0;
   std::atomic<bool> paused_{false};  ///< written by the host's pause()/resume(), read on the poll thread
-  // Poll-thread-only: every response is handled while draining events_.
+  bool server_paused_ = false;       ///< poll-thread-only: what the server was last told
+  // Poll-thread-only: every response is handled from connection_.poll().
   bool subscribe_response_received_ = false;
 
-  // --- Demand-driven per-topic subscription (pj.topic_subscription.v1) ---
+  // Demand-driven per-topic subscription (pj.topic_subscription.v1). Poll-thread-only unless noted.
 
   // Decided once per start() by the first notify_available_topics attempt.
-  // Poll-thread-only after start().
   bool demand_mode_ = false;
 
-  // Set when handleTopicsChanged/handleGetTopicsResponse mutate the catalog, so
-  // onPoll re-advertises + reconciles once per poll even across a burst of deltas.
+  // Set when the catalog changes, so onPoll re-advertises and reconciles once per poll even across a burst of deltas.
   bool advertise_dirty_ = false;
 
-  // The advertise catalog: topic name -> full info (type + encoding + schema).
-  // Populated from get_topics / topics_changed. Poll-thread-only. Empty in legacy
-  // mode (so resolveSchemaName falls back to selected_topics_).
+  // Topic name -> type + encoding + schema, from get_topics / topics_changed. Empty in legacy mode (resolveSchemaName
+  // then falls back to selected_topics_).
   std::map<std::string, TopicInfo> advertised_topics_;
 
-  // Topics with a live subscription right now. Poll-thread-only. Grown
-  // optimistically at subscribe, shrunk by unsubscribe and per-topic failures.
+  // Live subscriptions. Grown optimistically at subscribe, shrunk by unsubscribe and per-topic failures.
   std::set<std::string> applied_;
 
-  // The first stream-stopping failure (connect timeout, close, error, or a
-  // response from a KNOWN-newer protocol); onPoll returns it until stop() clears it.
-  std::string fatal_error_;
-  // One server-identity log + capability warning per start.
   bool server_info_logged_ = false;
-  // Data frames already reported as dropped, and when; see reportDroppedData().
-  uint64_t reported_dropped_frames_ = 0;
-  Clock::time_point last_drop_warning_{};
 
-  // The id of the LAST subscribe request naming each topic — lets a stale
-  // per-topic failure (from a superseded request) be ignored instead of
-  // erasing applied_'s truth. Pruned on unsubscribe/retype; cleared in onStop.
+  // Id of the last subscribe naming each topic, so a stale failure is ignored (see failureIsStale). Pruned on
+  // unsubscribe/retype; cleared in onStop.
   std::map<std::string, std::string> last_subscribe_id_by_topic_;
 
-  // Most recent desired-topic set from the host (via applyDesiredTopics).
-  // Poll-thread-only. Retained so a topic advertised AFTER the host asked for it
-  // gets subscribed without waiting for another set_active_topics.
+  // Retained so a topic advertised after the host asked for it is subscribed without another set_active_topics.
   std::set<std::string> last_applied_desired_;
 
-  // Cross-thread control-plane surface: setActiveTopicsThunk (host GUI thread)
-  // writes; applyDesiredTopics (poll thread) drains. Its own mutex — the only
-  // cross-thread surface besides events_.
+  // Written by setActiveTopicsThunk (host GUI thread), drained by applyDesiredTopics; the only cross-thread surface
+  // besides connection_'s queue.
   DesiredTopicsSlot desired_topics_slot_;
 };
 

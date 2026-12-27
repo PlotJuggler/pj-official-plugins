@@ -27,8 +27,6 @@ namespace {
 
 using namespace PJ::BridgeProtocol;
 
-// --- DesiredTopicsSlot ---
-
 TEST(BridgeDesiredTopicsSlotTest, TakeOnEmptySlotReturnsNullopt) {
   DesiredTopicsSlot slot;
   EXPECT_FALSE(slot.take().has_value());
@@ -75,8 +73,6 @@ TEST(BridgeDesiredTopicsSlotTest, LastWriteFromAnotherThreadWins) {
   ASSERT_TRUE(result.has_value());
   EXPECT_EQ(*result, (std::set<std::string>{"/topic_99"}));
 }
-
-// --- computeSubscriptionDiff ---
 
 TEST(BridgeComputeSubscriptionDiffTest, EmptyEverythingIsANoOp) {
   auto diff = computeSubscriptionDiff({}, {}, {});
@@ -141,20 +137,6 @@ TEST(BridgeComputeSubscriptionDiffTest, PerTopicFailureRetriesOnceRemovedFromApp
   EXPECT_EQ(diff.to_subscribe, (std::vector<std::string>{"/camera/image"}));
 }
 
-// --- passesAdvertiseFilter ---
-
-TEST(BridgePassesAdvertiseFilterTest, EmptySelectionAdvertisesEverything) {
-  EXPECT_TRUE(passesAdvertiseFilter("/any/topic", {}));
-}
-
-TEST(BridgePassesAdvertiseFilterTest, NonEmptySelectionRestrictsToSelection) {
-  const std::vector<std::string> selection{"/camera/image"};
-  EXPECT_TRUE(passesAdvertiseFilter("/camera/image", selection));
-  EXPECT_FALSE(passesAdvertiseFilter("/odom", selection));
-}
-
-// --- filteredAdvertisedTopics: the filter bounds SUBSCRIPTIONS, not just advertising ---
-
 TopicInfo topic(const std::string& name, const std::string& type = "pkg/Msg") {
   TopicInfo t;
   t.name = name;
@@ -163,6 +145,25 @@ TopicInfo topic(const std::string& name, const std::string& type = "pkg/Msg") {
   t.schema = "float64 value";
   return t;
 }
+
+TEST(BridgePassesAdvertiseFilterTest, EmptySelectionAdvertisesEverything) {
+  EXPECT_TRUE(passesAdvertiseFilter(topic("/any/topic"), {}));
+}
+
+TEST(BridgePassesAdvertiseFilterTest, NonEmptySelectionRestrictsToSelection) {
+  const std::vector<std::string> selection{"/camera/image"};
+  EXPECT_TRUE(passesAdvertiseFilter(topic("/camera/image"), selection));
+  EXPECT_FALSE(passesAdvertiseFilter(topic("/odom"), selection));
+}
+
+TEST(BridgePassesAdvertiseFilterTest, ATransformPassesWhateverTheSelection) {
+  const std::vector<std::string> selection{"/camera/image"};
+  EXPECT_TRUE(passesAdvertiseFilter(topic("/tf", "tf2_msgs/msg/TFMessage"), selection));
+  // Keyed on the type: a /tf name of another type is filtered like any topic.
+  EXPECT_FALSE(passesAdvertiseFilter(topic("/tf", "std_msgs/msg/String"), selection));
+}
+
+// The filter bounds subscriptions, not just advertising.
 
 TEST(BridgeFilteredAdvertisedTopicsTest, FilteredOutDesiredTopicProducesNoSubscription) {
   std::map<std::string, TopicInfo> advertised;
@@ -185,8 +186,6 @@ TEST(BridgeFilteredAdvertisedTopicsTest, EmptySelectionAdvertisesAll) {
   advertised["/b"] = topic("/b");
   EXPECT_EQ(filteredAdvertisedTopics(advertised, {}), (std::set<std::string>{"/a", "/b"}));
 }
-
-// --- parseTopicEntry: get_topics / topics_changed.added entry parsing ---
 
 TEST(BridgeParseTopicEntryTest, WrongTypedFieldsDegradeToAbsentInsteadOfThrowing) {
   // Off-the-wire malice/corruption: present-but-wrong-typed keys. json::value()
@@ -231,7 +230,12 @@ TEST(BridgeProtocolVersionTest, OnlyAKnownNewerVersionIsUnsupported) {
   // Same version: fine.
   EXPECT_EQ(unsupportedProtocolVersion(nlohmann::json{{"protocol_version", 1}}, 1), std::nullopt);
   // Newer version: the one hard-fail.
-  EXPECT_EQ(unsupportedProtocolVersion(nlohmann::json{{"protocol_version", 2}}, 1), std::optional<int>(2));
+  EXPECT_EQ(unsupportedProtocolVersion(nlohmann::json{{"protocol_version", 2}}, 1), std::optional<uint64_t>(2));
+  // A version too large for an int is still newer, and reported in full (not narrowed to 1).
+  EXPECT_EQ(
+      unsupportedProtocolVersion(nlohmann::json::parse(R"({"protocol_version":4294967297})"), 1),
+      std::optional<uint64_t>(4294967297));
+  EXPECT_EQ(unsupportedProtocolVersion(nlohmann::json{{"protocol_version", -5}}, 1), std::nullopt);
   // Absent (pre-versioning server) or wrong-typed: tolerated.
   EXPECT_EQ(unsupportedProtocolVersion(nlohmann::json::object(), 1), std::nullopt);
   EXPECT_EQ(unsupportedProtocolVersion(nlohmann::json{{"protocol_version", "2"}}, 1), std::nullopt);
@@ -312,8 +316,6 @@ TEST(BridgeParseTopicEntryTest, NonObjectIsRejected) {
   EXPECT_FALSE(parseTopicEntry(nlohmann::json("just a string")).has_value());
   EXPECT_FALSE(parseTopicEntry(nlohmann::json::array()).has_value());
 }
-
-// --- applyAdvertiseDelta: catalog update from topics_changed ---
 
 TEST(BridgeApplyAdvertiseDeltaTest, AddsNewTopicsAndReportsChanged) {
   std::map<std::string, TopicInfo> advertised;

@@ -49,11 +49,6 @@ std::string platformCsv(std::string expected) {
 #endif
 }
 
-TEST(Utf8Path, RoundTripsProtocolBytesThroughFilesystemPath) {
-  constexpr std::string_view utf8 = "übung_日本語.csv";
-  EXPECT_EQ(pathToUtf8(pathFromUtf8(utf8)), utf8);
-}
-
 TEST(BuildExportTable, AlignedSeriesMergeWithoutDrift) {
   const std::vector<NumericSeriesData> numeric{
       {"first", {0.0, 1.0, 2.0}, {10.0, 11.0, 12.0}},
@@ -367,9 +362,9 @@ TEST(SerializeParquet, RoundTripsSchemaNullsSpecialValuesAndDefaultCompression) 
   ASSERT_TRUE(reader_result.ok()) << reader_result.status().ToString();
   std::unique_ptr<parquet::arrow::FileReader> reader = std::move(*reader_result);
 
-  std::shared_ptr<arrow::Table> result;
-  const arrow::Status read_status = reader->ReadTable(&result);
-  ASSERT_TRUE(read_status.ok()) << read_status.ToString();
+  auto table_result = reader->ReadTable();
+  ASSERT_TRUE(table_result.ok()) << table_result.status().ToString();
+  std::shared_ptr<arrow::Table> result = std::move(table_result).ValueUnsafe();
   ASSERT_NE(result, nullptr);
 
   ASSERT_EQ(result->num_columns(), 3);
@@ -440,9 +435,9 @@ TEST(SerializeParquet, MoreThanChunkSizeRowsProduceMultipleRowGroups) {
   auto reader_result = parquet::arrow::OpenFile(*input_result, arrow::default_memory_pool());
   ASSERT_TRUE(reader_result.ok()) << reader_result.status().ToString();
   std::unique_ptr<parquet::arrow::FileReader> reader = std::move(*reader_result);
-  std::shared_ptr<arrow::Table> result;
-  const arrow::Status read_status = reader->ReadTable(&result);
-  ASSERT_TRUE(read_status.ok()) << read_status.ToString();
+  auto table_result = reader->ReadTable();
+  ASSERT_TRUE(table_result.ok()) << table_result.status().ToString();
+  std::shared_ptr<arrow::Table> result = std::move(table_result).ValueUnsafe();
 
   ASSERT_NE(result, nullptr);
   EXPECT_EQ(result->num_rows(), static_cast<int64_t>(row_count));

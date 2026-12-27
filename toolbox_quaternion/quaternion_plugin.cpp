@@ -1,7 +1,9 @@
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <pj_base/sdk/plugin_data_api.hpp>
@@ -12,19 +14,55 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "quaternion_dialog_ui.hpp"
+#include "quaternion_field_match.hpp"
 #include "quaternion_manifest.hpp"
 #include "quaternion_to_rpy.hpp"
 
-// ---------------------------------------------------------------------------
-// QuaternionDialog
-// ---------------------------------------------------------------------------
-
 namespace {
 
+namespace qm = quaternion_match;
+
 constexpr double kDegPerRad = QuaternionToRPYConverter::kDegPerRad;
+
+// The value column as doubles, whatever its numeric type (PX4 publishes float32 quaternions). Empty for
+// non-numeric columns. Each valuesAs*() is null unless the column has that type. A null sample reads as NaN (its
+// slot holds an unspecified value), keeping the row so the four components stay aligned by index.
+template <typename Series>
+std::vector<double> numericValuesAsDouble(const Series& series) {
+  std::vector<double> out;
+  const size_t count = series.timestamps().size();
+  const auto take = [&](const auto* values) {
+    for (size_t i = 0; values != nullptr && i < count; ++i) {
+      out.push_back(series.isNull(i) ? std::numeric_limits<double>::quiet_NaN() : static_cast<double>(values[i]));
+    }
+  };
+  take(series.valuesAsFloat64());
+  take(series.valuesAsFloat32());
+  take(series.valuesAsInt8());
+  take(series.valuesAsInt16());
+  take(series.valuesAsInt32());
+  take(series.valuesAsInt64());
+  take(series.valuesAsUint8());
+  take(series.valuesAsUint16());
+  take(series.valuesAsUint32());
+  take(series.valuesAsUint64());
+  return out;
+}
+
+// Widget names of the x, y, z, w fields, in slot order.
+constexpr std::array<const char*, 4> kFieldWidgets = {"input_x", "input_y", "input_z", "input_w"};
+
+std::optional<size_t> fieldSlotOf(std::string_view widget) {
+  const auto it = std::find(kFieldWidgets.begin(), kFieldWidgets.end(), widget);
+  if (it == kFieldWidgets.end()) {
+    return std::nullopt;
+  }
+  return static_cast<size_t>(it - kFieldWidgets.begin());
+}
 
 class QuaternionDialog : public PJ::DialogPluginTyped {
  public:
@@ -38,7 +76,11 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
 
   std::string widget_data() override {
     PJ::WidgetData wd;
+    // Each field takes a single series; the frame takes a whole quaternion (any field also accepts one).
     wd.setDropTarget("inputFrame");
+    for (const char* widget : kFieldWidgets) {
+      wd.setDropTarget(widget);
+    }
     wd.setText("input_x", input_x_);
     wd.setText("input_y", input_y_);
     wd.setText("input_z", input_z_);
@@ -48,13 +90,16 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
         .setChecked("unwrap_check", unwrap_)
         .setChecked("radio_degrees", degrees_)
         .setChecked("radio_radians", !degrees_)
+        .setChecked("radio_idx_xyzw", index_order_ == qm::IndexOrder::kXyzw)
+        .setChecked("radio_idx_wxyz", index_order_ == qm::IndexOrder::kWxyz)
+        .setEnabled("radio_idx_xyzw", indexOrderMatters())
+        .setEnabled("radio_idx_wxyz", indexOrderMatters())
+        .setEnabled("index_order_label", indexOrderMatters())
         .setText("status_label", status_msg_)
         .setEnabled("save_button", isValid());
 
-    // Empty-state hint shown as a centered overlay while the chart has no series.
     wd.setChartPlaceholder("chart_preview", "Drag and Drop Quaternion values in the frames above.");
 
-    // Compute and attach preview chart if inputs are valid.
     if (isValid()) {
       auto preview = computePreview();
       if (!preview.empty()) {
@@ -86,89 +131,44 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
       degrees_ = checked;
       return true;
     }
+    if ((name == "radio_idx_xyzw" || name == "radio_idx_wxyz") && checked) {
+      index_order_ = (name == "radio_idx_xyzw") ? qm::IndexOrder::kXyzw : qm::IndexOrder::kWxyz;
+      remapLastDrop();
+      return true;
+    }
     return false;
   }
 
   bool onClicked(std::string_view name) override {
     if (name == "save_button" && isValid()) {
-      // The toolbox hosts its dialog in a non-modal PanelEngine, which ignores
-      // requestAccept(); so apply directly through the callback the toolbox
-      // installs (it owns the host write surface this dialog cannot reach).
+      // The non-modal PanelEngine ignores requestAccept(), so apply through the toolbox's callback (it owns the
+      // host write surface).
       if (on_save_) {
         on_save_();
       }
-      return true;  // refresh widget_data so the status label / preview update
+      return true;
     }
     return false;
   }
 
-  bool onItemsDropped(std::string_view /*name*/, const std::vector<std::string>& items) override {
+  bool onItemsDropped(std::string_view name, const std::vector<std::string>& items) override {
     if (items.empty()) {
       return false;
     }
 
-    const auto& dropped = items.front();
-    auto last_slash = dropped.rfind('/');
-    if (last_slash == std::string::npos) {
-      return false;
+    // Fresh names before matching (drops are checked against them), then the preview series of the new inputs.
+    if (on_refresh_) {
+      on_refresh_();
     }
-
-    std::string prefix = dropped.substr(0, last_slash + 1);
-    std::string suffix = dropped.substr(last_slash + 1);
-
-    // Try known quaternion component naming patterns.
-    static constexpr std::array<std::array<const char*, 4>, 2> kPatterns = {{
-        {{"x", "y", "z", "w"}},
-        {{"qx", "qy", "qz", "qw"}},
-    }};
-
-    auto field_exists = [&](const std::string& field) {
-      return std::find(available_fields_.begin(), available_fields_.end(), field) != available_fields_.end();
-    };
-
-    for (const auto& pattern : kPatterns) {
-      bool suffix_matches = false;
-      for (const auto* p : pattern) {
-        if (suffix == p) {
-          suffix_matches = true;
-          break;
-        }
-      }
-      if (!suffix_matches) {
-        continue;
-      }
-
-      std::string fx = prefix + pattern[0];
-      std::string fy = prefix + pattern[1];
-      std::string fz = prefix + pattern[2];
-      std::string fw = prefix + pattern[3];
-
-      // available_fields_ is only filled when the dialog opens (getDialog), and
-      // the toolbox's onDataChanged() is not invoked on file load, so a toolbox
-      // opened BEFORE any data was loaded would have an empty list and reject
-      // every drop. Validate the four siblings only when the list is populated;
-      // otherwise accept the best-effort match — applyTransform() re-checks the
-      // fields against the live catalog when the user clicks Save.
-      const bool list_known = !available_fields_.empty();
-      if (!list_known || (field_exists(fx) && field_exists(fy) && field_exists(fz) && field_exists(fw))) {
-        input_x_ = fx;
-        input_y_ = fy;
-        input_z_ = fz;
-        input_w_ = fw;
-        output_prefix_ = prefix + "rpy/";
-        status_msg_.clear();
-        // The dialog's data snapshot is taken once in getDialog(); if the
-        // toolbox was opened before the data was loaded it is stale/empty. The
-        // drop is the moment we know which series the preview needs, so ask the
-        // toolbox to (re-)read them from the catalog now. No periodic polling.
-        if (on_refresh_) {
-          on_refresh_();
-        }
-        return true;
-      }
+    if (items.size() == 1) {
+      dropSingle(fieldSlotOf(name), items.front());
+    } else {
+      dropMultiple(fieldSlotOf(name), items);
     }
-
-    return false;
+    if (on_refresh_) {
+      on_refresh_();
+    }
+    return true;
   }
 
   std::string saveConfig() const override {
@@ -180,6 +180,7 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     j["output_prefix"] = output_prefix_;
     j["unwrap"] = unwrap_;
     j["degrees"] = degrees_;
+    j["index_order"] = qm::toString(index_order_);
     return j.dump();
   }
 
@@ -195,6 +196,10 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     output_prefix_ = j.value("output_prefix", std::string{});
     unwrap_ = j.value("unwrap", true);
     degrees_ = j.value("degrees", true);
+    const auto order = j.find("index_order");
+    index_order_ =
+        (order != j.end() && order->is_string() && *order == "xyzw") ? qm::IndexOrder::kXyzw : qm::IndexOrder::kWxyz;
+    remap_items_.clear();
     status_msg_.clear();
     return true;
   }
@@ -242,20 +247,157 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     series_data_ = std::move(data);
   }
 
-  // Installed by the owning toolbox: invoked when the user clicks Save so the
-  // transform is applied (the dialog has no host write surface of its own).
+  // Set by the toolbox, which owns the host write surface the dialog lacks.
   void setOnSave(std::function<void()> cb) {
     on_save_ = std::move(cb);
   }
 
-  // Installed by the owning toolbox: invoked from onTick() so the toolbox can
-  // refresh the field list / preview data from the catalog while the panel is
-  // open (the dialog has no catalog access of its own).
+  // Set by the toolbox (the dialog has no catalog access): re-reads the field list and preview data on drop.
   void setOnRefresh(std::function<void()> cb) {
     on_refresh_ = std::move(cb);
   }
 
  private:
+  // The order means nothing when every assigned field names its component (`.../x`, `quat_w`): it maps only indices
+  // and unrecognised names. With no field set yet it stays available, to be chosen before dropping an array.
+  [[nodiscard]] bool indexOrderMatters() const {
+    const auto set = current();
+    const bool any = std::any_of(set.begin(), set.end(), [](const auto& f) { return !f.empty(); });
+    const bool all_named =
+        std::all_of(set.begin(), set.end(), [](const auto& f) { return f.empty() || qm::namedSlot(f).has_value(); });
+    return !any || !all_named;
+  }
+
+  std::array<std::string*, 4> fields() {
+    return {&input_x_, &input_y_, &input_z_, &input_w_};
+  }
+
+  [[nodiscard]] qm::Fields current() const {
+    return {input_x_, input_y_, input_z_, input_w_};
+  }
+
+  // Sets the fields `values` supplies; empty entries leave the field as it is.
+  void assign(const qm::Fields& values) {
+    const auto targets = fields();
+    for (size_t i = 0; i < targets.size(); ++i) {
+      if (!values[i].empty()) {
+        *targets[i] = values[i];
+      }
+    }
+  }
+
+  // The set fields the catalog does not contain. Empty when there is no catalog, which says nothing about them.
+  template <typename Names>
+  [[nodiscard]] std::vector<std::string> notInCatalog(const Names& candidates) const {
+    std::vector<std::string> missing;
+    for (const auto& field : candidates) {
+      if (!available_fields_.empty() && !field.empty() &&
+          !std::binary_search(available_fields_.begin(), available_fields_.end(), field)) {
+        missing.push_back(field);
+      }
+    }
+    return missing;
+  }
+
+  void setStatusWithMissing(std::string msg) {
+    std::string missing;
+    for (const auto& field : notInCatalog(current())) {
+      missing += (missing.empty() ? "" : ", ") + field;
+    }
+    if (!missing.empty()) {
+      msg += (msg.empty() ? "" : " ") + std::string("Not found in data: ") + missing;
+    }
+    status_msg_ = std::move(msg);
+  }
+
+  // Re-derived on every drop, so Save never publishes one quaternion's angles under another's prefix.
+  void updateOutputPrefix() {
+    output_prefix_ = qm::outputPrefixFor(current());
+  }
+
+  // `slot` is the field the series was dropped on; empty when it landed on the frame.
+  void dropSingle(std::optional<size_t> slot, const std::string& item) {
+    remap_items_.clear();
+
+    if (slot) {
+      *fields()[*slot] = item;
+      updateOutputPrefix();
+      setStatusWithMissing({});
+      return;
+    }
+
+    // On the frame, a series naming its component brings the other three: x/y/z/w siblings by letter, or the rest of
+    // its array by index (`q.01` brings `q.00`..`q.03`), which then map by the index order.
+    const auto joined = [](const std::vector<std::string>& names) {
+      std::string out;
+      for (const auto& n : names) {
+        out += (out.empty() ? "" : ", ") + n;
+      }
+      return out;
+    };
+    const auto not_found = [&](const std::vector<std::string>& missing) {
+      status_msg_ = "Not found in data: " + joined(missing) + ". Drop single series onto the X, Y, Z or W field.";
+    };
+    if (const auto siblings = qm::siblingsOf(item)) {
+      if (const auto missing = notInCatalog(*siblings); !missing.empty()) {
+        not_found(missing);
+        return;
+      }
+      assign(*siblings);
+      updateOutputPrefix();
+      status_msg_.clear();
+      return;
+    }
+    const auto arrays = qm::indexSiblingsOf(item);
+    for (const auto& names : arrays) {
+      if (notInCatalog(names).empty()) {
+        dropMultiple(std::nullopt, names);
+        return;
+      }
+    }
+    if (!arrays.empty()) {
+      not_found(notInCatalog(arrays.front()));
+      return;
+    }
+    status_msg_ = "'" + item + "' names no x/y/z/w component or index; drop it onto the X, Y, Z or W field.";
+  }
+
+  void dropMultiple(std::optional<size_t> slot, const std::vector<std::string>& items) {
+    const auto match = qm::matchDropped(items, index_order_, slot);
+    if (!match.ok()) {
+      status_msg_ = match.error;
+      return;
+    }
+    assign(match.fields);
+    updateOutputPrefix();
+
+    // A complete drop that depended on the index order is re-mapped when that setting changes (see remapLastDrop).
+    const bool by_order = match.by != qm::MatchBy::kName;
+    const bool complete =
+        std::none_of(match.fields.begin(), match.fields.end(), [](const auto& s) { return s.empty(); });
+    remap_items_ = (by_order && complete) ? items : std::vector<std::string>{};
+    remap_fields_ = match.fields;
+    setStatusWithMissing(by_order ? orderMessage(match.by) : std::string{});
+  }
+
+  // Re-applies the last order-dependent drop under the new index order, unless the fields were edited since.
+  void remapLastDrop() {
+    if (remap_items_.empty() || current() != remap_fields_) {
+      return;
+    }
+    const auto match = qm::matchDropped(remap_items_, index_order_);
+    assign(match.fields);
+    remap_fields_ = match.fields;
+    updateOutputPrefix();
+    setStatusWithMissing(orderMessage(match.by));
+  }
+
+  [[nodiscard]] std::string orderMessage(qm::MatchBy by) const {
+    const char* how =
+        by == qm::MatchBy::kPosition ? "Names not recognised; filled in name order as " : "Mapped by index as ";
+    return std::string(how) + std::string(qm::toString(index_order_)) + ".";
+  }
+
   std::vector<PJ::ChartSeries> computePreview() const {
     auto find = [&](const std::string& name) -> const SeriesData* {
       auto it = series_data_.find(name);
@@ -287,13 +429,18 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
     pitch_s.points.reserve(count);
     yaw_s.points.reserve(count);
 
-    // Use relative time (seconds from first timestamp) for the X axis.
+    // X axis: seconds from the first sample (timestamps are ns).
     double t0 = sx->timestamps.front();
 
+    size_t converted = 0;
     for (size_t i = 0; i < count; ++i) {
       std::array<double, 4> quat = {sx->values[i], sy->values[i], sz->values[i], sw->values[i]};
+      // A missing component (a null sample) leaves a gap rather than poisoning the unwrap state with NaN.
+      if (!std::all_of(quat.begin(), quat.end(), [](double v) { return std::isfinite(v); })) {
+        continue;
+      }
       std::array<double, 3> rpy{};
-      converter.convert(i, quat, rpy);
+      converter.convert(converted++, quat, rpy);
 
       double t = (sx->timestamps[i] - t0) / 1e9;
       roll_s.points.push_back({t, rpy[0]});
@@ -311,6 +458,11 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
   std::string output_prefix_ = "rpy/";
   bool unwrap_ = true;
   bool degrees_ = true;
+  // Scalar first: the order of PX4 ULog and MAVLink quaternion arrays, the common sources of unnamed components.
+  qm::IndexOrder index_order_ = qm::IndexOrder::kWxyz;
+  // Last complete drop whose mapping depended on index_order_, and the fields it produced; see remapLastDrop().
+  std::vector<std::string> remap_items_;
+  qm::Fields remap_fields_;
   std::function<void()> on_save_;
   std::function<void()> on_refresh_;
   std::string status_msg_;
@@ -318,16 +470,10 @@ class QuaternionDialog : public PJ::DialogPluginTyped {
   std::unordered_map<std::string, SeriesData> series_data_;
 };
 
-// ---------------------------------------------------------------------------
-// QuaternionToolbox
-// ---------------------------------------------------------------------------
-
 class QuaternionToolbox : public PJ::ToolboxPluginBase {
  public:
   QuaternionToolbox() {
-    // Wire the dialog's Save button to (re)install the transform. Non-modal toolbox
-    // panels don't round-trip accept()/loadConfig() on Save, so this is the path
-    // that hands the host the Luau class when the user clicks Save.
+    // Non-modal toolbox panels don't round-trip accept()/loadConfig() on Save, so Save installs the transform here.
     dialog_.setOnSave([this]() {
       if (!dialog_.isValid()) {
         return;
@@ -338,10 +484,8 @@ class QuaternionToolbox : public PJ::ToolboxPluginBase {
       }
     });
 
-    // A toolbox opened *before* the data is loaded snapshots an empty catalog
-    // in getDialog(), so its preview has no series to plot. There is no periodic
-    // toolbox tick to lean on; instead, re-read the catalog when the user drops
-    // curves (the moment the needed series become known). One fetch per drop.
+    // A toolbox opened before the data loads snapshots an empty catalog and there is no toolbox tick, so re-read
+    // the catalog on each drop (when the needed series become known).
     dialog_.setOnRefresh([this]() { refreshDialogFromCatalog(); });
   }
 
@@ -354,9 +498,8 @@ class QuaternionToolbox : public PJ::ToolboxPluginBase {
     if (!status) {
       return status;
     }
-    // Request the data-processors host bridge: the plugin hands the host a Luau
-    // class (4 inputs -> 3 outputs) run live as a DerivedEngine node instead of
-    // computing RPY itself. Optional — an older host simply won't expose it.
+    // The host runs the plugin's Luau class (4 inputs -> 3 outputs) live as a DerivedEngine node. Optional: an
+    // older host does not expose the service.
     if (auto dp = services.get<PJ::sdk::DataProcessorsHostService>()) {
       dp_view_ = *dp;
     }
@@ -364,8 +507,7 @@ class QuaternionToolbox : public PJ::ToolboxPluginBase {
   }
 
   PJ_borrowed_dialog_t getDialog() override {
-    // Populate the dialog's field list + preview data from the catalog before
-    // opening; subsequent refreshes are driven by the dialog's onTick (see ctor).
+    // Snapshot the catalog before opening; later refreshes happen on drop (see ctor).
     refreshDialogFromCatalog();
     return PJ::borrowDialog(dialog_);
   }
@@ -383,10 +525,8 @@ class QuaternionToolbox : public PJ::ToolboxPluginBase {
       created_ = false;  // options changed -> the node must be rebuilt
     }
     if (dialog_.isValid() && dp_view_.valid()) {
-      // Best-effort: if the inputs are not resolvable yet (a layout restored before
-      // its data loaded), this is NOT a config-load failure — onDataChanged reinstalls
-      // once the data arrives (created_ stays false on a failed apply). Swallow the
-      // error so the layout still loads cleanly.
+      // Best-effort: inputs may not resolve yet (layout restored before its data loaded). That is not a
+      // config-load failure: onDataChanged reinstalls once the data arrives (created_ stays false on failure).
       (void)applyTransform();
     }
     return PJ::okStatus();
@@ -396,11 +536,9 @@ class QuaternionToolbox : public PJ::ToolboxPluginBase {
     if (!dialog_.isValid() || !dp_view_.valid()) {
       return;
     }
-    // The host node recomputes live once installed, so usually there is nothing to
-    // do. Two cases still need a (re)install: the config arrived before the data (so
-    // the inputs could not be resolved at loadConfig time), and a session clear /
-    // dataset reload that tore the node down while created_ stayed set. Detect the
-    // latter by checking the node is still among the host's live processors.
+    // The installed node recomputes live. Two cases still need a (re)install: the config arrived before the data,
+    // and a session clear / dataset reload tore the node down while created_ stayed set (detected via the host's
+    // live processor list).
     if (created_ && nodeStillInstalled()) {
       return;
     }
@@ -410,11 +548,8 @@ class QuaternionToolbox : public PJ::ToolboxPluginBase {
   }
 
  private:
-  // True when the node we last installed is still among the host's live processors.
-  // Lets onDataChanged notice a teardown (session clear / dataset reload) and
-  // reinstall. list() is optional in the ABI; if the host does not expose it we
-  // cannot observe a teardown, so assume the node persists (the created_-only
-  // behavior) rather than rebuilding the script on every data change.
+  // list() is optional in the ABI; without it a teardown is unobservable, so assume the node persists rather than
+  // rebuilding the script on every data change.
   [[nodiscard]] bool nodeStillInstalled() const {
     if (last_id_.empty()) {
       return false;
@@ -426,11 +561,8 @@ class QuaternionToolbox : public PJ::ToolboxPluginBase {
     return std::find(ids->begin(), ids->end(), last_id_) != ids->end();
   }
 
-  // Pull the catalog into the dialog: the field names it validates drops
-  // against and the per-series data the preview chart plots. Called at two
-  // discrete moments — when the dialog opens (getDialog) and when the user
-  // drops curves (onItemsDropped via the on_refresh_ callback) — so a toolbox
-  // opened before the data was loaded still gets fresh series for its preview.
+  // Pulls the field names drops are validated against and the series the preview plots. Called on dialog open and
+  // on each drop, so a toolbox opened before the data loaded still gets fresh series.
   void refreshDialogFromCatalog() {
     if (!toolboxHostBound()) {
       return;
@@ -450,22 +582,25 @@ class QuaternionToolbox : public PJ::ToolboxPluginBase {
         const auto& f = all_fields[fi];
         std::string name = topic_name + "/" + std::string(PJ::sdk::toStringView(f.name));
         names.push_back(name);
+        // Only the four inputs are previewed; reading every series would copy the whole catalog on each drop.
+        if (name != dialog_.inputX() && name != dialog_.inputY() && name != dialog_.inputZ() &&
+            name != dialog_.inputW()) {
+          continue;
+        }
 
-        // Read series data for the preview chart.
         auto series = host.readSeries(f.handle);
-        if (series && series->type() == PJ::PrimitiveType::kFloat64) {
+        if (series) {
           auto ts = series->timestamps();
-          const double* values = series->valuesAsFloat64();
+          std::vector<double> values = numericValuesAsDouble(*series);
           size_t count = ts.size();
 
-          if (values != nullptr) {
+          if (!values.empty()) {
             QuaternionDialog::SeriesData sd;
             sd.timestamps.resize(count);
-            sd.values.resize(count);
             for (size_t i = 0; i < count; ++i) {
               sd.timestamps[i] = static_cast<double>(ts[i]);
-              sd.values[i] = values[i];
             }
+            sd.values = std::move(values);
             data_map[name] = std::move(sd);
           }
         }
@@ -482,16 +617,13 @@ class QuaternionToolbox : public PJ::ToolboxPluginBase {
       return PJ::unexpected("host did not expose pj.data_processors.v1");
     }
 
-    // Inputs are FIELD names ("quat/w", "quat/x", ...); the host resolves each to a
-    // topic column (field-level binding). The order is w, x, y, z so the script's
+    // Inputs are FIELD names ("quat/w", ...) the host binds to topic columns. Order is w, x, y, z so the script's
     // calculate(time, value, v1, v2, v3) reads value=w, v1=x, v2=y, v3=z.
     const std::array<std::string, 4> input_names = {
         dialog_.inputW(), dialog_.inputX(), dialog_.inputY(), dialog_.inputZ()};
 
-    // Output: ONE topic with named columns roll/pitch/yaw (single-topic parity). The
-    // host's grouped-output convention is a single structured "<topic>:f1,f2,..."
-    // entry — the prefix (sans trailing '/') is the topic, the script returns the 3
-    // values that fill the 3 columns.
+    // ONE topic with roll/pitch/yaw columns, as a grouped-output entry "<topic>:f1,f2,...": the prefix without its
+    // trailing '/' is the topic.
     std::string topic = dialog_.outputPrefix();
     while (!topic.empty() && topic.back() == '/') {
       topic.pop_back();
@@ -507,8 +639,7 @@ class QuaternionToolbox : public PJ::ToolboxPluginBase {
     const std::string id = topic;  // host namespaces it under the plugin id
     const std::string grouped_output = topic + ":roll,pitch,yaw";
 
-    // Re-target: drop a node whose id changed (the output prefix was edited) so the
-    // old output does not linger orphaned alongside the new one.
+    // An edited output prefix changes the id: drop the old node so its output does not linger.
     if (!last_id_.empty() && last_id_ != id) {
       (void)dp_view_.remove(last_id_);
     }
@@ -540,14 +671,8 @@ class QuaternionToolbox : public PJ::ToolboxPluginBase {
     }
   }
 
-  // Build a self-describing Luau filter class (4 inputs -> 3 outputs) that the host
-  // compiles and runs live as a DerivedEngine node. It ports QuaternionToRPYConverter:
-  // normalize the quaternion, derive roll/pitch/yaw from the rotation matrix (asin
-  // clamped at the gimbal-lock poles), then optionally unwrap each angle into a
-  // continuous signal. The per-instance unwrap state lives in the factory closure,
-  // so it persists across the host's per-sample calculate() calls (the engine drives
-  // calculate in ascending timestamp order). `degrees` bakes the rad->deg scale into
-  // the script; `unwrap` toggles the +/-2*pi continuity correction.
+  // Luau class mirroring QuaternionToRPYConverter. The unwrap state lives in the factory closure and relies on the
+  // engine calling calculate() in ascending timestamp order. `degrees` bakes the rad->deg scale into the script.
   static std::string buildScript(const std::string& id, bool degrees, bool unwrap) {
     std::string s;
     s += "-- pj-script: luau\n";

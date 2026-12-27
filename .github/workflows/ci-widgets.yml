@@ -1,13 +1,12 @@
 name: CI Widgets
 
 # The plugins that link Qt: the widget-family libraries (widget_basic) and data_stream_can, the one
-# non-widget plugin that opts into Qt (ALLOW_QT, for QtSerialBus). They get their own lane, with the
-# official Qt named in QT_VERSION installed, so that every other CI lane stays Qt-free; the Qt-free
-# lanes skip them (see "List plugins" in ci-linux.yml). The host loads a widget library only when it
-# was built against the same Qt major.minor, and a Qt-linking plugin built against another one fails
-# to load, which is why Qt comes from the official installer and not from Conan or the distribution.
+# non-widget plugin that opts into Qt (ALLOW_QT, for QtSerialBus). They get their own lane with the
+# official Qt from QT_VERSION; every other lane stays Qt-free and skips them (see
+# scripts/ci_affected_plugins.py). The host loads a Qt-linked library only if it was built against
+# the same Qt major.minor, hence the official installer rather than Conan or the distribution.
 #
-# Two legs only: Ubuntu 22.04 (the host needs GLIBCXX_3.4.30 and no newer) and Windows with MSVC
+# Two legs: Ubuntu 22.04 (the host needs GLIBCXX_3.4.30 and no newer) and Windows with MSVC
 # 14.44 (windows-2022, as in ci-windows.yml).
 
 on:
@@ -28,6 +27,7 @@ on:
       - 'QT_VERSION'
       - '.github/actions/install-qt/**'
       - '.github/workflows/ci-widgets.yml'
+      - '!**/*.md'
   push:
     branches: [main]
     paths:
@@ -44,6 +44,7 @@ on:
       - 'QT_VERSION'
       - '.github/actions/install-qt/**'
       - '.github/workflows/ci-widgets.yml'
+      - '!**/*.md'
 
 concurrency:
   group: ci-widgets-${{ github.ref }}
@@ -122,3 +123,36 @@ jobs:
         # Qt bin directory install-qt puts on PATH, and the canbus backends through QT_PLUGIN_PATH.
         shell: bash
         run: ctest --test-dir build/data_stream_can/Release --output-on-failure -V --parallel 1
+
+  # Publish the widget_basic and data_stream_can status badges to the shared `badges` branch (only
+  # this workflow builds them). Shares the `badges-branch` concurrency group with CI Linux and CI ROS2 so their
+  # pushes serialize.
+  update-badge:
+    name: update status badge
+    needs: [widgets]
+    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    concurrency:
+      group: badges-branch
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Write status badge JSON
+        shell: bash
+        run: |
+          for plugin in widget_basic data_stream_can; do
+            python3 scripts/write_badge_json.py \
+              --plugin "$plugin" \
+              --status "${{ needs.widgets.result }}" \
+              --out-dir badge-out
+          done
+
+      - name: Publish badge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: scripts/publish_badges.sh badge-out

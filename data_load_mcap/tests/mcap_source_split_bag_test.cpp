@@ -4,6 +4,7 @@
 #define MCAP_IMPLEMENTATION
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -13,6 +14,7 @@
 #include <pj_plugins/host/data_source_library.hpp>
 #include <pj_plugins/host/service_registry_builder.hpp>
 #include <pj_plugins/testing/delegated_ingest_fixture.hpp>
+#include <pj_utf8_path/utf8_path.hpp>
 #include <string>
 #include <vector>
 
@@ -28,7 +30,7 @@ void writeSplit(
     const fs::path& path, const std::vector<std::string>& topics, int count, mcap::Timestamp t0,
     std::optional<mcap::Timestamp> latched_publish = std::nullopt) {
   mcap::McapWriter writer;
-  ASSERT_TRUE(writer.open(path.string(), mcap::McapWriterOptions("ros2")).ok());
+  ASSERT_TRUE(writer.open(PJ::utf8_path::pathToUtf8(path), mcap::McapWriterOptions("ros2")).ok());
   mcap::Schema schema("std_msgs/msg/Int32", "ros2msg", "int32 data");
   writer.addSchema(schema);
   const std::string payload("\x00\x01\x00\x00\x2a\x00\x00\x00", 8);
@@ -60,7 +62,29 @@ struct ImportResult {
   PJ::sdk::testing::DelegatedIngestFixture::Recording recording;
 };
 
-ImportResult importPath(const fs::path& path) {
+// A host whose parser rejects every message of one topic, as when its payloads do not decode: wraps the
+// fixture's push_message and fails the pushes on that topic's binding.
+struct RefusingHost {
+  static inline PJ::sdk::testing::DelegatedIngestFixture* fixture = nullptr;
+  static inline const PJ_data_source_runtime_host_vtable_t* inner = nullptr;
+  static inline std::string refused_topic;
+
+  static bool pushMessage(
+      void* context, PJ_parser_binding_handle_t handle, std::int64_t timestamp_ns, PJ_message_data_fetcher_t fetch,
+      PJ_error_t* error) noexcept {
+    const auto bindings = fixture->snapshot().bindings;
+    if (handle.id > 0 && handle.id <= bindings.size() && bindings[handle.id - 1].topic == refused_topic) {
+      if (fetch.release) {
+        fetch.release(fetch.ctx);
+      }
+      PJ::sdk::fillError(error, 1, "test", "CDR read error: not enough data to decode");
+      return false;
+    }
+    return inner->push_message(context, handle, timestamp_ns, fetch, error);
+  }
+};
+
+ImportResult importPath(const fs::path& path, const std::string& refused_topic = {}) {
   ImportResult result;
   auto library = PJ::DataSourceLibrary::load(std::string(MCAP_SOURCE_PLUGIN_PATH));
   if (!library) {
@@ -80,12 +104,23 @@ ImportResult importPath(const fs::path& path) {
   }();
   registry.registerService<PJ::sdk::SourceWriteHostService>(
       PJ_source_write_host_t{.ctx = &fixture, .vtable = &kNoWrites});
-  registry.registerService<PJ::sdk::DataSourceRuntimeHostService>(fixture.dataSourceView().raw());
+  PJ_data_source_runtime_host_t runtime_host = fixture.dataSourceView().raw();
+  PJ_data_source_runtime_host_vtable_t refusing_vtable{};
+  if (!refused_topic.empty()) {
+    RefusingHost::fixture = &fixture;
+    RefusingHost::inner = runtime_host.vtable;
+    RefusingHost::refused_topic = refused_topic;
+    refusing_vtable = *runtime_host.vtable;
+    refusing_vtable.push_message = &RefusingHost::pushMessage;
+    runtime_host.vtable = &refusing_vtable;
+  }
+  registry.registerService<PJ::sdk::DataSourceRuntimeHostService>(runtime_host);
   if (auto st = handle.bind(registry.view()); !st) {
     result.error = "bind: " + st.error();
     return result;
   }
-  if (auto st = handle.loadConfig(R"({"filepath":")" + path.generic_string() + R"("})"); !st) {
+  if (auto st = handle.loadConfig(R"({"filepath":")" + PJ::utf8_path::utf8String(path.generic_u8string()) + R"("})");
+      !st) {
     result.error = "loadConfig: " + st.error();
     return result;
   }
@@ -111,8 +146,10 @@ class SplitBagImport : public ::testing::Test {
     std::error_code ignored;  // best effort: never fail a test on cleanup
     fs::remove_all(dir_, ignored);
   }
-  void writeYaml(const std::string& body) {
-    std::ofstream(dir_ / "metadata.yaml", std::ios::binary) << "rosbag2_bagfile_information:\n" << body;
+  void writeYaml(const std::string& body, const fs::path& folder = {}) {
+    std::ofstream((folder.empty() ? dir_ : folder) / "metadata.yaml", std::ios::binary)
+        << "rosbag2_bagfile_information:\n"
+        << body;
   }
   fs::path dir_;
 };
@@ -180,6 +217,42 @@ TEST_F(SplitBagImport, PlainMcapStillImportsOnItsOwn) {
   EXPECT_EQ(result.recording.pushes.size(), 6u);
 }
 
+// The host hands the plugin its paths as UTF-8; on Windows a narrow open reads them in the ANSI code page.
+TEST_F(SplitBagImport, PlainMcapInAFolderWithNonAsciiNameImports) {
+  const fs::path folder = dir_ / fs::path(u8"utf8_\u043f\u0443\u0442\u044c_\u98db\u884c");
+  fs::create_directories(folder);
+  const fs::path file = folder / fs::path(u8"\u0437\u0430\u043f\u0438\u0441\u044c_\u8a18\u9332.mcap");
+  writeSplit(file, {"/a", "/b"}, 3, 2000);
+
+  const ImportResult result = importPath(file);
+  ASSERT_TRUE(result.ok) << result.error;
+  EXPECT_EQ(result.recording.bindings.size(), 2u);
+  EXPECT_EQ(result.recording.pushes.size(), 6u);
+}
+
+TEST_F(SplitBagImport, SplitBagWithNonAsciiNamesImports) {
+  const fs::path folder = dir_ / fs::path(u8"utf8_\u043f\u0443\u0442\u044c_\u98db\u884c");
+  fs::create_directories(folder);
+  const std::u8string first = u8"\u0447\u0430\u0441\u0442\u044c_0.mcap";
+  const std::u8string second = u8"\u90e8\u5206_1.mcap";
+  writeSplit(folder / fs::path(first), {"/a"}, 2, 1000);
+  writeSplit(folder / fs::path(second), {"/a", "/b"}, 3, 2000);
+  writeYaml(
+      "  storage_identifier: mcap\n"
+      "  relative_file_paths:\n"
+      "    - " +
+          PJ::utf8_path::utf8String(first) +
+          "\n"
+          "    - " +
+          PJ::utf8_path::utf8String(second) + "\n",
+      folder);
+
+  const ImportResult result = importPath(folder / "metadata.yaml");
+  ASSERT_TRUE(result.ok) << result.error;
+  EXPECT_EQ(result.recording.bindings.size(), 2u);
+  EXPECT_EQ(result.recording.pushes.size(), 8u);
+}
+
 TEST_F(SplitBagImport, SqliteBagIsRejectedWithoutPushingAnything) {
   writeYaml(
       "  storage_identifier: sqlite3\n"
@@ -191,6 +264,72 @@ TEST_F(SplitBagImport, SqliteBagIsRejectedWithoutPushingAnything) {
   EXPECT_NE(result.error.find("sqlite3"), std::string::npos) << result.error;
   EXPECT_TRUE(result.recording.bindings.empty());
   EXPECT_TRUE(result.recording.pushes.empty());
+}
+
+// One topic whose every message fails to decode must not take the others down: a high-rate bad topic recorded before a
+// good one must not hit the consecutive-failure cap and abort the whole import.
+TEST_F(SplitBagImport, UndecodableTopicDoesNotAbortTheOthers) {
+  const fs::path merged = dir_ / "rec.mcap";
+  {
+    // One file, every /bad message logged before the first /good one.
+    mcap::McapWriter writer;
+    ASSERT_TRUE(writer.open(merged.string(), mcap::McapWriterOptions("ros2")).ok());
+    mcap::Schema schema("std_msgs/msg/Int32", "ros2msg", "int32 data");
+    writer.addSchema(schema);
+    mcap::Channel bad("/bad", "cdr", schema.id);
+    writer.addChannel(bad);
+    mcap::Channel good("/good", "cdr", schema.id);
+    writer.addChannel(good);
+    const std::string payload("\x00\x01\x00\x00\x2a\x00\x00\x00", 8);
+    auto write = [&](mcap::ChannelId id, mcap::Timestamp t) {
+      mcap::Message msg;
+      msg.channelId = id;
+      msg.logTime = msg.publishTime = t;
+      msg.data = reinterpret_cast<const std::byte*>(payload.data());
+      msg.dataSize = payload.size();
+      ASSERT_TRUE(writer.write(msg).ok());
+    };
+    for (mcap::Timestamp i = 0; i < 150; ++i) {
+      write(bad.id, 1000 + i);
+    }
+    for (mcap::Timestamp i = 0; i < 10; ++i) {
+      write(good.id, 2000 + i);
+    }
+    writer.close();
+  }
+
+  const ImportResult result = importPath(merged, "/bad");
+  ASSERT_TRUE(result.ok) << result.error;
+
+  uint32_t good_id = 0;
+  for (size_t i = 0; i < result.recording.bindings.size(); ++i) {
+    if (result.recording.bindings[i].topic == "/good") {
+      good_id = static_cast<uint32_t>(i + 1);
+    }
+  }
+  ASSERT_NE(good_id, 0u);
+  size_t good_pushes = 0;
+  for (const auto& push : result.recording.pushes) {
+    good_pushes += push.binding == good_id ? 1 : 0;
+  }
+  EXPECT_EQ(good_pushes, 10u);
+
+  std::vector<std::string> about_bad;
+  for (const auto& note : result.recording.notifications) {
+    if (note.find("/bad") != std::string::npos) {
+      about_bad.push_back(note);
+    }
+  }
+  ASSERT_EQ(about_bad.size(), 1u) << ::testing::PrintToString(result.recording.notifications);
+  EXPECT_NE(about_bad.front().find("CDR read error"), std::string::npos) << about_bad.front();
+}
+
+// Every message failing is still a failed load.
+TEST_F(SplitBagImport, ImportWhoseEveryMessageFailsIsAnError) {
+  writeSplit(dir_ / "rec.mcap", {"/bad"}, 150, 1000);
+  const ImportResult result = importPath(dir_ / "rec.mcap", "/bad");
+  EXPECT_FALSE(result.ok);
+  EXPECT_NE(result.error.find("loaded no messages"), std::string::npos) << result.error;
 }
 
 }  // namespace

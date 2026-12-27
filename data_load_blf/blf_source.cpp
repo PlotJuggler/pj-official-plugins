@@ -5,6 +5,7 @@
 #include <pj_can_dbc/can_decoder.hpp>
 #include <pj_can_dbc/can_topic.hpp>
 #include <pj_can_dbc/signal_row.hpp>
+#include <pj_utf8_path/utf8_path.hpp>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -16,9 +17,7 @@
 
 namespace {
 
-// Imports Vector BLF CAN logs. Each CAN channel is decoded with its own DBC
-// database(s) (per-channel mapping); decoded signals become timeseries grouped
-// as one topic per (channel, message).
+// Each CAN channel is decoded with its own DBC(s); one topic per (channel, message).
 class BlfSource : public PJ::FileSourceBase {
  public:
   uint64_t extraCapabilities() const override {
@@ -29,9 +28,8 @@ class BlfSource : public PJ::FileSourceBase {
     return PJ::borrowDialog(dialog_);
   }
 
-  // The dialog owns the config JSON round-trip; the host replaces the source
-  // config with the dialog's saveConfig() after accept, so delegating keeps a
-  // single source of truth (matches data_load_mcap/csv/parquet).
+  // The host replaces the source config with the dialog's saveConfig() after accept, so the dialog is the single
+  // source of truth.
   std::string saveConfig() const override {
     return dialog_.saveConfig();
   }
@@ -50,11 +48,10 @@ class BlfSource : public PJ::FileSourceBase {
     }
 
     std::error_code ec;
-    const std::uintmax_t file_size = std::filesystem::file_size(filepath, ec);
+    const std::uintmax_t file_size = std::filesystem::file_size(PJ::utf8_path::pathFromUtf8(filepath), ec);
     const std::uint64_t total = ec ? 0 : static_cast<std::uint64_t>(file_size);
     (void)runtimeHost().progressStart("Importing BLF", total, true);
 
-    // One decoder per CAN channel, each loaded with that channel's DBC(s).
     std::unordered_map<std::uint16_t, pj_can_dbc::CanDecoder> decoders;
     for (const auto& [channel, paths] : dialog_.channelDbcs()) {
       auto& decoder = decoders[channel];
@@ -69,8 +66,7 @@ class BlfSource : public PJ::FileSourceBase {
           PJ::DataSourceMessageLevel::kWarning, "no DBC database assigned to any channel; nothing will be decoded");
     }
 
-    // Keyed by (channel, id, extended) packed numerically so the hot per-frame
-    // lookup avoids building a string; the topic name is only built on a miss.
+    // Keyed by (channel, id, extended) packed numerically so the per-frame lookup builds no string.
     std::unordered_map<std::uint64_t, PJ::sdk::TopicHandle> topics;
     pj_can_dbc::SignalRowBuilder row_builder;
     std::uint64_t decoded_frames = 0;
@@ -79,7 +75,7 @@ class BlfSource : public PJ::FileSourceBase {
     std::uint64_t no_dbc_channel = 0;
     std::uint64_t seen = 0;
     bool cancelled = false;
-    // Poll cancel / update progress every N frames (N a power of two).
+    // Cancel/progress poll interval (power of two minus one, used as a mask).
     constexpr std::uint64_t kCancelPollMask = 4095;
 
     blf_detail::BlfStats stats;
@@ -91,8 +87,7 @@ class BlfSource : public PJ::FileSourceBase {
               cancelled = true;
               return false;  // stop reading; cancellation handled below
             }
-            // Advance the byte-denominated bar via the header's object count
-            // (stats counts advance live during the read).
+            // The bar is byte-denominated; advance it via the header's object count.
             if (total > 0 && stats.total_objects > 0) {
               const std::uint64_t done = seen + stats.skipped_objects;
               const std::uint64_t scaled = total * std::min(done, stats.total_objects) / stats.total_objects;
@@ -152,7 +147,8 @@ class BlfSource : public PJ::FileSourceBase {
       summary += "; " + std::to_string(unmatched) + " frame(s) had no DBC match";
     }
     if (undecodable > 0) {
-      summary += "; " + std::to_string(undecodable) + " matched frame(s) could not be decoded (truncated frame)";
+      summary += "; " + std::to_string(undecodable) +
+                 " matched frame(s) could not be decoded (frame shorter than its message)";
     }
     if (no_dbc_channel > 0) {
       summary += "; " + std::to_string(no_dbc_channel) + " frame(s) on channels with no DBC";
@@ -170,5 +166,6 @@ class BlfSource : public PJ::FileSourceBase {
 
 }  // namespace
 
-PJ_DIALOG_PLUGIN(blf_detail::BlfDialog)
+// Namespaced dialog class: the static (WASM) build needs an unqualified getter name.
+PJ_DIALOG_PLUGIN_NAMED(blf_detail::BlfDialog, BlfDialog, nullptr)
 PJ_DATA_SOURCE_PLUGIN(BlfSource, kBlfManifest)

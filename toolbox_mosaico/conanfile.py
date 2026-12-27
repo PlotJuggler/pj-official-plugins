@@ -4,9 +4,7 @@ from conan import ConanFile
 
 # Single source of truth for the plotjuggler_sdk version: the SDK_VERSION file at the
 # repo root (read live), shared by the root recipe and every plugin recipe. Edit it with
-# scripts/bump_core_version.py. Mosaico's cursor-aware query-assist needs the caret dialog
-# SDK (onCodeChangedWithCursor / codeChanged(code,cursor) / codeCursor) that landed in
-# 0.5.1, which the repo-wide pin (now 0.6.0) comfortably satisfies.
+# scripts/bump_core_version.py.
 _SDK_VERSION = (
     open(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "SDK_VERSION"))
     .read()
@@ -21,9 +19,9 @@ class ToolboxMosaicoConan(ConanFile):
     generators = "CMakeDeps", "CMakeToolchain"
     requires = (
         f"plotjuggler_sdk/{_SDK_VERSION}",
-        "gtest/1.17.0",
+        "gtest/1.18.0",
         "nlohmann_json/3.12.0",
-        "arrow/23.0.1",
+        "arrow/26.0.1",
         "lua/5.4.6",
         "sol2/3.5.0",
         # fmt required transitively by plotjuggler_sdk's pj_plugins

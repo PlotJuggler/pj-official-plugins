@@ -36,6 +36,11 @@
  */
 
 #include <dlfcn.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+
+#include <cstdint>
+#endif
 
 #include <array>
 #include <cstdio>
@@ -181,6 +186,32 @@ bool distroDirectoryExists(std::string_view distro) {
   return std::filesystem::exists("/opt/ros/" + std::string(distro) + "/setup.bash");
 }
 
+// The running executable, symlinks resolved.
+std::optional<std::filesystem::path> executablePath() {
+  std::error_code ec;
+#if defined(__APPLE__)
+  std::uint32_t size = 0;
+  _NSGetExecutablePath(nullptr, &size);
+  std::string buffer(size, '\0');
+  if (_NSGetExecutablePath(buffer.data(), &size) != 0) {
+    return std::nullopt;
+  }
+  auto exe = std::filesystem::canonical(buffer.c_str(), ec);
+#else
+  auto exe = std::filesystem::canonical("/proc/self/exe", ec);
+#endif
+  if (ec) {
+    return std::nullopt;
+  }
+  return exe;
+}
+
+#if defined(__APPLE__)
+constexpr std::string_view kRclcppLibrary = "librclcpp.dylib";
+#else
+constexpr std::string_view kRclcppLibrary = "librclcpp.so";
+#endif
+
 // The conda environment PlotJuggler runs from, when that environment holds
 // rclcpp (RoboStack). Keyed on the executable, not on CONDA_PREFIX: the
 // RoboStack payload resolves its ROS libraries through the executable's
@@ -188,24 +219,29 @@ bool distroDirectoryExists(std::string_view distro) {
 // the environment that provides them.
 std::optional<std::filesystem::path> roboStackEnvironment() {
   std::error_code ec;
-  const auto exe = std::filesystem::canonical("/proc/self/exe", ec);
-  if (ec) {
+  const auto exe = executablePath();
+  if (!exe) {
     return std::nullopt;
   }
-  auto env = exe.parent_path().parent_path();
-  if (!std::filesystem::exists(env / "lib" / "librclcpp.so", ec)) {
+  auto env = exe->parent_path().parent_path();
+  if (!std::filesystem::exists(env / "lib" / kRclcppLibrary, ec)) {
     return std::nullopt;
   }
   return env;
 }
 
-// The distro whose rclcpp a conda environment holds, from its package records
-// (conda-meta/ros-<distro>-rclcpp-<version>-<build>.json).
+// The distro whose rclcpp a conda environment holds, from its package records:
+// conda-meta/ros-<distro>-rclcpp-<version>-<build>.json, or, where RoboStack
+// ships the distro-less ros2-rclcpp (lyrical; jazzy/kilted on macOS), the
+// distro in ros2-distro-mutex's build string (ros2-distro-mutex-<ver>-<distro>_<n>.json).
 bool condaHasDistro(const std::filesystem::path& env, std::string_view distro) {
   const std::string prefix = "ros-" + std::string(distro) + "-rclcpp-";
+  const std::string mutex_build = "-" + std::string(distro) + "_";
   std::error_code ec;
   for (const auto& entry : std::filesystem::directory_iterator(env / "conda-meta", ec)) {
-    if (entry.path().filename().string().starts_with(prefix)) {
+    const auto name = entry.path().filename().string();
+    if (name.starts_with(prefix) ||
+        (name.starts_with("ros2-distro-mutex-") && name.find(mutex_build) != std::string::npos)) {
       return true;
     }
   }
@@ -276,7 +312,7 @@ void loadInnerImpl(
     g_last_error = "ROS 2 distribution '" + *distro + "'" + (robostack ? " (RoboStack)" : "") +
                    " is installed but no matching binary is shipped in this extension. "
                    "Supported: " +
-                   supportedDistrosList() + (robostack ? "; with RoboStack: jazzy, kilted." : ".");
+                   supportedDistrosList() + (robostack ? "; with RoboStack: jazzy, kilted, lyrical." : ".");
     return;
   }
 
@@ -335,14 +371,32 @@ void loadInnerImpl(
   g_dialog_vtable = dlg_vt;
 }
 
+// Where the per-distro payloads live. A RoboStack package installs this extension
+// into its environment (<env>/lib/plotjuggler/plugins/ros2-topic-subscriber/), and
+// PlotJuggler copies it from there into the per-user extensions folder, which is
+// shared by every environment on the machine: the copy holds the payloads of
+// whichever environment copied it first. So in a RoboStack environment that ships
+// the extension, load the payload from the environment itself.
+std::filesystem::path payloadDirectory(const std::optional<std::filesystem::path>& robostack_env) {
+  if (robostack_env) {
+    auto dir = *robostack_env / "lib" / "plotjuggler" / "plugins" / "ros2-topic-subscriber";
+    std::error_code ec;
+    if (std::filesystem::is_directory(dir / "dist", ec)) {
+      return dir;
+    }
+  }
+  return proxyDirectory();
+}
+
 // Runs loadInnerImpl exactly once and mirrors any failure reason to stderr. The
 // host may surface g_last_error via the optional PJ_get_proxy_last_error symbol,
 // but a host that doesn't know it would otherwise see a failed load as complete
 // silence — so always log it once here.
 void loadInnerOnce() {
   const auto distro = detectRosDistro();
+  const auto robostack_env = roboStackEnvironment();
   loadInnerImpl(
-      distro, proxyDirectory(), roboStackEnvironment().has_value(),
+      distro, payloadDirectory(robostack_env), robostack_env.has_value(),
       distro ? std::filesystem::path("/opt/ros") / *distro : std::filesystem::path{});
   if (g_data_source_vtable == nullptr && !g_last_error.empty()) {
     std::fprintf(stderr, "[ros2.proxy] %s\n", g_last_error.c_str());
@@ -371,13 +425,11 @@ void fillProxyError(PJ_error_t* out_error) {
   out_error->extended_kind[0] = '\0';
 }
 
-// ---------------------------------------------------------------------------
 // Trampolines. Each forwards verbatim to the inner vtable once it is resolved.
 // Expected runtime absence forwards to kUnavailableVtable instead. Payload
 // faults return null from create(), keeping normal host error reporting. The
 // proxy holds no per-instance state of its own — the context belongs to the
 // selected implementation and is forwarded unchanged through every slot.
-// ---------------------------------------------------------------------------
 
 void* proxyCreate() noexcept {
   const auto* inner = innerDataSource();
