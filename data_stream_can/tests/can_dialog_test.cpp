@@ -29,6 +29,7 @@ const json kFullConfig = {
     {"timestamps", "host"},
     {"dictionaries", {"/abs/path/powertrain.dbc", "/abs/b.csv"}},
     {"raw_unassigned", false},
+    {"protocol", "nmea2000"},
 };
 
 TEST(CanDialog, ConfigRoundTrip) {
@@ -45,16 +46,18 @@ TEST(CanDialog, ConfigRoundTrip) {
   EXPECT_EQ(settings.timestamps, TimestampSource::kHost);
   EXPECT_EQ(dialog.dictionaries(), (std::vector<std::string>{"/abs/path/powertrain.dbc", "/abs/b.csv"}));
   EXPECT_FALSE(dialog.rawUnassigned());
+  EXPECT_EQ(dialog.protocol(), pj_can_dbc::CanProtocol::kNmea2000);
 }
 
 TEST(CanDialog, MalformedConfigKeepsDefaults) {
   auto dialog = makeDialog();
-  EXPECT_TRUE(dialog.loadConfig(R"({"bitrate":"fast","dictionaries":7,"timestamps":"bogus"})"));
+  EXPECT_TRUE(dialog.loadConfig(R"({"bitrate":"fast","dictionaries":7,"timestamps":"bogus","protocol":"canopen"})"));
   const auto settings = dialog.busSettings();
   EXPECT_EQ(settings.bitrate, 0);
   EXPECT_TRUE(dialog.dictionaries().empty());
   EXPECT_EQ(settings.timestamps, TimestampSource::kDevice);
   EXPECT_TRUE(dialog.rawUnassigned());
+  EXPECT_EQ(dialog.protocol(), pj_can_dbc::CanProtocol::kRaw);
   EXPECT_NO_THROW((void)dialog.widget_data());
   EXPECT_FALSE(dialog.loadConfig("{not json"));
 }
@@ -92,6 +95,10 @@ TEST(CanDialog, WidgetEditsReachBusSettings) {
   dialog.onToggled("checkCanFd", true);
   dialog.onIndexChanged("comboDataBitrate", 2);
   dialog.onIndexChanged("comboTimestamps", 1);
+  EXPECT_TRUE(dialog.onIndexChanged("comboProtocol", 1));
+  EXPECT_FALSE(dialog.onIndexChanged("comboProtocol", 3));  // out of range: keeps J1939
+  EXPECT_EQ(dialog.protocol(), pj_can_dbc::CanProtocol::kJ1939);
+  EXPECT_EQ(json::parse(dialog.saveConfig()).value("protocol", ""), "j1939");
   const auto settings = dialog.busSettings();
   EXPECT_EQ(settings.backend, "virtualcan");
   EXPECT_EQ(settings.interface_name, "vcan0");

@@ -167,6 +167,12 @@ std::string CanDialog::widget_data() {
   }
   wd.setFilePicker("buttonAddDictionary", "Add .dbc / .csv...", "*.dbc *.csv", "Select a .dbc or CSV signal table");
   wd.setEnabled("buttonRemoveDictionary", has_selection);
+  std::vector<std::string> protocol_labels;
+  for (const auto& name : pj_can_dbc::kProtocolNames) {
+    protocol_labels.emplace_back(name.label);
+  }
+  wd.setItems("comboProtocol", protocol_labels);
+  wd.setCurrentIndex("comboProtocol", static_cast<int>(protocol_));
   wd.setChecked("checkRawUnassigned", raw_unassigned_);
 
   wd.setOkEnabled(!settings_.backend.empty() && !settings_.interface_name.empty());
@@ -195,6 +201,7 @@ bool CanDialog::loadConfig(std::string_view config_json) {
     }
   }
   raw_unassigned_ = boolOr(cfg, "raw_unassigned", true);
+  protocol_ = pj_can_dbc::protocolFromConfig(stringOr(cfg, "protocol", "raw")).value_or(pj_can_dbc::CanProtocol::kRaw);
   selected_dictionary_.clear();
   lists_loaded_ = false;  // re-list: the saved backend may not be installed here
   return true;
@@ -210,6 +217,7 @@ std::string CanDialog::saveConfig() const {
   cfg["timestamps"] = kTimestampKeys[settings_.timestamps == TimestampSource::kHost ? 1 : 0];
   cfg["dictionaries"] = dictionaries_;
   cfg["raw_unassigned"] = raw_unassigned_;
+  cfg["protocol"] = std::string(pj_can_dbc::protocolName(protocol_).config);
   return cfg.dump();
 }
 
@@ -233,6 +241,14 @@ bool CanDialog::onIndexChanged(std::string_view widget_name, int index) {
   }
   if (widget_name == "comboDataBitrate") {
     pickBitrate(kDataBitrates, index, settings_.data_bitrate);
+    return true;
+  }
+  if (widget_name == "comboProtocol") {
+    const auto protocol = pj_can_dbc::protocolAtIndex(index);
+    if (!protocol) {
+      return false;
+    }
+    protocol_ = *protocol;
     return true;
   }
   if (widget_name == "comboTimestamps") {

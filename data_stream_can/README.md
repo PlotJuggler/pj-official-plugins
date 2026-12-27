@@ -52,8 +52,17 @@ pcanbasic`), and as the start error of the stream (`<backend>/<interface>: ...`)
   [data_load_candump](../data_load_candump/README.md#arus-csv-dictionary)), all
   applied to the one interface. A file that fails to load is a warning, not a
   failure: the stream starts and the raw fallback still works.
+- **Protocol**: Raw CAN (default) matches a frame to its DBC message by the
+  whole id. **J1939** and **NMEA 2000** match an extended frame by its PGN, so
+  one DBC message decodes that parameter group from every source address and
+  priority, one topic per source (see Topic naming). **NMEA 2000** also
+  reassembles fast-packet messages (DBC messages longer than 8 bytes) from their
+  frames and decodes each once, at its first frame's time. Same behavior as the
+  [candump loader](../data_load_candump/README.md): both use the shared
+  `CanFrameRouter`.
 - **Raw fallback** (on by default): frames no dictionary decodes are published
-  as raw bytes.
+  as raw bytes. The frames of a fast-packet message are never published as raw
+  bytes.
 - Acquisition runs on its own thread; frames are handed over to PlotJuggler's
   poll and appended directly (no message parser in between).
 - A lost adapter or bus reports an error and stops the stream; frames received
@@ -66,9 +75,10 @@ pcanbasic`), and as the start error of the stream (`<backend>/<interface>: ...`)
     ten consecutive read errors with no frame in between, or the device leaving
     the connected state. A driver that goes silent without an error is not
     detected.
-- Stopping the stream reports a summary: frames decoded, message topics
+- Stopping the stream reports a summary: messages decoded, message topics
   created, unmatched / undecodable / no-dictionary frames, error frames and
-  remote frames.
+  remote frames and, under NMEA 2000, fast-packet messages and dropped
+  fast-packet frames (missing, out of order, or cut off by the stop).
 
 ## Topic naming
 
@@ -77,6 +87,9 @@ Identical to the [candump loader](../data_load_candump/README.md):
 - Decoded: one topic per message, `CAN/<interface>/<Message>`, one field per
   signal. A signal with a DBC `VAL_` table also gets a `<signal>_label` text
   field.
+- J1939 / NMEA 2000 (extended frames): `CAN/<interface>/<Message>/0x<SA>`, and
+  `CAN/<interface>/<Message>/0x<SA>/0x<DA>` for a destination-specific (PDU1)
+  message. A priority change does not split a topic.
 - Raw: `CAN/<interface>/0x<ID>` (upper-case hex, no padding), fields
   `byte0..byteN`.
 
@@ -101,11 +114,13 @@ Identical to the [candump loader](../data_load_candump/README.md):
   "data_bitrate": 0,
   "timestamps": "device",
   "dictionaries": ["/path/to/powertrain.dbc", "/path/to/dictionary.csv"],
-  "raw_unassigned": true
+  "raw_unassigned": true,
+  "protocol": "raw"
 }
 ```
 
 Every key is optional; a missing or wrongly-typed one keeps its default.
+`protocol`: `raw`, `j1939` or `nmea2000`.
 `bitrate` / `data_bitrate`: bit/s, `0` keeps the device's setting
 (`data_bitrate` applies only with `can_fd`; both must be `0` on `socketcan`). Dictionary paths are stored as
 given: a stream has no data file for them to be relative to. A saved backend not
@@ -164,6 +179,12 @@ ports.
   than 8 bytes (both `dbc_parser_cpp` limitations, shared with the file
   loaders). Such a CAN FD frame is counted undecodable and still reaches the
   raw fallback.
+- J1939 multi-frame transport (TP.CM / TP.DT / BAM) is not reassembled: a J1939
+  message longer than 8 bytes does not decode.
+- NMEA 2000 fast packets are recognized by the DBC message length. A DBC that
+  describes a fast-packet PGN with 8 bytes or less (canboat's `canboat.dbc` does
+  for all of them) decodes each frame on its own, with wrong values. Supply a DBC
+  with the true message lengths.
 - No macOS build (Linux x86_64 and Windows x64 only, where CI installs the
   official Qt).
 - **VirtualCAN**: its server is one process-wide Qt object, bound to the thread

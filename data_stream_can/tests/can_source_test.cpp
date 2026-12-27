@@ -166,6 +166,45 @@ TEST(CanSource, DecodesVirtualCanTrafficWithDbc) {
   EXPECT_EQ(countMessages(host, PJ_DATA_SOURCE_MESSAGE_INFO, "decoded"), 1);
 }
 
+// NMEA 2000: a 20-byte PGN 129029 message (the DBC id carries priority 3 and source 0xFE) arrives as three
+// fast-packet frames from source 0x10. It decodes once per complete message, into the per-source topic, and its
+// frames never show up as raw bytes.
+TEST(CanSource, ReassemblesNmea2000FastPacketsPerSource) {
+  ScratchDir scratch;
+  const auto dbc = scratch.root() / "n2k.dbc";
+  {
+    std::ofstream out(dbc);
+    out << "VERSION \"\"\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n"
+           "BO_ 2381841918 PositionLike: 20 ECU\n"
+           " SG_ SID : 0|8@1+ (1,0) [0|255] \"\" ECU\n"
+           " SG_ Tail : 136|16@1+ (1,0) [0|65535] \"\" ECU\n";
+  }
+  auto config = nlohmann::json::parse(configWith("can0", {generic(dbc)}));
+  config["protocol"] = "nmea2000";
+  auto session = startPlugin(config.dump());
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->started) << session->start_error;
+  auto writer = connectedWriter();
+  ASSERT_NE(writer, nullptr);
+
+  constexpr quint32 kId = 0x0DF80510;  // priority 3, PGN 129029, source 0x10: extended
+  const auto frame = [](std::initializer_list<unsigned char> bytes) {
+    return QCanBusFrame(kId, QByteArray(reinterpret_cast<const char*>(std::data(bytes)), qsizetype(bytes.size())));
+  };
+  const std::vector<QCanBusFrame> frames = {
+      frame({0x20, 20, 7, 1, 2, 3, 4, 5}),
+      frame({0x21, 6, 7, 8, 9, 10, 11, 12}),
+      frame({0x22, 13, 14, 15, 16, 17, 0x34, 0x12}),
+  };
+  const auto& host = session->host;
+  EXPECT_TRUE(sendUntil(*session, *writer, frames, [&] { return rowsOf(host, "CAN/can0/PositionLike/0x10") >= 1; }));
+  session->handle->stop();
+
+  EXPECT_GE(rowsOf(host, "CAN/can0/PositionLike/0x10"), 1U);
+  EXPECT_EQ(rowsOf(host, "CAN/can0/0xDF80510"), 0U);
+  EXPECT_EQ(countMessages(host, PJ_DATA_SOURCE_MESSAGE_INFO, "NMEA 2000 fast-packet message(s)"), 1);
+}
+
 TEST(CanSource, StartFailsWithReadableError) {
   auto session = startPlugin(R"({"backend":"nosuchbackend","interface":"can0"})");
   ASSERT_NE(session, nullptr);

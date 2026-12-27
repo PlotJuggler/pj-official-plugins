@@ -5,7 +5,11 @@
 // identified by its PGN, not the whole id: the same PGN arrives with any priority and from any source, while a
 // DBC stores one sample id per message.
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string_view>
 
 namespace pj_can_dbc {
 
@@ -15,6 +19,42 @@ enum class CanProtocol {
   kJ1939,     ///< extended frames by PGN
   kNmea2000,  ///< extended frames by PGN, plus fast-packet reassembly for messages longer than 8 bytes
 };
+
+/// A protocol's dialog label and its name in a saved config, shared by the candump loader and the CAN streamer.
+struct ProtocolName {
+  CanProtocol protocol;
+  std::string_view label;
+  std::string_view config;
+};
+
+/// Every protocol, in CanProtocol order (a protocol combo's index is the enum value).
+inline constexpr std::array<ProtocolName, 3> kProtocolNames = {{
+    {CanProtocol::kRaw, "Raw CAN", "raw"},
+    {CanProtocol::kJ1939, "J1939", "j1939"},
+    {CanProtocol::kNmea2000, "NMEA 2000", "nmea2000"},
+}};
+
+constexpr const ProtocolName& protocolName(CanProtocol protocol) {
+  return kProtocolNames[static_cast<std::size_t>(protocol)];
+}
+
+/// The protocol a saved config names; nullopt for an unknown name.
+constexpr std::optional<CanProtocol> protocolFromConfig(std::string_view config) {
+  for (const auto& name : kProtocolNames) {
+    if (name.config == config) {
+      return name.protocol;
+    }
+  }
+  return std::nullopt;
+}
+
+/// The protocol at a combo index; nullopt when out of range.
+constexpr std::optional<CanProtocol> protocolAtIndex(int index) {
+  if (index < 0 || static_cast<std::size_t>(index) >= kProtocolNames.size()) {
+    return std::nullopt;
+  }
+  return kProtocolNames[static_cast<std::size_t>(index)].protocol;
+}
 
 /// PDU format (PF): bits 16..23. Below 240 the message is PDU1 (destination-specific).
 constexpr std::uint8_t pduFormat(std::uint32_t can_id) {

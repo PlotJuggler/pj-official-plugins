@@ -142,6 +142,25 @@
      <property name="rightMargin"><number>9</number></property>
      <property name="bottomMargin"><number>6</number></property>
      <item>
+      <layout class="QHBoxLayout" name="protocolRow">
+       <item>
+        <widget class="QLabel" name="labelProtocol">
+         <property name="text"><string>Protocol</string></property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QComboBox" name="comboProtocol">
+         <property name="toolTip"><string>How frames find their DBC message. Raw CAN: by the whole id. J1939 and NMEA 2000: extended frames by PGN, one topic per source address (CAN/&lt;interface&gt;/&lt;Message&gt;/0x&lt;SA&gt;). NMEA 2000 also reassembles fast packets: the DBC messages longer than 8 bytes.</string></property>
+        </widget>
+       </item>
+       <item>
+        <spacer name="protocolSpacer">
+         <property name="orientation"><enum>Qt::Orientation::Horizontal</enum></property>
+        </spacer>
+       </item>
+      </layout>
+     </item>
+     <item>
       <widget class="QCheckBox" name="checkRawUnassigned">
        <property name="text">
         <string>Publish frames not decoded as raw bytes (CAN/&lt;interface&gt;/0x&lt;ID&gt;)</string>

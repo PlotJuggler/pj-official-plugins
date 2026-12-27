@@ -1,11 +1,13 @@
 #pragma once
 
 // CanDialog: picks the QtSerialBus backend + interface, the bus/data bitrates, the timestamp source, the
-// dictionaries (DBC or ARUS-style CSV) and the raw fallback of one CAN streamer source. Qt-free: the
+// dictionaries (DBC or ARUS-style CSV), the protocol (raw CAN, J1939, NMEA 2000) and the raw fallback of one CAN
+// streamer source. Qt-free: the
 // backend/interface lists come through the injected functions (can_bus_reader.hpp by default).
 
 #include <functional>
 #include <pj_base/expected.hpp>
+#include <pj_can_dbc/j1939.hpp>
 #include <pj_plugins/sdk/dialog_plugin_typed.hpp>
 #include <string>
 #include <string_view>
@@ -35,6 +37,9 @@ class CanDialog : public PJ::DialogPluginTyped {
   bool rawUnassigned() const {
     return raw_unassigned_;
   }
+  pj_can_dbc::CanProtocol protocol() const {
+    return protocol_;
+  }
 
   // --- Dialog protocol ---
   std::string manifest() const override;
@@ -62,6 +67,7 @@ class CanDialog : public PJ::DialogPluginTyped {
   BusSettings settings_;
   std::vector<std::string> dictionaries_;
   bool raw_unassigned_ = true;
+  pj_can_dbc::CanProtocol protocol_ = pj_can_dbc::CanProtocol::kRaw;
 
   // What the combos show; backends_ also holds a saved backend not installed here, so it survives a save.
   bool lists_loaded_ = false;

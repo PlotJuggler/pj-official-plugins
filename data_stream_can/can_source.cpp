@@ -51,6 +51,7 @@ class CanSource : public PJ::StreamSourceBase {
         runtimeHost().reportMessage(PJ::DataSourceMessageLevel::kWarning, loaded.error());
       }
     }
+    decoder_->setProtocol(dialog_.protocol());
     if (!dictionaries.empty() && decoder_->messageCount() == 0) {
       runtimeHost().reportMessage(
           PJ::DataSourceMessageLevel::kWarning, "no CAN message loaded from the dictionaries; nothing will be decoded");
@@ -92,13 +93,18 @@ class CanSource : public PJ::StreamSourceBase {
     }
     const pj_can_dbc::RouterCounts& routed = router_->counts();
     const can_stream::ReaderCounts read = reader_.counts();
-    runtimeHost().reportMessage(
-        PJ::DataSourceMessageLevel::kInfo,
-        "CAN " + bus_ + ": decoded " + std::to_string(routed.decoded) + " frame(s) into " +
-            std::to_string(routed.decoded_topics) + " message topic(s); " + std::to_string(routed.unmatched) +
-            " unmatched, " + std::to_string(routed.undecodable) + " undecodable, " +
-            std::to_string(routed.no_dictionary) + " with no dictionary; " + std::to_string(read.error_frames) +
-            " error frame(s), " + std::to_string(read.remote_frames) + " remote frame(s)");
+    std::string summary = "CAN " + bus_ + ": decoded " + std::to_string(routed.decoded) + " message(s) into " +
+                          std::to_string(routed.decoded_topics) + " message topic(s); " +
+                          std::to_string(routed.unmatched) + " unmatched, " + std::to_string(routed.undecodable) +
+                          " undecodable, " + std::to_string(routed.no_dictionary) + " with no dictionary; " +
+                          std::to_string(read.error_frames) + " error frame(s), " + std::to_string(read.remote_frames) +
+                          " remote frame(s)";
+    // Frames of a message the stream stopped in the middle of are lost too.
+    if (routed.fast_packet_messages > 0 || router_->droppedFastPacketFrames() > 0) {
+      summary += "; " + std::to_string(routed.fast_packet_messages) + " NMEA 2000 fast-packet message(s), " +
+                 std::to_string(router_->droppedFastPacketFrames()) + " fast-packet frame(s) dropped";
+    }
+    runtimeHost().reportMessage(PJ::DataSourceMessageLevel::kInfo, summary);
     router_.reset();
   }
 
