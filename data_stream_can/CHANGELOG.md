@@ -7,6 +7,7 @@ One entry per released version (newest first).
 ### Added
 
 - Protocol per stream: Raw CAN, J1939 or NMEA 2000 (config key `protocol`). J1939 and NMEA 2000 match an extended frame by its PGN and publish one topic per source address, `CAN/{interface}/{message}/0x{SA}` (plus `/0x{DA}` for a PDU1 message), as the candump loader does.
+- J1939 / NMEA 2000: values that carry the "not available" marker are left out of their row (a message with nothing else gets no row), unless the DBC names them in a `VAL_` table. The stop summary counts them.
 - NMEA 2000 fast-packet messages (DBC messages longer than 8 bytes) are reassembled from their frames and decoded once, at the first frame's time. The stop summary counts them and the dropped fast-packet frames.
 
 ### Fixed

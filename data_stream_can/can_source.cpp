@@ -104,6 +104,9 @@ class CanSource : public PJ::StreamSourceBase {
       summary += "; " + std::to_string(routed.fast_packet_messages) + " NMEA 2000 fast-packet message(s), " +
                  std::to_string(router_->droppedFastPacketFrames()) + " fast-packet frame(s) dropped";
     }
+    if (routed.not_available_values > 0) {
+      summary += "; " + std::to_string(routed.not_available_values) + " value(s) marked \"not available\" left out";
+    }
     runtimeHost().reportMessage(PJ::DataSourceMessageLevel::kInfo, summary);
     router_.reset();
   }

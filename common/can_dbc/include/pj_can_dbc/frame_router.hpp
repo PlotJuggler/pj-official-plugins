@@ -5,9 +5,10 @@
 //   1. assemble: a frame becomes a complete message. Most frames are one already; an NMEA 2000 fast-packet
 //      frame goes through the bus's FastPacketAssembler and yields a message only when it completes one.
 //   2. publish: the message is decoded with the bus's dictionary and appended as one row to its topic,
-//      "CAN/<bus>/<Message>", or under J1939 / NMEA 2000 "CAN/<bus>/<Message>/0x<SA>[/0x<DA>]". A frame that
-//      cannot be decoded is counted and, with the raw fallback on, appended to "CAN/<bus>/0x<ID>" as
-//      byte0..byteN fields.
+//      "CAN/<bus>/<Message>", or under J1939 / NMEA 2000 "CAN/<bus>/<Message>/0x<SA>[/0x<DA>]". Signals whose
+//      value is "not available" are left out of the row; a message with nothing else gets no row (and creates no
+//      topic). A frame that cannot be decoded is counted and, with the raw fallback on, appended to
+//      "CAN/<bus>/0x<ID>" as byte0..byteN fields.
 // The protocol comes from the bus's decoder (CanDecoder::setProtocol).
 
 #include <array>
@@ -33,6 +34,7 @@ struct RouterCounts {
   std::uint64_t no_dictionary = 0;         ///< the bus has no dictionary
   std::uint64_t decoded_topics = 0;        ///< distinct message topics created by decoded messages
   std::uint64_t fast_packet_messages = 0;  ///< of `decoded`: NMEA 2000 messages reassembled from several frames
+  std::uint64_t not_available_values = 0;  ///< J1939 / NMEA 2000 signal values "not available", left out of rows
 };
 
 class CanFrameRouter {

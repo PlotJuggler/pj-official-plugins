@@ -1,11 +1,13 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <optional>
 #include <pj_can_dbc/can_decoder.hpp>
 #include <pj_can_dbc/can_topic.hpp>
 #include <pj_can_dbc/fast_packet.hpp>
 #include <pj_can_dbc/j1939.hpp>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -424,6 +426,69 @@ TEST(FastPacket, LastFrameMayBeShort) {
   const auto done = assembler.add(1, last, 0);
   ASSERT_TRUE(done.has_value());
   EXPECT_EQ(done->payload, counting(8));
+}
+
+// "Not available" markers: PGN 65132 (PDU2), stored with priority 3 and source 0xFE.
+const char* const kNotAvailableDbc = R"DBC(VERSION ""
+
+NS_ :
+
+BS_:
+
+BU_: ECU
+
+BO_ 2365484286 Markers: 8 ECU
+ SG_ U8 : 0|8@1+ (1,0) [0|255] "" ECU
+ SG_ S16 : 8|16@1- (0.5,0) [-16384|16383.5] "" ECU
+ SG_ Bit1 : 24|1@1+ (1,0) [0|1] "" ECU
+ SG_ Two : 25|2@1+ (1,0) [0|3] "" ECU
+ SG_ Named : 32|8@1+ (1,0) [0|255] "" ECU
+ SG_ Plain : 40|8@1+ (1,0) [0|255] "" ECU
+
+VAL_ 2365484286 Named 255 "Unavailable" 0 "Off" ;
+)DBC";
+
+// U8 = 0xFF, S16 = 0x7FFF, Bit1 = 1, Two = 3, Named = 0xFF (named in VAL_), Plain = 7.
+const std::vector<std::uint8_t> kMarkerFrame = {0xFF, 0xFF, 0x7F, 0x07, 0xFF, 0x07, 0x00, 0x00};
+
+std::vector<DecodedSignal> decodeMarkers(
+    CanProtocol protocol, std::uint32_t can_id, const std::vector<std::uint8_t>& data) {
+  CanDecoder decoder;
+  EXPECT_TRUE(decoder.loadDbcString(kNotAvailableDbc));
+  decoder.setProtocol(protocol);
+  DecodeResult result = DecodeResult::kNoMatch;
+  auto signals = decoder.decode(can_id, true, data, result);
+  EXPECT_EQ(result, DecodeResult::kDecoded);
+  return signals;
+}
+
+TEST(NotAvailable, MarksAllOnesUnsignedAndMaxSigned) {
+  const auto signals = decodeMarkers(CanProtocol::kJ1939, 0x0CFE6C10, kMarkerFrame);
+  ASSERT_EQ(signals.size(), 6u);
+  EXPECT_TRUE(find(signals, "U8")->not_available);
+  EXPECT_TRUE(find(signals, "S16")->not_available);
+  EXPECT_FALSE(find(signals, "Bit1")->not_available);  // a 1-bit field has no marker
+  EXPECT_TRUE(find(signals, "Two")->not_available);
+  EXPECT_FALSE(find(signals, "Named")->not_available);  // the DBC names 255: a value, not a marker
+  EXPECT_EQ(find(signals, "Named")->label, std::optional<std::string_view>("Unavailable"));
+  EXPECT_FALSE(find(signals, "Plain")->not_available);
+}
+
+TEST(NotAvailable, SignedAllOnesIsMinusOneNotAMarker) {
+  auto frame = kMarkerFrame;
+  frame[2] = 0xFF;  // S16 = 0xFFFF = -1
+  frame[0] = 0xFE;  // U8 = 254
+  const auto signals = decodeMarkers(CanProtocol::kNmea2000, 0x0CFE6C10, frame);
+  EXPECT_FALSE(find(signals, "S16")->not_available);
+  EXPECT_DOUBLE_EQ(find(signals, "S16")->value, -0.5);
+  EXPECT_FALSE(find(signals, "U8")->not_available);
+}
+
+TEST(NotAvailable, RawProtocolMarksNothing) {
+  const auto signals = decodeMarkers(CanProtocol::kRaw, 0x0CFE6CFE, kMarkerFrame);  // the DBC's exact id
+  for (const auto& sig : signals) {
+    EXPECT_FALSE(sig.not_available) << sig.name;
+  }
 }
 
 }  // namespace

@@ -211,6 +211,10 @@ class CandumpSource : public PJ::FileSourceBase {
       summary += "; " + std::to_string(dropped_fast_packet_frames) +
                  " NMEA 2000 fast-packet frame(s) dropped (missing, out-of-order or incomplete message)";
     }
+    if (routed.not_available_values > 0) {
+      summary += "; " + std::to_string(routed.not_available_values) +
+                 " J1939 / NMEA 2000 value(s) marked \"not available\" left out";
+    }
     if (routed.no_dictionary > 0) {
       summary += "; " + std::to_string(routed.no_dictionary) + " frame(s) on interfaces with no dictionary";
     }

@@ -82,7 +82,8 @@ struct SignalMeta {
   double offset = 0.0;
   std::vector<std::pair<std::int64_t, std::string>> labels;
   std::string label_name;
-  // Bit layout, read by extractRawBits()/physicalValue() for payloads longer than 8 bytes.
+  // Bit layout, read by extractRawBits()/physicalValue() for payloads longer than 8 bytes and for the J1939 / NMEA 2000
+  // "not available" check.
   std::uint32_t start_bit = 0;
   std::uint32_t size = 0;
   bool is_bigendian = false;
@@ -133,6 +134,17 @@ double physicalValue(std::uint64_t raw, const SignalMeta& sig) {
     value = (value ^ sign_bit) - sign_bit;
   }
   return static_cast<double>(value) * sig.factor + sig.offset;
+}
+
+/// J1939 / NMEA 2000 "not available" marker (SAE J1939-71, NMEA 2000): every bit set in an unsigned field, the
+/// largest positive value in a signed one. A field narrower than 2 bits has none.
+bool isNotAvailableMarker(std::uint64_t raw, const SignalMeta& sig) {
+  if (sig.size < 2 || sig.size > 64) {
+    return false;
+  }
+  const std::uint32_t value_bits = sig.is_signed ? sig.size - 1 : sig.size;
+  const std::uint64_t marker = value_bits >= 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << value_bits) - 1;
+  return raw == marker;
 }
 
 }  // namespace
@@ -379,6 +391,8 @@ std::vector<DecodedSignal> CanDecoder::decode(
     }
   }
   result = DecodeResult::kDecoded;
+  // J1939 / NMEA 2000 fields mark a missing value in-band.
+  const bool marks_not_available = extended && impl_->protocol != CanProtocol::kRaw;
 
   const std::size_t count = signals.size() < values.size() ? signals.size() : values.size();
   out.reserve(count);
@@ -399,6 +413,11 @@ std::vector<DecodedSignal> CanDecoder::decode(
       if (it != meta.labels.end() && it->first == raw) {
         decoded.label = std::string_view(it->second);
       }
+    }
+    if (marks_not_available && !decoded.label.has_value()) {
+      // A VAL_ entry for the marker makes it a value the DBC names: kept.
+      const auto raw_bits = extractRawBits(data, meta);
+      decoded.not_available = raw_bits.has_value() && isNotAvailableMarker(*raw_bits, meta);
     }
     out.push_back(std::move(decoded));
   }

@@ -256,3 +256,18 @@ TEST_F(PgnRouterTest, RawProtocolMatchesTheExactIdOnly) {
   EXPECT_EQ(router.counts().unmatched, 1u);
   EXPECT_EQ(host_.rows["CAN/can0/0x9F11210"], 1u);
 }
+
+TEST_F(PgnRouterTest, NotAvailableValuesAreLeftOutAndAnAllMissingMessageGetsNoRow) {
+  decoder_.setProtocol(pj_can_dbc::CanProtocol::kNmea2000);
+  CanFrameRouter router(true);
+  router.setDecoder("can0", &decoder_);
+  route(router, 0x09F11210, {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, 1000);  // SID and Heading missing
+  EXPECT_TRUE(host_.rows.empty());                                                    // no row, no topic
+  EXPECT_EQ(router.counts().decoded, 1u);
+  EXPECT_EQ(router.counts().not_available_values, 2u);
+
+  route(router, 0x09F11210, {0xFF, 0x10, 0x27, 0, 0, 0, 0, 0}, 2000);  // SID missing, Heading = 1 rad
+  EXPECT_EQ(host_.rows["CAN/can0/VesselHeading/0x10"], 1u);
+  EXPECT_EQ(host_.last_field_count["CAN/can0/VesselHeading/0x10"], 1u);  // Heading only
+  EXPECT_EQ(router.counts().not_available_values, 3u);
+}

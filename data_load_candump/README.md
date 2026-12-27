@@ -38,6 +38,11 @@ references.
     message the capture ends in the middle of, is dropped and counted in the summary. The payload length varies per
     message (repeated fields), so a signal past the end of a shorter payload is left out of that row instead of
     failing it. Fast-packet frames never show up as raw bytes.
+  - **"Not available" values are left out**: a J1939 / NMEA 2000 field of 2 bits or more marks a missing value with
+    its largest raw value (every bit set in an unsigned field, the largest positive value in a signed one, e.g. a
+    latitude of 214.7483647 or a speed of 655.35 m/s). Such a signal is left out of the row, so it does not plot as a
+    spike; a message with nothing else gets no row. A value the DBC names in a `VAL_` table is kept. The summary
+    counts the values left out.
 - Interfaces without an assigned dictionary, and frames a dictionary can't match or decode, optionally fall back to raw
   bytes: `CAN/{interface}/0x{id}/byte0..N` (a dialog toggle, on by default).
 - RTR, CAN FD, CAN XL and error frames (`CAN_ERR_FLAG` set on the id; `ERRORFRAME` in screen format), a `-e` error
@@ -113,6 +118,12 @@ ctest --test-dir <build> -R 'candump|can_dbc'
 - CAN XL payloads are never decoded (frames are recognized and counted, like CAN FD).
 - A DBC message with a signal wider than 64 bits (for example the NMEA 2000 text fields of `ProductInformation` or the
   AIS static-data names) is dropped whole at load, its numeric signals included.
+- A "not available" value is left out of its row, not written as a null: the series has no point there, so a plot
+  draws a straight line across a dropout (a GNSS receiver losing its fix) instead of showing a gap, and a value read
+  at that time is the last valid one. Writing a typed null instead is a possible follow-up
+  (`common/can_dbc/signal_row.cpp`).
+- Only the "not available" marker is left out. The neighbouring J1939 / NMEA 2000 codes for "error" and "reserved"
+  (e.g. 0xFE in an 8-bit field) decode as ordinary values.
 - J1939 multi-frame transport (TP.CM / TP.DT / BAM) is not reassembled: a J1939 message longer than 8 bytes does not
   decode.
 - An NMEA 2000 fast-packet PGN that the DBC describes with a message of 8 bytes or less is not reassembled: each of

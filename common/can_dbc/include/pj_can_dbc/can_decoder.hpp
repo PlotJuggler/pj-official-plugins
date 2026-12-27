@@ -23,6 +23,11 @@ namespace pj_can_dbc {
 /// condition as `raw`.
 /// `label`/`label_name` view storage owned by the producing `CanDecoder`: valid until its next
 /// `loadDbcFile`/`loadDbcString` or its destruction.
+///
+/// `not_available`: J1939 / NMEA 2000 only (an extended frame under CanProtocol::kJ1939 / kNmea2000). The raw value
+/// is the "not available" marker of a field of 2 bits or more -- every bit set in an unsigned field, the largest
+/// positive value in a signed one -- and the signal's `VAL_` table, if any, has no entry for it. `value` is then no
+/// measurement; SignalRowBuilder leaves the signal out of the row.
 struct DecodedSignal {
   std::string name;
   double value = 0.0;
@@ -30,6 +35,7 @@ struct DecodedSignal {
   std::string_view label_name{};
   std::optional<std::int64_t> raw{};
   std::optional<std::string_view> label{};
+  bool not_available = false;
 };
 
 /// Outcome of decoding one frame. kUndecodable: the id matched a message but the payload could not be decoded
@@ -95,6 +101,9 @@ class CanDecoder {
   /// `variable_length` is for a payload whose length varies per message (an NMEA 2000 fast packet, where repeated
   /// fields make the DBC length only an upper bound): it may be shorter than the message, and signals that do not
   /// fit are left out of the result instead of failing the frame. kUndecodable only when no signal fits.
+  ///
+  /// Under kJ1939 / kNmea2000, an extended frame's signals carrying the "not available" marker are returned with
+  /// DecodedSignal::not_available set.
   std::vector<DecodedSignal> decode(
       std::uint32_t can_id, bool extended, const std::vector<std::uint8_t>& data, DecodeResult& result,
       bool variable_length = false) const;

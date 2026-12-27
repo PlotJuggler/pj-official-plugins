@@ -2,6 +2,12 @@
 
 One entry per released version (newest first).
 
+## Upcoming
+
+### Added
+
+- J1939 / NMEA 2000: signal values that carry the "not available" marker (every bit set in an unsigned field, the largest positive value in a signed one) are left out of their row instead of plotting as spikes; a message with nothing else gets no row. A value the DBC names in a `VAL_` table is kept. The import summary counts the values left out.
+
 ## [0.2.0] - 2026-11-26
 
 ### Changed

@@ -20,6 +20,12 @@ PJ::Span<const PJ::sdk::NamedFieldValue> SignalRowBuilder::build(const std::vect
   std::size_t fallback_used = 0;
   std::size_t field_count = 0;
   for (const auto& sig : signals) {
+    if (sig.not_available) {
+      // Left out rather than written as a null (PJ::sdk::TypedNull): the series gets no point at this time, so a
+      // plot draws a straight line across a dropout instead of showing it. A typed null would mark the gap in the
+      // column; switch here if PlotJuggler's rendering of nulls makes that the better choice.
+      continue;
+    }
     fields_[field_count].name.assign(sig.name);
     fields_[field_count].value = sig.value;
     ++field_count;

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstddef>
 #include <pj_can_dbc/can_topic.hpp>
 #include <pj_can_dbc/frame_router.hpp>
 #include <pj_can_dbc/j1939.hpp>
@@ -80,6 +81,12 @@ void CanFrameRouter::publish(
     ++counts_.decoded;
     if (message.fast_packet) {
       ++counts_.fast_packet_messages;
+    }
+    const auto missing = static_cast<std::size_t>(
+        std::count_if(signals.begin(), signals.end(), [](const DecodedSignal& sig) { return sig.not_available; }));
+    counts_.not_available_values += missing;
+    if (missing == signals.size()) {
+      return;  // every value is "not available": nothing to plot
     }
     const bool by_pgn = byPgn(state.decoder, extended);
     // By PGN, one topic per sender: the priority bits do not split it.

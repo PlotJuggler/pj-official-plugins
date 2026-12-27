@@ -57,7 +57,10 @@ pcanbasic`), and as the start error of the stream (`<backend>/<interface>: ...`)
   one DBC message decodes that parameter group from every source address and
   priority, one topic per source (see Topic naming). **NMEA 2000** also
   reassembles fast-packet messages (DBC messages longer than 8 bytes) from their
-  frames and decodes each once, at its first frame's time. Same behavior as the
+  frames and decodes each once, at its first frame's time. Under both, a value
+  that carries the "not available" marker (every bit set in an unsigned field,
+  the largest positive value in a signed one) is left out of its row, unless the
+  DBC names it in a `VAL_` table. Same behavior as the
   [candump loader](../data_load_candump/README.md): both use the shared
   `CanFrameRouter`.
 - **Raw fallback** (on by default): frames no dictionary decodes are published
@@ -78,7 +81,8 @@ pcanbasic`), and as the start error of the stream (`<backend>/<interface>: ...`)
 - Stopping the stream reports a summary: messages decoded, message topics
   created, unmatched / undecodable / no-dictionary frames, error frames and
   remote frames and, under NMEA 2000, fast-packet messages and dropped
-  fast-packet frames (missing, out of order, or cut off by the stop).
+  fast-packet frames (missing, out of order, or cut off by the stop), and the
+  values left out as "not available".
 
 ## Topic naming
 
@@ -177,6 +181,11 @@ ports.
   follow-up will tell them apart.
 - Multiplexed signals are not decoded (a `dbc_parser_cpp` limitation, shared
   with the file loaders).
+- A "not available" value is left out of its row, not written as a null: a
+  plot draws a straight line across a dropout instead of showing a gap. Writing
+  a typed null instead is a possible follow-up (`common/can_dbc/signal_row.cpp`).
+- Only the "not available" marker is left out. The J1939 / NMEA 2000 codes for
+  "error" and "reserved" (e.g. 0xFE in an 8-bit field) decode as ordinary values.
 - J1939 multi-frame transport (TP.CM / TP.DT / BAM) is not reassembled: a J1939
   message longer than 8 bytes does not decode.
 - NMEA 2000 fast packets are recognized by the DBC message length. A DBC that
