@@ -175,10 +175,8 @@ ports.
 - A standard (11-bit) and an extended (29-bit) frame with the same numeric ID
   share the raw topic `CAN/<interface>/0x<ID>`, as in the candump loader. A
   follow-up will tell them apart.
-- Multiplexed signals are not decoded, and neither is a CAN FD payload longer
-  than 8 bytes (both `dbc_parser_cpp` limitations, shared with the file
-  loaders). Such a CAN FD frame is counted undecodable and still reaches the
-  raw fallback.
+- Multiplexed signals are not decoded (a `dbc_parser_cpp` limitation, shared
+  with the file loaders).
 - J1939 multi-frame transport (TP.CM / TP.DT / BAM) is not reassembled: a J1939
   message longer than 8 bytes does not decode.
 - NMEA 2000 fast packets are recognized by the DBC message length. A DBC that
