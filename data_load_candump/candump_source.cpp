@@ -1,15 +1,12 @@
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <optional>
 #include <pj_base/sdk/data_source_patterns.hpp>
 #include <pj_can_dbc/can_decoder.hpp>
-#include <pj_can_dbc/can_topic.hpp>
 #include <pj_can_dbc/dictionary_loader.hpp>
-#include <pj_can_dbc/fast_packet.hpp>
-#include <pj_can_dbc/signal_row.hpp>
+#include <pj_can_dbc/frame_router.hpp>
 #include <pj_utf8_path/utf8_path.hpp>
 #include <string>
 #include <string_view>
@@ -22,19 +19,6 @@
 #include "candump_parser.hpp"
 
 namespace {
-
-/// Per-interface decode/topic state, resolved once per bus-name CHANGE rather than per frame. Topics are keyed by
-/// (id << 1) | extended to avoid a per-frame string concatenation.
-struct InterfaceTopics {
-  pj_can_dbc::CanDecoder* decoder = nullptr;  // nullptr if no dictionary assigned
-  std::unordered_map<std::uint64_t, PJ::sdk::TopicHandle> decoded;
-  std::unordered_map<std::uint64_t, PJ::sdk::TopicHandle> raw;
-  pj_can_dbc::FastPacketAssembler fast_packets;  // NMEA 2000 interfaces only
-};
-
-std::uint64_t frameKey(std::uint32_t can_id, bool extended) {
-  return (static_cast<std::uint64_t>(can_id) << 1) | (extended ? 1u : 0u);
-}
 
 /// Frames are decoded per interface via a DBC (or an ARUS-style CSV translated to DBC text), one topic per
 /// (interface, message); undecodable/unassigned frames optionally become one raw topic per (interface, id) with
@@ -130,31 +114,18 @@ class CandumpSource : public PJ::FileSourceBase {
       return PJ::unexpected(std::string("cannot open file: ") + filepath);
     }
 
-    // Names for the raw-bytes fallback topics (classic CAN payload is at most 8 bytes).
-    std::array<std::string, 8> byte_field_names;
-    for (std::size_t i = 0; i < byte_field_names.size(); ++i) {
-      byte_field_names[i] = "byte" + std::to_string(i);
+    // One decoder per interface; the router resolves it (and the topic maps) once per bus-name change.
+    pj_can_dbc::CanFrameRouter router(dialog_.rawUnassigned());
+    for (const auto& [iface, decoder] : decoders) {
+      router.setDecoder(iface, &decoder);
     }
-
-    std::unordered_map<std::string, InterfaceTopics> topics_by_interface;
-    std::string last_interface;
-    InterfaceTopics* current_topics = nullptr;
-    std::size_t decoded_topic_count = 0;
-    pj_can_dbc::SignalRowBuilder decoded_row_builder;
-    std::vector<PJ::sdk::NamedFieldValue> row_fields;  // raw-bytes fallback rows only (byte0..byteN)
 
     std::uint64_t seen = 0;
     std::uint64_t line_no = 0;
     std::uint64_t bytes_read = 0;
-    std::uint64_t decoded_frames = 0;
-    std::uint64_t fast_packet_messages = 0;
-    std::uint64_t unmatched = 0;
-    std::uint64_t undecodable = 0;
-    std::uint64_t no_dictionary = 0;
     candump_detail::RecognizedCounters counters;
     std::uint64_t malformed_count = 0;
     std::vector<std::uint64_t> first_malformed_lines;
-    const bool raw_unassigned = dialog_.rawUnassigned();
 
     candump_detail::TimelineClock clock(mode);
 
@@ -219,93 +190,7 @@ class CandumpSource : public PJ::FileSourceBase {
       // A kData line always has a numeric timestamp.
       const std::int64_t ts_ns = *timeline_ns;
 
-      // A capture typically stays on one interface for long runs.
-      if (current_topics == nullptr || parsed.interface != last_interface) {
-        last_interface = parsed.interface;
-        auto [bucket_it, inserted] = topics_by_interface.try_emplace(last_interface);
-        current_topics = &bucket_it->second;
-        if (inserted) {
-          const auto decoder_it = decoders.find(last_interface);
-          current_topics->decoder = decoder_it != decoders.end() ? &decoder_it->second : nullptr;
-        }
-      }
-      const std::uint64_t key = frameKey(parsed.can_id, parsed.extended);
-      // J1939 / NMEA 2000: an extended frame finds its message by PGN, and its topic also names the source.
-      const bool by_pgn = current_topics->decoder != nullptr &&
-                          current_topics->decoder->protocol() != pj_can_dbc::CanProtocol::kRaw && parsed.extended;
-
-      pj_can_dbc::DecodeResult result = pj_can_dbc::DecodeResult::kNoMatch;
-      std::vector<pj_can_dbc::DecodedSignal> signals;
-      std::int64_t record_ns = ts_ns;
-      bool fast_packet = false;
-      if (current_topics->decoder != nullptr) {
-        fast_packet = current_topics->decoder->isFastPacket(parsed.can_id, parsed.extended);
-        if (fast_packet) {
-          // One frame of an NMEA 2000 fast packet: decode once the message is complete, at its first frame's time.
-          const auto message = current_topics->fast_packets.add(parsed.can_id, parsed.data, ts_ns);
-          if (!message) {
-            continue;
-          }
-          record_ns = message->timestamp_ns;
-          signals = current_topics->decoder->decode(
-              parsed.can_id, parsed.extended, message->payload, result, /*variable_length=*/true);
-        } else {
-          signals = current_topics->decoder->decode(parsed.can_id, parsed.extended, parsed.data, result);
-        }
-      }
-
-      if (result == pj_can_dbc::DecodeResult::kDecoded && !signals.empty()) {
-        ++decoded_frames;
-        if (fast_packet) {
-          ++fast_packet_messages;
-        }
-        const std::uint64_t decoded_key = by_pgn ? frameKey(pj_can_dbc::withoutPriority(parsed.can_id), true) : key;
-        auto it = current_topics->decoded.find(decoded_key);
-        if (it == current_topics->decoded.end()) {
-          const std::string message_name = current_topics->decoder->messageName(parsed.can_id, parsed.extended);
-          const std::string topic_name =
-              by_pgn ? pj_can_dbc::pgnTopicName(std::string_view(parsed.interface), message_name, parsed.can_id)
-                     : pj_can_dbc::canTopicName(std::string_view(parsed.interface), message_name, parsed.can_id);
-          auto topic = writeHost().ensureTopic(topic_name);
-          if (!topic) {
-            continue;  // best-effort within the loop
-          }
-          it = current_topics->decoded.emplace(decoded_key, *topic).first;
-          ++decoded_topic_count;
-        }
-        (void)writeHost().appendRecord(it->second, PJ::Timestamp{record_ns}, decoded_row_builder.build(signals));
-        continue;
-      }
-
-      if (current_topics->decoder == nullptr) {
-        ++no_dictionary;
-      } else if (result == pj_can_dbc::DecodeResult::kUndecodable) {
-        ++undecodable;
-      } else {
-        ++unmatched;
-      }
-
-      if (!raw_unassigned || fast_packet) {
-        continue;  // a fast packet's frames are no message on their own: not shown as raw bytes
-      }
-      auto it = current_topics->raw.find(key);
-      if (it == current_topics->raw.end()) {
-        const std::string topic_name =
-            pj_can_dbc::canTopicName(std::string_view(parsed.interface), std::string(), parsed.can_id);
-        auto topic = writeHost().ensureTopic(topic_name);
-        if (!topic) {
-          continue;
-        }
-        it = current_topics->raw.emplace(key, *topic).first;
-      }
-      row_fields.clear();
-      row_fields.reserve(parsed.data.size());
-      for (std::size_t i = 0; i < parsed.data.size(); ++i) {
-        row_fields.push_back({.name = byte_field_names[i], .value = static_cast<std::int64_t>(parsed.data[i])});
-      }
-      (void)writeHost().appendRecord(
-          it->second, PJ::Timestamp{ts_ns},
-          PJ::Span<const PJ::sdk::NamedFieldValue>(row_fields.data(), row_fields.size()));
+      router.route(writeHost(), parsed.interface, parsed.can_id, parsed.extended, parsed.data, ts_ns);
     }
 
     if (cancelled || runtimeHost().isStopRequested()) {
@@ -313,30 +198,27 @@ class CandumpSource : public PJ::FileSourceBase {
     }
     (void)runtimeHost().progressUpdate(total_bytes);
 
-    std::string summary = "Decoded " + std::to_string(decoded_frames) + " CAN frame(s) into " +
-                          std::to_string(decoded_topic_count) + " message topic(s)";
-    if (fast_packet_messages > 0) {
-      summary += " (" + std::to_string(fast_packet_messages) +
+    const pj_can_dbc::RouterCounts& routed = router.counts();
+    std::string summary = "Decoded " + std::to_string(routed.decoded) + " CAN frame(s) into " +
+                          std::to_string(routed.decoded_topics) + " message topic(s)";
+    if (routed.fast_packet_messages > 0) {
+      summary += " (" + std::to_string(routed.fast_packet_messages) +
                  " of them NMEA 2000 fast-packet messages, each reassembled from several frames)";
     }
-    std::uint64_t dropped_fast_packet_frames = 0;
-    for (const auto& [iface, interface_topics] : topics_by_interface) {
-      // Frames of a message the capture ends in the middle of are lost too.
-      dropped_fast_packet_frames +=
-          interface_topics.fast_packets.droppedFrames() + interface_topics.fast_packets.pendingFrames();
-    }
+    // Frames of a message the capture ends in the middle of are lost too.
+    const std::uint64_t dropped_fast_packet_frames = router.droppedFastPacketFrames();
     if (dropped_fast_packet_frames > 0) {
       summary += "; " + std::to_string(dropped_fast_packet_frames) +
                  " NMEA 2000 fast-packet frame(s) dropped (missing, out-of-order or incomplete message)";
     }
-    if (no_dictionary > 0) {
-      summary += "; " + std::to_string(no_dictionary) + " frame(s) on interfaces with no dictionary";
+    if (routed.no_dictionary > 0) {
+      summary += "; " + std::to_string(routed.no_dictionary) + " frame(s) on interfaces with no dictionary";
     }
-    if (unmatched > 0) {
-      summary += "; " + std::to_string(unmatched) + " frame(s) had no dictionary match";
+    if (routed.unmatched > 0) {
+      summary += "; " + std::to_string(routed.unmatched) + " frame(s) had no dictionary match";
     }
-    if (undecodable > 0) {
-      summary += "; " + std::to_string(undecodable) +
+    if (routed.undecodable > 0) {
+      summary += "; " + std::to_string(routed.undecodable) +
                  " matched frame(s) could not be decoded (frame shorter than its message)";
     }
     if (counters.rtr > 0) {

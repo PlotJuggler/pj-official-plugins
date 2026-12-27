@@ -139,3 +139,120 @@ TEST_F(FrameRouterTest, DecoderIsResolvedPerBusWhenBusChanges) {
 }
 
 }  // namespace
+
+// J1939 / NMEA 2000 routing. Ids are written with priority 2 or 3 and source 0xFE, as DBC exporters do:
+//  - VesselHeading, PGN 127250 (PDU2), 8 bytes.
+//  - ISORequest, PGN 59904 (PDU1), 3 bytes.
+//  - PositionLike, PGN 129029 (PDU2), 20 bytes: an NMEA 2000 fast packet.
+const char* const kPgnDbc = R"DBC(VERSION ""
+
+NS_ :
+
+BS_:
+
+BU_: ECU
+
+BO_ 2314277630 VesselHeading: 8 ECU
+ SG_ SID : 0|8@1+ (1,0) [0|255] "" ECU
+ SG_ Heading : 8|16@1+ (0.0001,0) [0|6.5535] "rad" ECU
+
+BO_ 2565537790 ISORequest: 3 ECU
+ SG_ RequestedPGN : 0|24@1+ (1,0) [0|16777215] "" ECU
+
+BO_ 2381841918 PositionLike: 20 ECU
+ SG_ SID : 0|8@1+ (1,0) [0|255] "" ECU
+ SG_ Tail : 136|16@1+ (1,0) [0|65535] "" ECU
+)DBC";
+
+class PgnRouterTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    const auto status = decoder_.loadDbcString(kPgnDbc);
+    ASSERT_TRUE(status) << status.error();
+  }
+
+  void route(CanFrameRouter& router, std::uint32_t id, std::vector<std::uint8_t> data, std::int64_t ts_ns) {
+    router.route(host_view_, "can0", id, true, data, ts_ns);
+  }
+
+  /// The three frames of one 20-byte PositionLike fast packet (sequence counter 1) from `id`.
+  static std::vector<std::vector<std::uint8_t>> positionFrames() {
+    return {
+        {0x20, 20, 0x07, 1, 2, 3, 4, 5},         // frame 0: length 20, payload bytes 0..5 (SID = 7)
+        {0x21, 6, 7, 8, 9, 10, 11, 12},          // frame 1: payload bytes 6..12
+        {0x22, 13, 14, 15, 16, 17, 0x34, 0x12},  // frame 2: payload bytes 13..19 (Tail = 0x1234)
+    };
+  }
+
+  CanDecoder decoder_;
+  CaptureHost host_;
+  PJ::sdk::SourceWriteHostView host_view_{host_.writeHost()};
+};
+
+TEST_F(PgnRouterTest, OneTopicPerSourceAndPriorityDoesNotSplitIt) {
+  decoder_.setProtocol(pj_can_dbc::CanProtocol::kJ1939);
+  CanFrameRouter router(true);
+  router.setDecoder("can0", &decoder_);
+  const std::vector<std::uint8_t> heading = {1, 0x10, 0x27, 0, 0, 0, 0, 0};
+  route(router, 0x09F11210, heading, 1000);  // priority 2, source 0x10
+  route(router, 0x0DF11210, heading, 2000);  // priority 3, same source: same topic
+  route(router, 0x09F11220, heading, 3000);  // source 0x20: its own topic
+
+  EXPECT_EQ(host_.rows["CAN/can0/VesselHeading/0x10"], 2u);
+  EXPECT_EQ(host_.rows["CAN/can0/VesselHeading/0x20"], 1u);
+  EXPECT_EQ(router.counts().decoded, 3u);
+  EXPECT_EQ(router.counts().decoded_topics, 2u);
+}
+
+TEST_F(PgnRouterTest, Pdu1TopicNamesTheDestination) {
+  decoder_.setProtocol(pj_can_dbc::CanProtocol::kJ1939);
+  CanFrameRouter router(true);
+  router.setDecoder("can0", &decoder_);
+  route(router, 0x18EA2310, {0x00, 0xEE, 0x00}, 1000);  // PGN 59904 from 0x10 to 0x23
+
+  EXPECT_EQ(host_.rows["CAN/can0/ISORequest/0x10/0x23"], 1u);
+}
+
+TEST_F(PgnRouterTest, FastPacketIsOneRowAtItsFirstFrameTime) {
+  decoder_.setProtocol(pj_can_dbc::CanProtocol::kNmea2000);
+  CanFrameRouter router(true);
+  router.setDecoder("can0", &decoder_);
+  const auto frames = positionFrames();
+  route(router, 0x0DF80510, frames[0], 1000);
+  route(router, 0x0DF80510, frames[1], 2000);
+  route(router, 0x0DF80510, frames[2], 3000);
+
+  ASSERT_EQ(host_.rows["CAN/can0/PositionLike/0x10"], 1u);
+  EXPECT_EQ(host_.timestamps["CAN/can0/PositionLike/0x10"], std::vector<std::int64_t>{1000});
+  EXPECT_EQ(router.counts().decoded, 1u);
+  EXPECT_EQ(router.counts().fast_packet_messages, 1u);
+  EXPECT_EQ(router.droppedFastPacketFrames(), 0u);
+  // A fast packet's frames are no message on their own: no raw topic, even with the raw fallback on.
+  EXPECT_EQ(host_.rows.size(), 1u);
+}
+
+TEST_F(PgnRouterTest, UnfinishedFastPacketCountsAsDroppedAlsoAfterADecoderChange) {
+  decoder_.setProtocol(pj_can_dbc::CanProtocol::kNmea2000);
+  CanFrameRouter router(true);
+  router.setDecoder("can0", &decoder_);
+  const auto frames = positionFrames();
+  route(router, 0x0DF80510, frames[0], 1000);
+  route(router, 0x0DF80510, frames[1], 2000);
+
+  EXPECT_TRUE(host_.rows.empty());
+  EXPECT_EQ(router.droppedFastPacketFrames(), 2u);  // still pending: lost if the input ends here
+  router.setDecoder("can0", &decoder_);
+  EXPECT_EQ(router.droppedFastPacketFrames(), 2u);  // dropped by the replacement
+  route(router, 0x0DF80510, frames[2], 3000);       // continues no message any more
+  EXPECT_EQ(router.droppedFastPacketFrames(), 3u);
+  EXPECT_TRUE(host_.rows.empty());
+}
+
+TEST_F(PgnRouterTest, RawProtocolMatchesTheExactIdOnly) {
+  CanFrameRouter router(true);
+  router.setDecoder("can0", &decoder_);  // kRaw: the DBC's ids carry source 0xFE
+  route(router, 0x09F11210, {1, 0x10, 0x27, 0, 0, 0, 0, 0}, 1000);
+
+  EXPECT_EQ(router.counts().unmatched, 1u);
+  EXPECT_EQ(host_.rows["CAN/can0/0x9F11210"], 1u);
+}
