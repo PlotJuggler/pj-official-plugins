@@ -46,6 +46,10 @@ VALID_PLATFORMS = [
 
 VALID_CATEGORIES = ["data_loader", "data_stream", "message_parser", "toolbox", "widget"]
 
+# Non-widget plugins that link Qt on purpose (they pass ALLOW_QT to pj_harden_plugin_exports). They
+# build like a widget library: against the official Qt, only where CI installs it.
+QT_LINKED_PLUGINS = {"data_stream_can"}
+
 import sys as _sys
 
 _sys.path.insert(0, str(Path(__file__).resolve().parent / "vendor"))
@@ -1059,10 +1063,10 @@ def cmd_resolve_build_scope(args) -> int:
       supported_platforms  manifest list of canonical "os-arch" strings (VALID_PLATFORMS); other matrix
                            entries are skipped.
       <plugin>/release.sh  if executable, replaces the default build flow and is responsible for build and tests.
-      category "widget"    links Qt, so needs_qt=true makes the workflow install the official Qt on that leg
-                           only. The host loads a widget library only when built against the same Qt
-                           major.minor, so a widget manifest limits supported_platforms to where CI installs
-                           Qt (linux-x86_64 and windows-x86_64).
+      category "widget"    links Qt, as does a plugin in QT_LINKED_PLUGINS, so needs_qt=true makes the
+                           workflow install the official Qt on that leg only. The host loads such a library
+                           only when built against the same Qt major.minor, so its manifest limits
+                           supported_platforms to where CI installs Qt (linux-x86_64 and windows-x86_64).
     """
     canonical_arch = PLATFORM_ARCH_MAP.get(args.arch.lower(), args.arch)
     canonical_os = PLATFORM_OS_MAP.get(args.os_label.lower(), args.os_label)
@@ -1092,7 +1096,7 @@ def cmd_resolve_build_scope(args) -> int:
         if manifest_path.is_file():
             manifest = json.loads(manifest_path.read_text())
             platforms = manifest.get("supported_platforms")
-            needs_qt = manifest.get("category") == "widget"
+            needs_qt = manifest.get("category") == "widget" or plugin_name in QT_LINKED_PLUGINS
             if platforms is not None and canonical_platform not in platforms:
                 skip = True
                 print(

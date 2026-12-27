@@ -3,14 +3,14 @@ find_package(nlohmann_json REQUIRED)
 include(${CMAKE_CURRENT_LIST_DIR}/../cmake/EmbedManifest.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/../cmake/EmbedUi.cmake)
 
-# Candump line parsing and the ARUS-CSV -> DBC translator, shared by the plugin and tests.
-add_library(candump_core STATIC candump_parser.cpp csv_dictionary.cpp)
+# Candump line parsing, shared by the plugin and tests. CAN decoding, the ARUS-CSV -> DBC translator and the
+# per-frame routing are the shared pj_can_dbc library.
+add_library(candump_core STATIC candump_parser.cpp)
 set_target_properties(candump_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_compile_features(candump_core PUBLIC cxx_std_20)
 target_compile_options(candump_core PRIVATE ${PJ_WARNING_FLAGS})
 target_include_directories(candump_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-# csv_dictionary.cpp reuses pj_can_dbc's hexId().
-target_link_libraries(candump_core PUBLIC plotjuggler_sdk::base PRIVATE pj_can_dbc)
+target_link_libraries(candump_core PUBLIC plotjuggler_sdk::base)
 
 add_library(candump_source_plugin SHARED candump_source.cpp candump_dialog.cpp)
 target_compile_features(candump_source_plugin PRIVATE cxx_std_20)
@@ -40,7 +40,6 @@ pj_embed_ui(candump_source_plugin
 
 add_executable(candump_source_test
   tests/candump_parser_test.cpp
-  tests/csv_dictionary_test.cpp
   tests/candump_decode_test.cpp
   tests/candump_dialog_test.cpp
   tests/candump_layout_paths_test.cpp

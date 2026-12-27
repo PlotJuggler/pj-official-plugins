@@ -7,9 +7,9 @@ cmake_minimum_required(VERSION 3.22)
 # -DPJ_BUILD_ANOMALY_RUNNER=ON.
 option(PJ_BUILD_ANOMALY_RUNNER "Build the headless anomaly_runner CLI (needs pj_scripting_core)" OFF)
 
-# Widget-family libraries (widget_basic) link Qt, which the aggregate build and its Conan closure do
-# not provide: they build only with -DPJ_BUILD_WIDGETS=ON (and Qt on the prefix path), or alone via
-# `./build.sh widget_basic`.
+# Qt-linking plugins (widget_basic, data_stream_can) need Qt, which the aggregate build and its Conan
+# closure do not provide: they build only with -DPJ_BUILD_WIDGETS=ON (and Qt on the prefix path), or
+# alone via `./build.sh widget_basic` / `./build.sh data_stream_can`.
 option(PJ_BUILD_WIDGETS "Build the Qt-linking Widget-family plugins (needs the official Qt)" OFF)
 
 # Dual-mode: if plotjuggler_sdk::plugin_sdk already exists as a target, this is a subdirectory of
@@ -72,7 +72,9 @@ if(TARGET plotjuggler_sdk::plugin_sdk)
   add_subdirectory(toolbox_transform_editor)
   add_subdirectory(toolbox_assistant_agent)
   if(PJ_BUILD_WIDGETS)
+    # Qt-linking plugins
     add_subdirectory(widget_basic)
+    add_subdirectory(data_stream_can)
   endif()
   return()
 endif()
@@ -156,7 +158,7 @@ add_subdirectory(common/pointcloud_color)
 add_subdirectory(common/query)
 add_subdirectory(common/transfer_rate)
 # common/can_dbc downloads via CPM at configure time, so only its consumers configure it.
-set(PJ_CAN_DBC_CONSUMERS data_load_mf4 data_load_blf data_load_candump)
+set(PJ_CAN_DBC_CONSUMERS data_load_mf4 data_load_blf data_load_candump data_stream_can)
 if(NOT DEFINED PJ_BUILD_PLUGIN OR PJ_BUILD_PLUGIN IN_LIST PJ_CAN_DBC_CONSUMERS)
   add_subdirectory(common/can_dbc)
 endif()
@@ -220,6 +222,8 @@ else()
   add_subdirectory(toolbox_transform_editor)
   add_subdirectory(toolbox_assistant_agent)
   if(PJ_BUILD_WIDGETS)
+    # Qt-linking plugins
     add_subdirectory(widget_basic)
+    add_subdirectory(data_stream_can)
   endif()
 endif()

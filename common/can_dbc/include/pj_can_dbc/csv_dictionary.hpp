@@ -14,7 +14,7 @@
 #include <pj_base/expected.hpp>
 #include <string>
 
-namespace candump_detail {
+namespace pj_can_dbc {
 
 /// Invalid rows (non-hex ID, bitIn > bitFin, bitFin > 7, an unparseable Signed/Scale/Offset) are skipped with one
 /// line appended to `warnings` each. Returns an error only for a missing required header column or no valid rows.
@@ -24,4 +24,4 @@ PJ::Status arusCsvToDbc(const std::string& csv_text, std::string& out_dbc_text, 
 /// exactly `value`. May contain a negative sign and exponential notation, which the vendored dbc.cpp accepts.
 std::string formatDbcNumber(double value);
 
-}  // namespace candump_detail
+}  // namespace pj_can_dbc

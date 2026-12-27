@@ -36,6 +36,8 @@ class AffectedPluginsTest(unittest.TestCase):
 
     def test_plugins_outside_the_lane_are_dropped(self):
         self.assertEqual(affected_plugins(["widget_basic/src/a.cpp"]), (False, []))
+        # data_stream_can links Qt on purpose (ALLOW_QT): it builds in ci-widgets.yml.
+        self.assertEqual(affected_plugins(["data_stream_can/can_source.cpp"]), (False, []))
         # data_stream_ros2 is out of the lane itself, but parser_ros includes one of its headers.
         self.assertEqual(affected_plugins(["data_stream_ros2/a.cpp"]), (False, ["parser_ros"]))
 
@@ -46,6 +48,7 @@ class AffectedPluginsTest(unittest.TestCase):
                 self.assertTrue(all_)
                 self.assertIn("data_load_mcap", plugins)
                 self.assertNotIn("widget_basic", plugins)
+                self.assertNotIn("data_stream_can", plugins)
 
     def test_plugins_reaching_into_another_plugin_follow_it(self):
         _, plugins = affected_plugins(["toolbox_assistant_agent/tests/support/fake_multi_dataset_host.hpp"])

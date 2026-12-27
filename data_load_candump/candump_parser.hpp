@@ -47,7 +47,7 @@
 namespace candump_detail {
 
 /// Parses `text` as a hex uint32 without a "0x" prefix. Returns false (leaving `out` untouched) on empty input, a
-/// non-hex character, or overflow past 32 bits. Also used by csv_dictionary's ARUS-CSV "ID" column.
+/// non-hex character, or overflow past 32 bits.
 bool parseHexU32(std::string_view text, std::uint32_t& out);
 
 /// What one non-blank line turned out to be. Every kind other than kMalformed is COUNTED by the caller, never

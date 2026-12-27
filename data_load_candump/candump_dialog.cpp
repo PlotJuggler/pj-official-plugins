@@ -30,27 +30,6 @@ constexpr char kTimeModeFileKey[] = "time_mode_file";
 /// Per-interface protocol: {"can0": "j1939"}; an interface without an entry is raw CAN.
 constexpr char kProtocolsKey[] = "iface_protocols";
 
-/// comboProtocol items, in pj_can_dbc::CanProtocol order, and their config names.
-struct ProtocolName {
-  pj_can_dbc::CanProtocol protocol;
-  const char* label;
-  const char* config;
-};
-constexpr ProtocolName kProtocols[] = {
-    {pj_can_dbc::CanProtocol::kRaw, "Raw CAN", "raw"},
-    {pj_can_dbc::CanProtocol::kJ1939, "J1939", "j1939"},
-    {pj_can_dbc::CanProtocol::kNmea2000, "NMEA 2000", "nmea2000"},
-};
-
-const ProtocolName& protocolName(pj_can_dbc::CanProtocol protocol) {
-  for (const auto& name : kProtocols) {
-    if (name.protocol == protocol) {
-      return name;
-    }
-  }
-  return kProtocols[0];
-}
-
 /// "," thousands separators (16000 -> "16,000"); no locale dependence.
 std::string formatThousands(std::uint64_t value) {
   const std::string digits = std::to_string(value);
@@ -205,7 +184,7 @@ std::string CandumpDialog::widget_data() {
       dict_paths[row] = it->second.front();
     }
     rows[row][kDictionaryColumn] = dict_paths[row].empty() ? "none" : basenameOf(dict_paths[row]);
-    rows[row][kDictionaryColumn + 1] = protocolName(protocolOf(interface_names_[row])).label;
+    rows[row][kDictionaryColumn + 1] = std::string(pj_can_dbc::protocolName(protocolOf(interface_names_[row])).label);
   }
   wd.setTableRows("tableInterfaces", rows);
   for (std::size_t row = 0; row < dict_paths.size(); ++row) {
@@ -223,7 +202,7 @@ std::string CandumpDialog::widget_data() {
   wd.setEnabled("buttonDictionary", !iface.empty());
   wd.setEnabled("buttonClearDictionary", !iface.empty());
   std::vector<std::string> protocol_labels;
-  for (const auto& name : kProtocols) {
+  for (const auto& name : pj_can_dbc::kProtocolNames) {
     protocol_labels.emplace_back(name.label);
   }
   wd.setItems("comboProtocol", protocol_labels);
@@ -256,7 +235,7 @@ std::string CandumpDialog::saveConfig() const {
   if (!iface_protocols_.empty()) {
     nlohmann::json protocols = nlohmann::json::object();
     for (const auto& [iface, protocol] : iface_protocols_) {
-      protocols[iface] = protocolName(protocol).config;
+      protocols[iface] = std::string(pj_can_dbc::protocolName(protocol).config);
     }
     cfg[kProtocolsKey] = protocols;
   }
@@ -326,10 +305,9 @@ bool CandumpDialog::applyConfigJson(std::string_view config_json, bool scan_now)
       if (!isValidInterfaceKey(key) || !value.is_string()) {
         continue;  // hand-edited config: skip the bad entry, keep the rest
       }
-      for (const auto& name : kProtocols) {
-        if (value.get<std::string>() == name.config && name.protocol != pj_can_dbc::CanProtocol::kRaw) {
-          iface_protocols_[key] = name.protocol;
-        }
+      const auto protocol = pj_can_dbc::protocolFromConfig(value.get<std::string>());
+      if (protocol && *protocol != pj_can_dbc::CanProtocol::kRaw) {
+        iface_protocols_[key] = *protocol;
       }
     }
   }
@@ -398,14 +376,14 @@ bool CandumpDialog::onIndexChanged(std::string_view widget_name, int index) {
   }
   if (widget_name == "comboProtocol") {
     const std::string iface = currentInterface();
-    if (iface.empty() || index < 0 || index >= static_cast<int>(std::size(kProtocols))) {
+    const auto protocol = pj_can_dbc::protocolAtIndex(index);
+    if (iface.empty() || !protocol) {
       return false;
     }
-    const auto protocol = kProtocols[static_cast<std::size_t>(index)].protocol;
-    if (protocol == pj_can_dbc::CanProtocol::kRaw) {
+    if (*protocol == pj_can_dbc::CanProtocol::kRaw) {
       iface_protocols_.erase(iface);
     } else {
-      iface_protocols_[iface] = protocol;
+      iface_protocols_[iface] = *protocol;
     }
     return true;
   }

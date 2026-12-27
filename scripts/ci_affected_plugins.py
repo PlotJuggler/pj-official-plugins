@@ -17,7 +17,8 @@ everything. Prints GitHub Actions outputs:
                                      the root recipe or a target name clash across plugins
 
 A lane plugin has a manifest.json and conanfile.py, no release.sh (data_stream_ros2 has
-ci-ros2.yml) and is not a widget (ci-widgets.yml). Rules per changed path:
+ci-ros2.yml) and links no Qt: neither a widget nor an ALLOW_QT plugin (both build in
+ci-widgets.yml). Rules per changed path:
   - ``*.md``              -> nothing (the workflows also paths-ignore markdown)
   - ``<plugin>/**``       -> that plugin, plus every plugin whose sources or CMake reach
                              into it by path (``../<plugin>/``, ``build/<plugin>/``)
@@ -50,6 +51,15 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".h", ".hpp", ".cmake", ".txt"}
 
 
+_ALLOW_QT_RE = re.compile(r"^[^#\n]*\bALLOW_QT\b", re.MULTILINE)
+
+
+def _links_qt(plugin_dir: Path) -> bool:
+    """A non-widget plugin that opts into Qt (ALLOW_QT in its CMake) builds in ci-widgets.yml."""
+    cmake = plugin_dir / "CMakeLists.txt"
+    return cmake.is_file() and bool(_ALLOW_QT_RE.search(cmake.read_text(encoding="utf-8")))
+
+
 def _lane_plugins() -> list[Path]:
     return [
         d
@@ -57,6 +67,7 @@ def _lane_plugins() -> list[Path]:
         if (d / "conanfile.py").is_file()
         and not (d / "release.sh").exists()
         and _read_manifest(d).get("category") != "widget"
+        and not _links_qt(d)
     ]
 
 

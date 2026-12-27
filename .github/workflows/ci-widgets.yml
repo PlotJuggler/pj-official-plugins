@@ -1,8 +1,9 @@
 name: CI Widgets
 
-# Widget-family libraries (widget_basic) are the only plugins that link Qt, so they get their own
-# lane with the official Qt from QT_VERSION; every other lane stays Qt-free and skips them (see
-# "List plugins" in ci-linux.yml). The host loads a widget library only if it was built against
+# The plugins that link Qt: the widget-family libraries (widget_basic) and data_stream_can, the one
+# non-widget plugin that opts into Qt (ALLOW_QT, for QtSerialBus). They get their own lane with the
+# official Qt from QT_VERSION; every other lane stays Qt-free and skips them (see
+# scripts/ci_affected_plugins.py). The host loads a Qt-linked library only if it was built against
 # the same Qt major.minor, hence the official installer rather than Conan or the distribution.
 #
 # Two legs: Ubuntu 22.04 (the host needs GLIBCXX_3.4.30 and no newer) and Windows with MSVC
@@ -14,6 +15,8 @@ on:
     branches: [main]
     paths:
       - 'widget_*/**'
+      - 'data_stream_can/**'
+      - 'common/can_dbc/**'
       - 'cmake/**'
       - 'CMakeLists.txt'
       - 'build.sh'
@@ -29,6 +32,8 @@ on:
     branches: [main]
     paths:
       - 'widget_*/**'
+      - 'data_stream_can/**'
+      - 'common/can_dbc/**'
       - 'cmake/**'
       - 'CMakeLists.txt'
       - 'build.sh'
@@ -108,8 +113,19 @@ jobs:
         shell: bash
         run: ctest --test-dir build/widget_basic/Release --output-on-failure -V
 
-  # Publish the widget_basic status badge to the shared `badges` branch (only this workflow builds
-  # the plugin). Shares the `badges-branch` concurrency group with CI Linux and CI ROS2 so their
+      - name: Build data_stream_can
+        shell: bash
+        run: ./build.sh data_stream_can
+
+      - name: Test data_stream_can
+        # Serial: VirtualCAN listens on the fixed TCP ports 35468/35469 (the tests are RUN_SERIAL too).
+        # On Windows the test executables find the Qt DLLs, at gtest discovery and here, through the
+        # Qt bin directory install-qt puts on PATH, and the canbus backends through QT_PLUGIN_PATH.
+        shell: bash
+        run: ctest --test-dir build/data_stream_can/Release --output-on-failure -V --parallel 1
+
+  # Publish the widget_basic and data_stream_can status badges to the shared `badges` branch (only
+  # this workflow builds them). Shares the `badges-branch` concurrency group with CI Linux and CI ROS2 so their
   # pushes serialize.
   update-badge:
     name: update status badge
@@ -128,10 +144,12 @@ jobs:
       - name: Write status badge JSON
         shell: bash
         run: |
-          python3 scripts/write_badge_json.py \
-            --plugin widget_basic \
-            --status "${{ needs.widgets.result }}" \
-            --out-dir badge-out
+          for plugin in widget_basic data_stream_can; do
+            python3 scripts/write_badge_json.py \
+              --plugin "$plugin" \
+              --status "${{ needs.widgets.result }}" \
+              --out-dir badge-out
+          done
 
       - name: Publish badge
         env:

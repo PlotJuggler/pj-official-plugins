@@ -21,7 +21,8 @@
 namespace pj_can_dbc {
 
 /// Builds one appendRecord() row per decoded frame. One instance per import, one build() per
-/// frame, so the field/buffer vectors' allocations are amortized.
+/// frame, so the field/buffer vectors' allocations are amortized. A signal marked
+/// DecodedSignal::not_available is left out, with its label field.
 class SignalRowBuilder {
  public:
   /// The returned span, and every std::string_view inside the values it points to, is valid only
