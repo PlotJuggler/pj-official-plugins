@@ -451,9 +451,10 @@ VAL_ 2365484286 Named 255 "Unavailable" 0 "Off" ;
 // U8 = 0xFF, S16 = 0x7FFF, Bit1 = 1, Two = 3, Named = 0xFF (named in VAL_), Plain = 7.
 const std::vector<std::uint8_t> kMarkerFrame = {0xFF, 0xFF, 0x7F, 0x07, 0xFF, 0x07, 0x00, 0x00};
 
+// `decoder` belongs to the caller: a DecodedSignal's label views storage the decoder owns, so the decoder must
+// outlive the signals.
 std::vector<DecodedSignal> decodeMarkers(
-    CanProtocol protocol, std::uint32_t can_id, const std::vector<std::uint8_t>& data) {
-  CanDecoder decoder;
+    CanDecoder& decoder, CanProtocol protocol, std::uint32_t can_id, const std::vector<std::uint8_t>& data) {
   EXPECT_TRUE(decoder.loadDbcString(kNotAvailableDbc));
   decoder.setProtocol(protocol);
   DecodeResult result = DecodeResult::kNoMatch;
@@ -463,7 +464,8 @@ std::vector<DecodedSignal> decodeMarkers(
 }
 
 TEST(NotAvailable, MarksAllOnesUnsignedAndMaxSigned) {
-  const auto signals = decodeMarkers(CanProtocol::kJ1939, 0x0CFE6C10, kMarkerFrame);
+  CanDecoder decoder;
+  const auto signals = decodeMarkers(decoder, CanProtocol::kJ1939, 0x0CFE6C10, kMarkerFrame);
   ASSERT_EQ(signals.size(), 6u);
   EXPECT_TRUE(find(signals, "U8")->not_available);
   EXPECT_TRUE(find(signals, "S16")->not_available);
@@ -478,14 +480,16 @@ TEST(NotAvailable, SignedAllOnesIsMinusOneNotAMarker) {
   auto frame = kMarkerFrame;
   frame[2] = 0xFF;  // S16 = 0xFFFF = -1
   frame[0] = 0xFE;  // U8 = 254
-  const auto signals = decodeMarkers(CanProtocol::kNmea2000, 0x0CFE6C10, frame);
+  CanDecoder decoder;
+  const auto signals = decodeMarkers(decoder, CanProtocol::kNmea2000, 0x0CFE6C10, frame);
   EXPECT_FALSE(find(signals, "S16")->not_available);
   EXPECT_DOUBLE_EQ(find(signals, "S16")->value, -0.5);
   EXPECT_FALSE(find(signals, "U8")->not_available);
 }
 
 TEST(NotAvailable, RawProtocolMarksNothing) {
-  const auto signals = decodeMarkers(CanProtocol::kRaw, 0x0CFE6CFE, kMarkerFrame);  // the DBC's exact id
+  CanDecoder decoder;
+  const auto signals = decodeMarkers(decoder, CanProtocol::kRaw, 0x0CFE6CFE, kMarkerFrame);  // the DBC's exact id
   for (const auto& sig : signals) {
     EXPECT_FALSE(sig.not_available) << sig.name;
   }
