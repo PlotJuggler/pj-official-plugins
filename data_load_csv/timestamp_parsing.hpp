@@ -33,7 +33,6 @@ enum class ColumnType {
 struct ColumnTypeInfo {
   ColumnType type = ColumnType::UNDEFINED;
   std::string format;
-  bool has_fractional = false;
 };
 
 ColumnTypeInfo DetectColumnType(const std::string& str);

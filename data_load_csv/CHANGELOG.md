@@ -3,6 +3,16 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `data_load_csv/`.
 
+## Upcoming
+
+### Fixed
+- A UTC offset after a timestamp (`2026-12-28T12:00:00+02:00`, `+0200`, `+02`) counts, with an automatic and with a
+  custom format: it used to be ignored, so the local time was plotted as UTC.
+- The fraction of a second before such an offset (`10:00:00.100000+00:00`, as Python's `isoformat()` writes) is read
+  instead of dropped, which put all the samples of a second at one time.
+- The fraction is read when the first row has none; it used to be dropped for the whole column.
+- Digits after a `.` elsewhere in the cell (`10:00:00 v1.5`) are no longer added to the time.
+
 ## [1.0.13] - 2026-12-08
 
 ### Changed

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <pj_base/number_parse.hpp>
+#include <pj_base/time_format.hpp>
 #include <sstream>
 
 #include "date/date.h"
@@ -87,15 +88,47 @@ static size_t FindNthDot(const std::string& input, size_t n) {
   return pos;
 }
 
-// Guesses where the fraction is: the last '.', when a ':' precedes it (so a date's dots are not taken for it).
-static std::pair<std::string, std::chrono::nanoseconds> ExtractFractionalSeconds(const std::string& input) {
-  size_t dot_pos = input.rfind('.');
-  size_t colon_pos = input.rfind(':');
+static constexpr const char* DIGITS = "0123456789";
 
-  if (dot_pos == std::string::npos || colon_pos == std::string::npos || dot_pos <= colon_pos) {
-    return {input, std::chrono::nanoseconds{0}};
+// True when a clock time ends at text[pos]: "10:00", "10:00:05".
+static bool ClockTimeEndsAt(const std::string& text, size_t pos) {
+  const size_t before = pos == 0 ? std::string::npos : text.find_last_not_of(DIGITS, pos - 1);
+  return before != std::string::npos && text[before] == ':';
+}
+
+// The fraction is what follows the '.' right after a clock time, so a date's dots are not taken for it. A UTC offset
+// may come next, but not another field: "1:2.5:3" is no time.
+static std::pair<std::string, std::chrono::nanoseconds> ExtractFractionalSeconds(const std::string& input) {
+  for (size_t dot_pos = input.find('.'); dot_pos != std::string::npos; dot_pos = input.find('.', dot_pos + 1)) {
+    if (ClockTimeEndsAt(input, dot_pos)) {
+      const size_t frac_end = input.find_first_not_of(DIGITS, dot_pos + 1);
+      if (frac_end == std::string::npos || input[frac_end] != ':') {
+        return SplitFractionAt(input, dot_pos);
+      }
+    }
   }
-  return SplitFractionAt(input, dot_pos);
+  return {input, std::chrono::nanoseconds{0}};
+}
+
+// What to add to the time just read from `in` (whose content is `text`) to get UTC: minus the offset that comes next,
+// if any ("+02:00", "-0530", "+02"). Spaces, or a fraction the format leaves out, may precede it. A sign starts an
+// offset only after a clock time: elsewhere it separates fields ("2026-12-28", "10-00-00-05").
+static std::chrono::nanoseconds UtcOffsetShift(std::istringstream& in, const std::string& text) {
+  in.clear();  // tellg() fails once the end is reached
+  auto pos = static_cast<size_t>(std::streamoff{in.tellg()});
+  if (!ClockTimeEndsAt(text, pos)) {
+    return std::chrono::nanoseconds{0};
+  }
+  if (text[pos] == '.') {
+    pos = text.find_first_not_of(DIGITS, pos + 1);
+  }
+  pos = text.find_first_not_of(' ', pos);
+  if (pos == std::string::npos || (text[pos] != '+' && text[pos] != '-')) {
+    return std::chrono::nanoseconds{0};
+  }
+  // 1970-01-01T00:00:00 at that offset is, in UTC, minus the offset.
+  const auto shift = PJ::parseIso8601Utc("1970-01-01T00:00:00" + text.substr(pos, text.find(' ', pos) - pos));
+  return std::chrono::nanoseconds{shift.value_or(0)};
 }
 
 static std::optional<double> TryParseFormat(
@@ -108,7 +141,8 @@ static std::optional<double> TryParseFormat(
 
   if (!in.fail()) {
     auto duration = tp.time_since_epoch();
-    auto total_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(duration) + fractional_ns;
+    auto total_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(duration) + fractional_ns + UtcOffsetShift(in, base_str);
     return std::chrono::duration<double>(total_ns).count();
   }
   return std::nullopt;
@@ -365,8 +399,7 @@ ColumnTypeInfo DetectColumnType(const std::string& str) {
     return info;
   }
 
-  auto [base_str, fractional_ns] = ExtractFractionalSeconds(trimmed);
-  info.has_fractional = (fractional_ns.count() > 0 || trimmed != base_str);
+  const std::string base_str = ExtractFractionalSeconds(trimmed).first;
 
   auto try_format = [&](const char* fmt) -> bool {
     std::istringstream in{base_str};
@@ -472,9 +505,6 @@ std::optional<double> ParseWithType(const std::string& str, const ColumnTypeInfo
 
       case ColumnType::DATETIME: {
         auto [base_str, fractional_ns] = ExtractFractionalSeconds(trimmed);
-        if (!type_info.has_fractional) {
-          fractional_ns = std::chrono::nanoseconds{0};
-        }
         return TryParseFormat(base_str, type_info.format.c_str(), fractional_ns);
       }
 
@@ -492,9 +522,6 @@ std::optional<double> ParseWithType(const std::string& str, const ColumnTypeInfo
 
       case ColumnType::TIME_ONLY: {
         auto [base_str, fractional_ns] = ExtractFractionalSeconds(trimmed);
-        if (!type_info.has_fractional) {
-          fractional_ns = std::chrono::nanoseconds{0};
-        }
         std::istringstream in{base_str};
         in.imbue(std::locale::classic());
         std::chrono::seconds tod;
@@ -535,9 +562,6 @@ std::optional<double> ParseCombinedDateTime(
     }
 
     auto [time_base, fractional_ns] = ExtractFractionalSeconds(trimmed_time);
-    if (!time_info.has_fractional) {
-      fractional_ns = std::chrono::nanoseconds{0};
-    }
 
     std::istringstream time_in{time_base};
     time_in.imbue(std::locale::classic());
@@ -547,7 +571,8 @@ std::optional<double> ParseCombinedDateTime(
       return std::nullopt;
     }
 
-    auto tp = date::sys_days{ymd} + std::chrono::duration_cast<std::chrono::nanoseconds>(tod) + fractional_ns;
+    auto tp = date::sys_days{ymd} + std::chrono::duration_cast<std::chrono::nanoseconds>(tod) + fractional_ns +
+              UtcOffsetShift(time_in, time_base);
     return std::chrono::duration<double>(tp.time_since_epoch()).count();
   } catch (...) {
     return std::nullopt;
