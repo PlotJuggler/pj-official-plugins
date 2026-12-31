@@ -3,11 +3,13 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <mcap/writer.hpp>
+#include <random>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -212,6 +214,34 @@ std::pair<uint64_t, uint64_t> chunkIndexGroup(const std::vector<uint8_t>& data) 
   }
   ADD_FAILURE() << "no ChunkIndex SummaryOffset";
   return {0, 0};
+}
+
+TEST(McapCrcTest, MatchesIeeeCheckValueAndBytewiseUpdatesAtDispatchBoundaries) {
+  using namespace mcap::internal;
+  const auto* check = reinterpret_cast<const std::byte*>("123456789");
+  EXPECT_EQ(crc32Final(crc32Update(CRC32_INIT, check, 9)), 0xcbf43926u);
+
+  // The byte-at-a-time path is independent of CPU dispatch. Vary start alignment,
+  // residual lengths and initial state, including incremental writer updates.
+  std::array<std::byte, 4096 + 16> data{};
+  std::mt19937 generator(456);
+  for (auto& byte : data) {
+    byte = static_cast<std::byte>(generator() & 255);
+  }
+  for (size_t alignment = 0; alignment < 16; ++alignment) {
+    const auto* start = data.data() + alignment;
+    uint32_t reference = CRC32_INIT;
+    for (size_t n = 0; n <= 4096; ++n) {
+      if (n != 0) {
+        reference = crc32Update(reference, start + n - 1, 1);
+      }
+      if (n <= 256 || n >= 4080) {
+        EXPECT_EQ(crc32Update(CRC32_INIT, start, n), reference);
+        const auto prefix = crc32Update(CRC32_INIT, start, n / 3);
+        EXPECT_EQ(crc32Update(prefix, start + n / 3, n - n / 3), reference);
+      }
+    }
+  }
 }
 
 TEST(McapReaderTest, ReadsFooterAndSummaryOnceAndKeepsInclusiveByteRange) {
