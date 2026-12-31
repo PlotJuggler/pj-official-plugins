@@ -47,10 +47,10 @@ inline bool isSchemaless(mcap::SchemaId schema_id) {
   return schema_id == 0;
 }
 
-/// True when a reader problem actually ends the scan. LinearMessageView::onMessage reports InvalidChannelId /
+/// True when a reader problem makes the import incomplete. LinearMessageView::onMessage reports InvalidChannelId /
 /// InvalidSchemaId per message and keeps iterating, so one stray record with an unknown channel must not be reported as
-/// "the file was only partially recovered". Everything else (decompression failures, truncated records, parse errors)
-/// stops the read for good.
+/// "the file was only partially recovered". A skipped chunk with a bad CRC counts as a partial read even when the
+/// reader goes on to recover later chunks.
 inline bool problemIsTerminal(mcap::StatusCode code) {
   return code != mcap::StatusCode::InvalidChannelId && code != mcap::StatusCode::InvalidSchemaId;
 }
@@ -257,10 +257,9 @@ inline void populateSummaryFromReader(const mcap::McapReader& reader, McapSummar
 }
 
 /// Schemas, channels and statistics of an opened file: all the import dialog needs, on the GUI thread.
-/// readSummary() parses every ChunkIndex and builds an interval tree over them, about half a second for
-/// a bag with 300k chunks, so the SummaryOffset records are tried first. The full read, with its fallback
-/// scan, runs whenever readSelectiveSummary() fails: no summary, no SummaryOffset section, no Statistics,
-/// or a summary whose groups are damaged or incomplete.
+/// readSummary() parses every ChunkIndex, so the SummaryOffset records are tried first. The full read, with its
+/// fallback scan, runs whenever readSelectiveSummary() fails: no summary, no SummaryOffset section, no Statistics, or a
+/// summary whose groups are damaged or incomplete.
 inline mcap::Status readChannelSummary(mcap::McapReader& reader, McapSummaryInfo& info) {
   info = {};
   if (mcap::IReadable* source = reader.dataSource(); source != nullptr && readSelectiveSummary(*source, info).ok()) {

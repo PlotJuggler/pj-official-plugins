@@ -34,7 +34,7 @@ ParallelMessageView::~ParallelMessageView() {
 }
 
 Status ParallelMessageView::status() const {
-  return status_;
+  return status_.ok() ? skippedChunk_ : status_;
 }
 
 const internal::ParallelStats& ParallelMessageView::stats() const {
@@ -127,13 +127,14 @@ void ParallelMessageView::init() {
         return ci.messageIndexLength == 0;
       })) {
     status_ = Status{StatusCode::NoMessageIndexesAvailable,
-                     "cannot read in time order without message indexes"};
+                     "parallel reading requires message indexes"};
     onProblem_(status_);
     return;
   }
 
   // Selected channels (topic filter).
-  for (const auto& [channelId, channel] : reader_.channels()) {
+  chanById_ = reader_.channels();
+  for (const auto& [channelId, channel] : chanById_) {
     if (!opts_.read.topicFilter || opts_.read.topicFilter(channel->topic)) {
       selectedChannels_.insert(channelId);
     }
@@ -144,6 +145,11 @@ void ParallelMessageView::init() {
   for (const auto& ci : chunkIndexes) {
     if (ci.messageStartTime >= opts_.read.endTime) continue;
     if (ci.messageEndTime < opts_.read.startTime) continue;
+    status_ = internal::ValidateChunkChannels(ci, chanById_);
+    if (!status_.ok()) {
+      onProblem_(status_);
+      return;
+    }
     bool hasSelected = false;
     for (const auto& [channelId, _off] : ci.messageIndexOffsets) {
       if (selectedChannels_.count(channelId) != 0) {
@@ -168,16 +174,18 @@ void ParallelMessageView::init() {
     plan.uncompressedSize = ci.uncompressedSize;
     plans_.push_back(plan);
   }
-  std::sort(plans_.begin(), plans_.end(),
-            [this](const internal::ChunkPlan& a, const internal::ChunkPlan& b) {
-              return reverse_ ? (a.endTime > b.endTime) : (a.startTime < b.startTime);
-            });
+  // Chunk indexes are already in physical order.
+  if (opts_.read.readOrder != ReadMessageOptions::ReadOrder::FileOrder) {
+    std::sort(plans_.begin(), plans_.end(),
+              [this](const internal::ChunkPlan& a, const internal::ChunkPlan& b) {
+                return reverse_ ? (a.endTime > b.endTime) : (a.startTime < b.startTime);
+              });
+  }
 
   scheduled_.assign(plans_.size(), false);
   futures_.resize(plans_.size());
 
   // Snapshot channels/schemas by id once for const-ref lookup in produceNext.
-  chanById_ = reader_.channels();
   schemaById_ = reader_.schemas();
 
   // Precise byte budget: profile worst-case residency and resolve an effective
@@ -294,6 +302,12 @@ void ParallelMessageView::runChunkJob(size_t planIdx, uint64_t budgetHeld,
 
 void ParallelMessageView::orderEntries(std::vector<internal::PMsgEntry>& entries,
                                        const std::vector<std::pair<size_t, size_t>>& runs) const {
+  if (opts_.read.readOrder == ReadMessageOptions::ReadOrder::FileOrder) {
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+      return a.offset < b.offset;
+    });
+    return;
+  }
   const bool reverse = reverse_;
   auto less = [reverse](const internal::PMsgEntry& a, const internal::PMsgEntry& b) {
     return internal::entryLess(a, b, reverse);
@@ -335,13 +349,18 @@ void ParallelMessageView::orderEntries(std::vector<internal::PMsgEntry>& entries
 }
 
 Status ParallelMessageView::decompressInto(const Chunk& chunk, internal::RawByteArray& out) {
+  const auto verify = [&]() {
+    auto status = internal::VerifyChunkCrc(chunk.uncompressedCrc, out.data(), out.size());
+    if (!status.ok()) internal::RawByteArray{}.swap(out);
+    return status;
+  };
   const auto comp = McapReader::ParseCompression(chunk.compression);
   if (!comp.has_value()) {
     return Status{StatusCode::UnrecognizedCompression, "unrecognized: " + chunk.compression};
   }
   if (*comp == Compression::None) {
     out.assign(chunk.records, chunk.records + chunk.uncompressedSize);
-    return StatusCode::Success;
+    return verify();
   }
 #ifndef MCAP_COMPRESSION_NO_ZSTD
   if (*comp == Compression::Zstd) {
@@ -364,7 +383,7 @@ Status ParallelMessageView::decompressInto(const Chunk& chunk, internal::RawByte
       return Status{StatusCode::DecompressionSizeMismatch,
                     "zstd: decompressed size does not match declared uncompressedSize"};
     }
-    return StatusCode::Success;
+    return verify();
   }
 #endif
 #ifndef MCAP_COMPRESSION_NO_LZ4
@@ -376,7 +395,7 @@ Status ParallelMessageView::decompressInto(const Chunk& chunk, internal::RawByte
     if (!s.ok()) {
       out.clear();
     }
-    return s;
+    return s.ok() ? verify() : s;
   }
 #endif
   return Status{StatusCode::UnsupportedCompression, "unsupported: " + chunk.compression};
@@ -418,11 +437,20 @@ void ParallelMessageView::prefetch() {
 
 void ParallelMessageView::addCursor(size_t planIdx) {
   internal::ReadyChunkPtr rc = futures_[planIdx].get();
+  if (rc->status.code == StatusCode::InvalidCrc) {
+    if (skippedChunk_.ok()) {
+      skippedChunk_ = rc->status;
+      skippedChunk_.message += internal::StrCat(" at offset ", plans_[planIdx].chunkStartOffset);
+      onProblem_(skippedChunk_);
+    }
+    return;
+  }
   if (!rc->status.ok()) {
     status_ = rc->status;
     onProblem_(status_);
     return;
   }
+  if (rc->entries.empty()) return;
   cursors_.push_back(Cursor{rc, 0});
   const size_t cursorId = cursors_.size() - 1;
   if (cursors_[cursorId].live()) {
@@ -436,6 +464,9 @@ bool ParallelMessageView::produceNext() {
   curView_.reset();
 
   for (;;) {
+    // At a file-order chunk boundary the previous message is no longer
+    // borrowed. Return its budget before scheduling the next required chunk.
+    if (heap_.empty()) pinned_.reset();
     prefetch();
 
     // Admission: ensure every chunk that could contain a message at or before
@@ -446,6 +477,8 @@ bool ParallelMessageView::produceNext() {
       bool required;
       if (heap_.empty()) {
         required = true;  // need at least the next chunk to know the frontier
+      } else if (opts_.read.readOrder == ReadMessageOptions::ReadOrder::FileOrder) {
+        break;  // Drain this chunk before admitting the next.
       } else {
         const Timestamp frontier = heap_.top().timestamp;
         required = reverse_ ? (plan.endTime >= frontier) : (plan.startTime <= frontier);

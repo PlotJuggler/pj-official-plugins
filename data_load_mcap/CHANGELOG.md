@@ -3,6 +3,14 @@
 One entry per released version (newest first). Introduced at the version
 below; for earlier releases see the git history of `data_load_mcap/`.
 
+## Upcoming
+
+### Changed
+- Opening recordings with many chunks needs fewer reads to load the summary.
+
+### Fixed
+- The loader reports damaged chunk indexes and skips chunks that fail their CRC check. It keeps readable messages from later chunks when their channel definitions are available.
+
 ## [1.3.7] - 2026-11-28
 
 ### Fixed

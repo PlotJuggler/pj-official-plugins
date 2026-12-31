@@ -1,6 +1,5 @@
 #pragma once
 
-#include "intervaltree.hpp"
 #include "read_job_queue.hpp"
 #include "types.hpp"
 #include "visibility.hpp"
@@ -513,7 +512,6 @@ public:
   static std::optional<Compression> ParseCompression(const std::string_view compression);
 
 private:
-  using ChunkInterval = internal::Interval<ByteOffset, ChunkIndex>;
   friend LinearMessageView;
 
   IReadable* input_ = nullptr;
@@ -524,7 +522,6 @@ private:
   std::optional<Footer> footer_;
   std::optional<Statistics> statistics_;
   std::vector<ChunkIndex> chunkIndexes_;
-  internal::IntervalTree<ByteOffset, ChunkIndex> chunkRanges_;
   std::multimap<std::string, AttachmentIndex> attachmentIndexes_;
   std::multimap<std::string, MetadataIndex> metadataIndexes_;
   std::unordered_map<SchemaId, SchemaPtr> schemas_;
@@ -535,7 +532,7 @@ private:
 
   void reset_();
   Status readSummarySection_(IReadable& reader);
-  Status readSummaryFromScan_(IReadable& reader);
+  Status readSummaryFromScan_(IReadable& reader, const ProblemCallback& onProblem);
 };
 
 /**
@@ -649,7 +646,8 @@ private:
 struct MCAP_PUBLIC IndexedMessageReader {
 public:
   IndexedMessageReader(McapReader& reader, const ReadMessageOptions& options,
-                       const std::function<void(const Message&, RecordOffset)> onMessage);
+                       const std::function<void(const Message&, RecordOffset)> onMessage,
+                       ProblemCallback onProblem = {});
 
   /**
    * @brief reads the next message out of the MCAP.
@@ -686,6 +684,9 @@ private:
   std::function<void(const Message&, RecordOffset)> onMessage_;
   internal::ReadJobQueue queue_;
   std::vector<ChunkSlot> chunkSlots_;
+  std::optional<size_t> finishedSlot_;
+  Status skippedChunk_;
+  ProblemCallback onProblem_;
 };
 
 /**

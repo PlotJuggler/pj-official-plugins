@@ -82,8 +82,8 @@ class McapSource : public PJ::FileSourceBase {
   static constexpr uint64_t kMaxMessageDecodedBytes = kMaxChunkUncompressedBytes;
 #else
   // Cold-path chunk cache budget of the MessageByteStore: 128 MiB holds tens of typical 4 MiB chunks, so a scrubbing
-  // consumer rarely re-decompresses. Only post-import lazy pulls populate it; eager import-time fetches come straight
-  // from the parallel reader's pinned chunk (zero-copy, no cache).
+  // consumer rarely re-decompresses. Only post-import lazy pulls populate it. Eager import-time fetches
+  // copy the payload from the pinned chunk without another decompression.
   static constexpr size_t kChunkCacheCapacityBytes = 128ULL * 1024 * 1024;
   // In-flight decompression budget of the parallel import.
   static constexpr uint64_t kParallelImportBudgetBytes = 256ULL * 1024 * 1024;
@@ -334,11 +334,11 @@ class McapSource : public PJ::FileSourceBase {
 
     // The parallel reader decompresses chunks on a worker pool ahead of the merge frontier and pins each chunk only
     // while a message from it is being emitted. Every message hands the host a MessageByteFetcher:
-    //   * invoked eagerly during this loop, it returns a zero-copy view into the still-pinned decompressed bytes;
+    //   * invoked eagerly during this loop, it copies the payload from the still-pinned decompressed bytes;
     //   * invoked lazily after import, the pinned chunk is gone, so it falls back to the byte store's bounded cold
     //     re-decompression.
     // LinearMessageView (the indexless branch) exposes no status(), so this callback is that branch's only failure
-    // channel. Only problems that actually end the scan belong in first_problem (see
+    // channel. Only problems that make the import incomplete belong in first_problem (see
     // PJ::McapHelpers::problemIsTerminal); every problem is still surfaced to the user as a warning.
     std::optional<mcap::Status> first_problem;
     auto on_problem = [&](const mcap::Status& problem) {
@@ -562,7 +562,9 @@ class McapSource : public PJ::FileSourceBase {
           // then the reader dies having produced nothing. A file-order scan never consults them, so it can still
           // recover the whole file. Only taken when the first pass delivered nothing from THIS file, so nothing is
           // ingested twice.
-          if (PJ::McapHelpers::shouldRetryInFileOrder(
+          // Both paths check the same chunk CRC, so a replay cannot repair a CRC failure.
+          if (file_status.code != mcap::StatusCode::InvalidCrc &&
+              PJ::McapHelpers::shouldRetryInFileOrder(
                   file_status.ok(), msg_count - pushed_before, accepted_count - accepted_before,
                   runtimeHost().isStopRequested())) {
             runtimeHost().reportMessage(

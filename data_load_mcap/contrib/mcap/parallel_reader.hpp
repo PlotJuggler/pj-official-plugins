@@ -2,8 +2,8 @@
 //
 // parallel_reader.hpp
 //
-// Parallel, memory-capped MCAP message reader for TIMESTAMP order (log-time,
-// forward and reverse). Decompresses chunks on a thread pool ahead of the merge
+// Parallel, memory-capped MCAP message reader for indexed files in file order or
+// forward and reverse log-time order. Decompresses chunks on a thread pool ahead of the merge
 // frontier, then emits messages in exactly the same order as the serial
 // IndexedMessageReader (verified against it by the parity tests).
 //
@@ -313,6 +313,7 @@ private:
   SchemaPtr emptySchema_;
   std::atomic<bool> cancelled_{false};
   Status status_;
+  Status skippedChunk_;  // Report a partial read even when later chunks succeeded.
 };
 
 // A self-contained multithreaded MCAP reader. It COMPOSES a McapReader (used via

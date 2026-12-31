@@ -194,8 +194,7 @@ private:
 
   // Reads the one Chunk record at [start, start+length) — an O(1) seek, no scan
   // of earlier chunks — and decompresses it once into an uninitialized buffer
-  // with the parallel reader's decompressor. The chunk's uncompressed CRC is not
-  // verified, as on every other read path of this reader.
+  // with the parallel reader's decompressor and CRC check.
   std::shared_ptr<const ChunkBytes> loadChunkLocked(uint64_t chunk_start, const ChunkMeta& meta) {
     auto bytes = std::make_shared<ChunkBytes>();
     Status st;

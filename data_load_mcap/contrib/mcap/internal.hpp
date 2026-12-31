@@ -1,5 +1,6 @@
 #pragma once
 
+#include "crc32.hpp"
 #include "types.hpp"
 #include <cstring>
 
@@ -186,6 +187,40 @@ inline std::string MagicToHex(const std::byte* data) {
   return internal::ToHex(data[0]) + internal::ToHex(data[1]) + internal::ToHex(data[2]) +
          internal::ToHex(data[3]) + internal::ToHex(data[4]) + internal::ToHex(data[5]) +
          internal::ToHex(data[6]) + internal::ToHex(data[7]);
+}
+
+inline Status VerifyChunkCrc(uint32_t expectedCrc, const std::byte* data, uint64_t size) {
+  if (expectedCrc == 0) {
+    return StatusCode::Success;
+  }
+  const uint32_t actual = crc32Final(crc32Update(CRC32_INIT, data, size));
+  if (actual != expectedCrc) {
+    const auto msg = StrCat("chunk CRC mismatch: expected ", expectedCrc, ", got ", actual);
+    return Status{StatusCode::InvalidCrc, msg};
+  }
+  return StatusCode::Success;
+}
+
+// A topic filter may exclude every channel. A reference to an unknown channel
+// instead means the index cannot be trusted. Definition-only chunks have no index.
+inline Status ValidateChunkChannels(const ChunkIndex& ci,
+                                    const std::unordered_map<ChannelId, ChannelPtr>& channels) {
+  if (!ci.messageIndexOffsets.empty() && !ci.messageIndexLength) {
+    return Status{StatusCode::InvalidRecord,
+                  StrCat("zero message index length for chunk at ", ci.chunkStartOffset)};
+  }
+  if (ci.messageIndexOffsets.empty() &&
+      (ci.messageIndexLength || ci.messageStartTime || ci.messageEndTime)) {
+    return Status{StatusCode::NoMessageIndexesAvailable,
+                  StrCat("missing message indexes for chunk at ", ci.chunkStartOffset)};
+  }
+  for (const auto& [id, offset] : ci.messageIndexOffsets) {
+    if (!channels.count(id)) {
+      return Status{StatusCode::InvalidChannelId,
+                    StrCat("chunk at ", ci.chunkStartOffset, " references unknown channel ", id)};
+    }
+  }
+  return StatusCode::Success;
 }
 
 }  // namespace internal
