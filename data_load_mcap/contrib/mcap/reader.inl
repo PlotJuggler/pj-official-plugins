@@ -1743,7 +1743,15 @@ LinearMessageView::Iterator::Impl::Impl(LinearMessageView& view)
     recordReader_.emplace(*(view_.mcapReader_.dataSource()), dataStart, dataEnd);
 
     const auto& reader = view_.mcapReader_;
-    if (readMessageOptions.skipUnselectedChunks && reader.parsedSummary_ &&
+    // A skipped chunk may contain the only definition used by a later topic.
+    const bool complete = reader.statistics_ &&
+      reader.statistics_->channelCount == reader.channels_.size() &&
+      reader.statistics_->schemaCount == reader.schemas_.size() &&
+      std::all_of(reader.channels_.begin(), reader.channels_.end(), [&](const auto& pair) {
+        const auto schema = pair.second->schemaId;
+        return !schema || reader.schemas_.count(schema);
+      });
+    if (readMessageOptions.skipUnselectedChunks && reader.parsedSummary_ && complete &&
         (readMessageOptions.topicFilter || readMessageOptions.startTime || readMessageOptions.endTime != MaxTime)) {
       for (const auto& ci : reader.chunkIndexes_) {
         if (ci.chunkStartOffset < dataStart || ci.chunkStartOffset >= dataEnd ||

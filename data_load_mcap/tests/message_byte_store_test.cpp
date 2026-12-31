@@ -270,6 +270,36 @@ TEST_F(MessageByteStoreTest, FileOrderSkipsUnselectedChunksButRecoveryReadsThem)
   EXPECT_GT(source.reads.load(), filtered);
 }
 
+TEST_F(MessageByteStoreTest, FilterKeepsSchemaFromEarlierUnselectedChunk) {
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions options("");
+  options.noRepeatedSchemas = true;
+  ASSERT_TRUE(writer.open(path_, options).ok());
+  mcap::Schema schema("test/Raw", "raw", mcap::ByteArray{});
+  writer.addSchema(schema);
+  for (const auto* topic : {"/a", "/b"}) {
+    mcap::Channel channel(topic, "raw", schema.id);
+    writer.addChannel(channel);
+    mcap::Message message{};
+    message.channelId = channel.id;
+    message.logTime = channel.id;
+    const std::byte value{42};
+    message.data = &value;
+    message.dataSize = 1;
+    ASSERT_TRUE(writer.write(message).ok());
+    writer.closeLastChunk();
+  }
+  writer.close();
+  mcap::McapReader reader;
+  ASSERT_TRUE(reader.open(path_).ok());
+  ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+  ASSERT_TRUE(reader.schemas().empty());
+  mcap::ReadMessageOptions opts;
+  opts.topicFilter = [](auto name) { return name == "/b"; };
+  auto fail = [](const auto& status) { ADD_FAILURE() << status.message; };
+  EXPECT_EQ(messageKeys(reader.readMessages(fail, opts)).size(), 1u);
+}
+
 TEST_F(MessageByteStoreTest, RawSingleMessageTransfersStorageAndRejectsShortReads) {
   constexpr size_t size = 300000;
   {

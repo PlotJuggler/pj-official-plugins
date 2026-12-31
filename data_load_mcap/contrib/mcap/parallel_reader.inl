@@ -468,11 +468,17 @@ bool ParallelMessageView::scheduleChunk(size_t planIdx, bool force) {
   // Coalesce only contiguous records. Never span the gaps left by a topic
   // filter. Each chunk still owns its own future and byte reservation.
   constexpr uint64_t maxBatch = 256 * 1024;
+  auto start = plans_[planIdx].chunkStartOffset;
+  auto limit = plans_[planIdx].messageIndexEndOffset;
   size_t end = planIdx + 1;
-  while (end < plans_.size() && end - planIdx < 32 && !scheduled_[end] &&
-         plans_[end].chunkStartOffset == plans_[end - 1].messageIndexEndOffset &&
-         plans_[end].messageIndexEndOffset - plans_[planIdx].chunkStartOffset <= maxBatch &&
-         sem_->tryAcquire(plans_[end].uncompressedSize)) {
+  while (end < plans_.size() && end - planIdx < 32 && !scheduled_[end]) {
+    const auto& next = plans_[end];
+    if (next.chunkStartOffset != limit && next.messageIndexEndOffset != start) break;
+    const auto lo = std::min(start, next.chunkStartOffset);
+    const auto hi = std::max(limit, next.messageIndexEndOffset);
+    if (hi - lo > maxBatch || !sem_->tryAcquire(next.uncompressedSize)) break;
+    start = lo;
+    limit = hi;
     ++end;
   }
   auto results = std::make_shared<std::vector<Result>>(end - planIdx);
@@ -482,9 +488,7 @@ bool ParallelMessageView::scheduleChunk(size_t planIdx, bool force) {
   }
   stats_->chunksScheduled.fetch_add(end - planIdx, std::memory_order_relaxed);
   if (force) stats_->chunksForced.fetch_add(1, std::memory_order_relaxed);
-  pool_->submit([this, planIdx, end, results] {
-    const auto start = plans_[planIdx].chunkStartOffset;
-    const auto size = plans_[end - 1].messageIndexEndOffset - start;
+  pool_->submit([this, planIdx, end, results, start, size = limit - start] {
     std::byte* data = nullptr;
     // The source's thread-local buffer stays valid until the next read on
     // this worker. A short batch read falls back to individual record reads.
