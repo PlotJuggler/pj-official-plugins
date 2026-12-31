@@ -271,23 +271,26 @@ void ParallelMessageView::runChunkJob(size_t planIdx, Result& result, const std:
   try {
     const auto length = plan.messageIndexEndOffset - plan.chunkStartOffset;
     BufferReader buffer;
-    // Large raw chunks go directly into their final allocation. Bound extra
-    // storage for the record header and message index independently of the payload.
-    const bool direct = !batch && plan.raw && length >= plan.uncompressedSize &&
-                        length - plan.uncompressedSize <= 4096 && length <= SIZE_MAX &&
-                        plan.uncompressedSize <= McapReader::MaxChunkUncompressedSize;
+    // Raw chunks have a fixed 49-byte header including the record prefix.
+    // Read small trailing indexes with the payload, large ones separately.
+    constexpr uint64_t rawHeader = 9 + 8 + 8 + 8 + 4 + 4 + 8;
+    const bool direct = !batch && plan.raw &&
+                        plan.uncompressedSize <= McapReader::MaxChunkUncompressedSize &&
+                        length >= plan.uncompressedSize + rawHeader;
+    const auto buffered = direct && length - plan.uncompressedSize > 4096
+                            ? plan.uncompressedSize + rawHeader : length;
     if (direct) {
-      rc->bytes.resize(length);
-      if (source_->readInto(rc->bytes.data(), plan.chunkStartOffset, length) != length) {
+      rc->bytes.resize(buffered);
+      if (source_->readInto(rc->bytes.data(), plan.chunkStartOffset, buffered) != buffered) {
         rc->status = StatusCode::ReadFailed;
         result.set_value(std::move(rc));
         return;
       }
       batch = rc->bytes.data();
     }
-    if (batch) buffer.reset(batch, length, length);
+    if (batch) buffer.reset(batch, buffered, buffered);
     RecordReader rr(batch ? static_cast<IReadable&>(buffer) : *source_,
-                    batch ? 0 : plan.chunkStartOffset, batch ? length : plan.messageIndexEndOffset);
+                    batch ? 0 : plan.chunkStartOffset, batch ? buffered : plan.messageIndexEndOffset);
     bool gotChunk = false;
     // Each MessageIndex contributes one contiguous, per-channel run of entries.
     // We record the run boundaries so orderEntries() can k-way MERGE the
@@ -304,6 +307,8 @@ void ParallelMessageView::runChunkJob(size_t planIdx, Result& result, const std:
           break;
         }
         if (direct) {
+          if (buffered < length)
+            rr.reset(*source_, plan.chunkStartOffset + buffered, plan.messageIndexEndOffset);
           rc->recordsOffset = chunk.records - rc->bytes.data();
           rc->status = internal::VerifyChunkCrc(chunk.uncompressedCrc, chunk.records, chunk.uncompressedSize);
         } else {
@@ -353,6 +358,7 @@ void ParallelMessageView::runChunkJob(size_t planIdx, Result& result, const std:
     rc->entries.clear();
     rc->status = Status{StatusCode::DecompressionFailed, "unknown exception decompressing chunk"};
   }
+  if (!rc->status.ok()) internal::RawByteArray{}.swap(rc->bytes);
   result.set_value(std::move(rc));
 }
 
@@ -573,9 +579,11 @@ bool ParallelMessageView::produceNext() {
       }
       if (!required) break;
       scheduleChunk(nextPlanToCursor_, /*force=*/true);
+      const auto previousSize = heap_.size();
       addCursor(nextPlanToCursor_);
       if (!status_.ok()) return false;
       nextPlanToCursor_++;
+      if (heap_.size() == previousSize) prefetch();  // Empty or skipped chunk returned credits.
     }
 
     if (heap_.empty()) {

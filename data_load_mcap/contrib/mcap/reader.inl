@@ -1767,7 +1767,9 @@ LinearMessageView::Iterator::Impl::Impl(LinearMessageView& view)
         }
         if (!selected || ci.messageStartTime >= readMessageOptions.endTime ||
             ci.messageEndTime < readMessageOptions.startTime) {
-          recordReader_->skipRanges.emplace_back(ci.chunkStartOffset, ci.chunkStartOffset + ci.chunkLength);
+          const auto end = ci.chunkStartOffset + ci.chunkLength;
+          if (ci.messageIndexLength <= dataEnd - end)
+            recordReader_->skipRanges.emplace_back(ci.chunkStartOffset, end + ci.messageIndexLength);
         }
       }
     }

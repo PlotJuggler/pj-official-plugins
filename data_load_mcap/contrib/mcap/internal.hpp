@@ -215,6 +215,14 @@ inline Status ValidateChunkChannels(const ChunkIndex& ci,
                   StrCat("missing message indexes for chunk at ", ci.chunkStartOffset)};
   }
   for (const auto& [id, offset] : ci.messageIndexOffsets) {
+    // A shortened range can end cleanly between two MessageIndex records.
+    // Every advertised offset must still have room for a record header.
+    if (offset < ci.chunkStartOffset || offset - ci.chunkStartOffset < ci.chunkLength ||
+        ci.messageIndexLength < 9 ||
+        offset - ci.chunkStartOffset - ci.chunkLength > ci.messageIndexLength - 9) {
+      return Status{StatusCode::InvalidRecord,
+                    StrCat("message index outside range for chunk at ", ci.chunkStartOffset)};
+    }
     if (!channels.count(id)) {
       return Status{StatusCode::InvalidChannelId,
                     StrCat("chunk at ", ci.chunkStartOffset, " references unknown channel ", id)};
