@@ -162,6 +162,10 @@ struct PMsgEntry {
 // budget credits back to the semaphore on destruction (RAII).
 struct ReadyChunk {
   RawByteArray bytes;
+  size_t recordsOffset = 0;
+  // Only for chunks containing exactly one Message record. Retaining this
+  // allocation must not retain the ReadyChunk or its prefetch credits.
+  std::shared_ptr<RawByteArray> singleMessage;
   std::vector<PMsgEntry> entries;
   Status status;
   std::shared_ptr<ByteSemaphore> sem;
@@ -178,6 +182,7 @@ struct ChunkPlan {
   ByteOffset chunkStartOffset = 0;
   ByteOffset messageIndexEndOffset = 0;
   uint64_t uncompressedSize = 0;
+  bool raw = false;
 };
 
 // Canonical emit order: true if message A should be emitted before B.
@@ -237,6 +242,7 @@ public:
     // store the locked shared_ptr: pinning a chunk past the reader's byte-budget
     // eviction grows memory unboundedly.
     std::weak_ptr<const void> currentBuffer() const;
+    std::weak_ptr<const void> singleMessageBuffer() const;
 
     Iterator& operator++();
     void operator++(int);
@@ -269,10 +275,17 @@ private:
     size_t cursorId;
   };
 
-  std::function<bool(const HeapItem&, const HeapItem&)> makeHeapComparator();
+  struct Later {
+    bool reverse;
+    bool operator()(const HeapItem& a, const HeapItem& b) const {
+      return internal::messageOrderLess(b.timestamp, b.ro, a.timestamp, a.ro, reverse);
+    }
+  };
+  void advanceHeap(const Cursor& cursor);
+  const internal::ReadyChunkPtr& currentChunk() const;
+  using Result = std::promise<internal::ReadyChunkPtr>;
   void init();
-  void runChunkJob(size_t planIdx, uint64_t budgetHeld,
-                   std::shared_ptr<std::promise<internal::ReadyChunkPtr>> prom);
+  void runChunkJob(size_t planIdx, Result& result, const std::byte* batch);
   void orderEntries(std::vector<internal::PMsgEntry>& entries,
                     const std::vector<std::pair<size_t, size_t>>& runs) const;
   bool scheduleChunk(size_t planIdx, bool force);
@@ -300,9 +313,8 @@ private:
   BudgetDecision budget_;
 
   std::vector<Cursor> cursors_;
-  std::priority_queue<HeapItem, std::vector<HeapItem>,
-                      std::function<bool(const HeapItem&, const HeapItem&)>>
-    heap_;
+  std::vector<HeapItem> heap_;
+  size_t currentCursor_ = 0;
 
   Message curMessage_;
   std::optional<MessageView> curView_;

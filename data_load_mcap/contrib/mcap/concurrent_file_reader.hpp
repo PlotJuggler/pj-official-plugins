@@ -126,6 +126,10 @@ public:
     return readAt(buf.data(), offset, want);
   }
 
+  uint64_t readInto(std::byte* dst, uint64_t offset, uint64_t size) override {
+    return offset >= size_ ? 0 : readAt(dst, offset, std::min(size, size_ - offset));
+  }
+
 private:
   static std::vector<std::byte>& threadBuffer() {
     thread_local std::vector<std::byte> b;

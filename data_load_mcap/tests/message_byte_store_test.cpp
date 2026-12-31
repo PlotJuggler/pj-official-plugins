@@ -209,6 +209,113 @@ std::vector<MessageKey> messageKeys(View&& view) {
   return keys;
 }
 
+struct CountingSource : mcap::IReadable {
+  mcap::ConcurrentFileReader file;
+  std::atomic<uint64_t> reads{0};
+  std::atomic<uint64_t> direct{0};
+  bool short_read = false;
+  uint64_t size() const override {
+    return file.size();
+  }
+  bool supportsConcurrentRead() const override {
+    return true;
+  }
+  uint64_t read(std::byte** data, uint64_t offset, uint64_t length) override {
+    ++reads;
+    return file.read(data, offset, length);
+  }
+  uint64_t readInto(std::byte* data, uint64_t offset, uint64_t length) override {
+    ++direct;
+    return file.readInto(data, offset, length - (short_read ? 1 : 0));
+  }
+};
+
+TEST_F(MessageByteStoreTest, AdjacentChunksShareReadsAndPreserveSequence) {
+  writeManyChunkFixture(path_, 96, 3000);
+  CountingSource source;
+  ASSERT_TRUE(source.file.open(path_).ok());
+  mcap::ParallelReader reader;
+  ASSERT_TRUE(reader.open(source).ok());
+  auto fail = [](const auto& status) { ADD_FAILURE() << status.message; };
+  for (auto order : {Order::LogTimeOrder, Order::FileOrder, Order::ReverseLogTimeOrder}) {
+    mcap::ParallelReadOptions opts;
+    opts.read.readOrder = order;
+    opts.maxBytesInFlight = 1024 * 1024;
+    source.reads = 0;
+    auto keys = messageKeys(reader.readMessages(fail, opts));
+    ASSERT_EQ(keys.size(), 96u);
+    EXPECT_LT(source.reads.load(), 96u);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      EXPECT_EQ(std::get<2>(keys[i]), order == Order::ReverseLogTimeOrder ? 95 - i : i);
+    }
+  }
+}
+
+TEST_F(MessageByteStoreTest, FileOrderSkipsUnselectedChunksButRecoveryReadsThem) {
+  writeFixture(mcap::Compression::None, false, 256, true);
+  CountingSource source;
+  ASSERT_TRUE(source.file.open(path_).ok());
+  mcap::ParallelReader reader;
+  ASSERT_TRUE(reader.open(source).ok());
+  auto fail = [](const auto& status) { ADD_FAILURE() << status.message; };
+  mcap::ReadMessageOptions opts;
+  opts.topicFilter = [](auto name) { return name == "/topic/a"; };
+  source.reads = 0;
+  auto keys = messageKeys(reader.reader().readMessages(fail, opts));
+  ASSERT_EQ(keys.size(), 14u);
+  const auto filtered = source.reads.load();
+  source.reads = 0;
+  opts.skipUnselectedChunks = false;
+  EXPECT_EQ(messageKeys(reader.reader().readMessages(fail, opts)), keys);
+  EXPECT_GT(source.reads.load(), filtered);
+}
+
+TEST_F(MessageByteStoreTest, RawSingleMessageTransfersStorageAndRejectsShortReads) {
+  constexpr size_t size = 300000;
+  {
+    mcap::McapWriter writer;
+    mcap::McapWriterOptions options("");
+    options.compression = mcap::Compression::None;
+    options.chunkSize = size;
+    ASSERT_TRUE(writer.open(path_, options).ok());
+    mcap::Channel channel("/raw", "raw", 0);
+    writer.addChannel(channel);
+    mcap::ByteArray bytes(size, std::byte{42});
+    mcap::Message message{};
+    message.channelId = channel.id;
+    message.dataSize = bytes.size();
+    message.data = bytes.data();
+    ASSERT_TRUE(writer.write(message).ok());
+    writer.close();
+    ASSERT_TRUE(writer.status().ok());
+  }
+  CountingSource source;
+  ASSERT_TRUE(source.file.open(path_).ok());
+  mcap::ParallelReader reader;
+  ASSERT_TRUE(reader.open(source).ok());
+  mcap::MessageByteStore store;
+  store.init(path_, reader.chunkIndexes());
+  mcap::Status problem;
+  auto report = [&](const mcap::Status& s) { problem = s; };
+  {
+    auto view = reader.readMessages(report, {});
+    auto it = view.begin();
+    ASSERT_NE(it, view.end());
+    auto bytes = store.makeFetcher(it, *it)();
+    ASSERT_EQ(bytes.data, it->message.data);
+    ASSERT_EQ(bytes.size, size);
+    ++it;
+    EXPECT_EQ(it, view.end());
+    EXPECT_EQ(view.stats().liveDecompressedBytes.load(), 0);
+    EXPECT_EQ(bytes.data[size - 1], std::byte{42});
+  }
+  EXPECT_TRUE(problem.ok());
+  EXPECT_EQ(source.direct.load(), 1u);
+  source.short_read = true;
+  EXPECT_TRUE(messageKeys(reader.readMessages(report, {})).empty());
+  EXPECT_EQ(problem.code, mcap::StatusCode::ReadFailed);
+}
+
 TEST_F(MessageByteStoreTest, ParallelOrdersMatchSerialWithOverlappingChunks) {
   for (auto codec : {mcap::Compression::None, mcap::Compression::Lz4, mcap::Compression::Zstd}) {
     writeFixture(codec, codec != mcap::Compression::None, 256, true);
@@ -661,7 +768,7 @@ TEST_F(MessageByteStoreTest, RetainingEveryMessageKeepsResidencyBounded) {
         first_expected.assign(p, p + it->message.dataSize);
       }
       chunks.push_back(it.currentBuffer());
-      mcap::ByteView v = store.makeFetcher(it, *it)();  // hot copy, retained for the whole run
+      mcap::ByteView v = store.makeFetcher(it, *it)();  // retained for the whole run
       ASSERT_NE(v.data, nullptr);
       total_payload += v.size;
       held.push_back(std::move(v));
@@ -682,7 +789,7 @@ TEST_F(MessageByteStoreTest, RetainingEveryMessageKeepsResidencyBounded) {
     }
   }
   EXPECT_EQ(pinned, 0u) << pinned << " chunk(s) still pinned by retained hot views";
-  // The retained copies are still the right bytes after their chunks are gone.
+  // The retained payloads are still the right bytes after their chunks are gone.
   ASSERT_EQ(held.front().size, first_expected.size());
   EXPECT_EQ(0, std::memcmp(held.front().data, first_expected.data(), held.front().size));
 }

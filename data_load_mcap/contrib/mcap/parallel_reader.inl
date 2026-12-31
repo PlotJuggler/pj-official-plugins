@@ -23,8 +23,7 @@ ParallelMessageView::ParallelMessageView(McapReader& reader, IReadable* source,
     , source_(source)
     , opts_(opts)
     , onProblem_(onProblem)
-    , reverse_(opts.read.readOrder == ReadMessageOptions::ReadOrder::ReverseLogTimeOrder)
-    , heap_(makeHeapComparator()) {
+    , reverse_(opts.read.readOrder == ReadMessageOptions::ReadOrder::ReverseLogTimeOrder) {
   init();
 }
 
@@ -69,7 +68,16 @@ std::weak_ptr<const void> ParallelMessageView::Iterator::currentBuffer() const {
   if (!view_) {
     return {};
   }
-  return view_->pinned_;
+  return view_->currentChunk();
+}
+
+std::weak_ptr<const void> ParallelMessageView::Iterator::singleMessageBuffer() const {
+  if (!view_) return {};
+  return view_->currentChunk()->singleMessage;
+}
+
+const internal::ReadyChunkPtr& ParallelMessageView::currentChunk() const {
+  return pinned_ ? pinned_ : cursors_[currentCursor_].chunk;
 }
 
 ParallelMessageView::Iterator& ParallelMessageView::Iterator::operator++() {
@@ -93,14 +101,27 @@ bool operator!=(const ParallelMessageView::Iterator& a, const ParallelMessageVie
 
 // ParallelMessageView private methods /////////////////////////////////////////
 
-std::function<bool(const ParallelMessageView::HeapItem&, const ParallelMessageView::HeapItem&)>
-ParallelMessageView::makeHeapComparator() {
-  const bool reverse = reverse_;
-  // priority_queue is a max-heap: "true means a is LOWER priority than b", i.e.
-  // a emits AFTER b. Reuse the one ordering definition.
-  return [reverse](const HeapItem& a, const HeapItem& b) {
-    return internal::messageOrderLess(b.timestamp, b.ro, a.timestamp, a.ro, reverse);
-  };
+// A cursor's replacement head can only move down. Repair one path instead
+// of popping and pushing with an indirect comparator on every message.
+void ParallelMessageView::advanceHeap(const Cursor& cursor) {
+  HeapItem item = heap_.back();
+  if (cursor.live()) {
+    const auto& e = cursor.head();
+    item = {e.timestamp, RecordOffset{e.offset, e.chunkOffset}, currentCursor_};
+  } else {
+    heap_.pop_back();
+    if (heap_.empty()) return;
+  }
+  Later later{reverse_};
+  size_t parent = 0;
+  while (parent < heap_.size() / 2) {
+    size_t child = 2 * parent + 1;
+    if (child + 1 < heap_.size() && later(heap_[child], heap_[child + 1])) ++child;
+    if (!later(item, heap_[child])) break;
+    heap_[parent] = heap_[child];
+    parent = child;
+  }
+  heap_[parent] = item;
 }
 
 void ParallelMessageView::init() {
@@ -166,7 +187,15 @@ void ParallelMessageView::init() {
       onProblem_(status_);
       return;
     }
+    if (ci.chunkStartOffset > source_->size() ||
+        ci.chunkLength > source_->size() - ci.chunkStartOffset ||
+        ci.messageIndexLength > source_->size() - ci.chunkStartOffset - ci.chunkLength) {
+      status_ = StatusCode::InvalidChunkOffset;
+      onProblem_(status_);
+      return;
+    }
     internal::ChunkPlan plan;
+    plan.raw = ci.compression.empty();
     plan.startTime = ci.messageStartTime;
     plan.endTime = ci.messageEndTime;
     plan.chunkStartOffset = ci.chunkStartOffset;
@@ -176,7 +205,7 @@ void ParallelMessageView::init() {
   }
   // Chunk indexes are already in physical order.
   if (opts_.read.readOrder != ReadMessageOptions::ReadOrder::FileOrder) {
-    std::sort(plans_.begin(), plans_.end(),
+    std::stable_sort(plans_.begin(), plans_.end(),
               [this](const internal::ChunkPlan& a, const internal::ChunkPlan& b) {
                 return reverse_ ? (a.endTime > b.endTime) : (a.startTime < b.startTime);
               });
@@ -223,25 +252,42 @@ void ParallelMessageView::init() {
   pool_ = std::make_unique<internal::ThreadPool>(workers);
 }
 
-void ParallelMessageView::runChunkJob(size_t planIdx, uint64_t budgetHeld,
-                                      std::shared_ptr<std::promise<internal::ReadyChunkPtr>> prom) {
+void ParallelMessageView::runChunkJob(size_t planIdx, Result& result, const std::byte* batch) {
+  const auto& plan = plans_[planIdx];
   auto rc = std::make_shared<internal::ReadyChunk>();
   rc->sem = sem_;
   rc->stats = stats_;
-  rc->budgetHeld = budgetHeld;
+  rc->budgetHeld = plan.uncompressedSize;
 
   // Fast-bail for queued jobs once the view is being torn down.
   if (cancelled_.load(std::memory_order_relaxed)) {
     rc->status = Status{StatusCode::ReadFailed, "cancelled"};
-    prom->set_value(std::move(rc));
+    result.set_value(std::move(rc));
     return;
   }
 
   // Any throw in decompression/parsing/allocation is converted to a Status;
   // the promise is ALWAYS fulfilled so the consumer can never hang on get().
   try {
-    const auto& plan = plans_[planIdx];
-    RecordReader rr(*source_, plan.chunkStartOffset, plan.messageIndexEndOffset);
+    const auto length = plan.messageIndexEndOffset - plan.chunkStartOffset;
+    BufferReader buffer;
+    // Large raw chunks go directly into their final allocation. Bound extra
+    // storage for the record header and message index independently of the payload.
+    const bool direct = !batch && plan.raw && length >= plan.uncompressedSize &&
+                        length - plan.uncompressedSize <= 4096 && length <= SIZE_MAX &&
+                        plan.uncompressedSize <= McapReader::MaxChunkUncompressedSize;
+    if (direct) {
+      rc->bytes.resize(length);
+      if (source_->readInto(rc->bytes.data(), plan.chunkStartOffset, length) != length) {
+        rc->status = StatusCode::ReadFailed;
+        result.set_value(std::move(rc));
+        return;
+      }
+      batch = rc->bytes.data();
+    }
+    if (batch) buffer.reset(batch, length, length);
+    RecordReader rr(batch ? static_cast<IReadable&>(buffer) : *source_,
+                    batch ? 0 : plan.chunkStartOffset, batch ? length : plan.messageIndexEndOffset);
     bool gotChunk = false;
     // Each MessageIndex contributes one contiguous, per-channel run of entries.
     // We record the run boundaries so orderEntries() can k-way MERGE the
@@ -252,7 +298,17 @@ void ParallelMessageView::runChunkJob(size_t planIdx, uint64_t budgetHeld,
         Chunk chunk;
         rc->status = McapReader::ParseChunk(*rec, &chunk);
         if (!rc->status.ok()) break;
-        rc->status = decompressInto(chunk, rc->bytes);
+        if (gotChunk || chunk.uncompressedSize != plan.uncompressedSize ||
+            (direct && !chunk.compression.empty())) {
+          rc->status = StatusCode::InvalidRecord;
+          break;
+        }
+        if (direct) {
+          rc->recordsOffset = chunk.records - rc->bytes.data();
+          rc->status = internal::VerifyChunkCrc(chunk.uncompressedCrc, chunk.records, chunk.uncompressedSize);
+        } else {
+          rc->status = decompressInto(chunk, rc->bytes);
+        }
         if (!rc->status.ok()) break;
         gotChunk = true;
       } else if (rec->opcode == OpCode::MessageIndex) {
@@ -283,7 +339,7 @@ void ParallelMessageView::runChunkJob(size_t planIdx, uint64_t budgetHeld,
     }
     if (rc->status.ok()) {
       orderEntries(rc->entries, runs);
-      rc->liveBytesAccounted = rc->bytes.size();
+      rc->liveBytesAccounted = plan.uncompressedSize;
       stats_->addLive(rc->liveBytesAccounted);
       stats_->chunksDecompressed.fetch_add(1, std::memory_order_relaxed);
     }
@@ -297,7 +353,7 @@ void ParallelMessageView::runChunkJob(size_t planIdx, uint64_t budgetHeld,
     rc->entries.clear();
     rc->status = Status{StatusCode::DecompressionFailed, "unknown exception decompressing chunk"};
   }
-  prom->set_value(std::move(rc));
+  result.set_value(std::move(rc));
 }
 
 void ParallelMessageView::orderEntries(std::vector<internal::PMsgEntry>& entries,
@@ -409,13 +465,40 @@ bool ParallelMessageView::scheduleChunk(size_t planIdx, bool force) {
   } else if (!sem_->tryAcquire(need)) {
     return false;  // budget full -> back-pressure, try again later
   }
-  auto prom = std::make_shared<std::promise<internal::ReadyChunkPtr>>();
-  futures_[planIdx] = prom->get_future();
-  scheduled_[planIdx] = true;
-  stats_->chunksScheduled.fetch_add(1, std::memory_order_relaxed);
+  // Coalesce only contiguous records. Never span the gaps left by a topic
+  // filter. Each chunk still owns its own future and byte reservation.
+  constexpr uint64_t maxBatch = 256 * 1024;
+  size_t end = planIdx + 1;
+  while (end < plans_.size() && end - planIdx < 32 && !scheduled_[end] &&
+         plans_[end].chunkStartOffset == plans_[end - 1].messageIndexEndOffset &&
+         plans_[end].messageIndexEndOffset - plans_[planIdx].chunkStartOffset <= maxBatch &&
+         sem_->tryAcquire(plans_[end].uncompressedSize)) {
+    ++end;
+  }
+  auto results = std::make_shared<std::vector<Result>>(end - planIdx);
+  for (size_t i = planIdx; i < end; ++i) {
+    futures_[i] = (*results)[i - planIdx].get_future();
+    scheduled_[i] = true;
+  }
+  stats_->chunksScheduled.fetch_add(end - planIdx, std::memory_order_relaxed);
   if (force) stats_->chunksForced.fetch_add(1, std::memory_order_relaxed);
-  pool_->submit([this, planIdx, need, prom] {
-    runChunkJob(planIdx, need, prom);
+  pool_->submit([this, planIdx, end, results] {
+    const auto start = plans_[planIdx].chunkStartOffset;
+    const auto size = plans_[end - 1].messageIndexEndOffset - start;
+    std::byte* data = nullptr;
+    // The source's thread-local buffer stays valid until the next read on
+    // this worker. A short batch read falls back to individual record reads.
+    if ((end > planIdx + 1 || !plans_[planIdx].raw) && size <= maxBatch && !cancelled_.load(std::memory_order_relaxed)) {
+      try {
+        if (source_->read(&data, start, size) != size) data = nullptr;
+      } catch (...) {
+        data = nullptr;
+      }
+    }
+    for (size_t i = planIdx; i < end; ++i) {
+      runChunkJob(i, (*results)[i - planIdx],
+                  data ? data + (plans_[i].chunkStartOffset - start) : nullptr);
+    }
   });
   return true;
 }
@@ -455,7 +538,8 @@ void ParallelMessageView::addCursor(size_t planIdx) {
   const size_t cursorId = cursors_.size() - 1;
   if (cursors_[cursorId].live()) {
     const auto& e = cursors_[cursorId].head();
-    heap_.push(HeapItem{e.timestamp, RecordOffset{e.offset, e.chunkOffset}, cursorId});
+    heap_.push_back({e.timestamp, RecordOffset{e.offset, e.chunkOffset}, cursorId});
+    std::push_heap(heap_.begin(), heap_.end(), Later{reverse_});
   }
 }
 
@@ -464,10 +548,10 @@ bool ParallelMessageView::produceNext() {
   curView_.reset();
 
   for (;;) {
-    // At a file-order chunk boundary the previous message is no longer
-    // borrowed. Return its budget before scheduling the next required chunk.
-    if (heap_.empty()) pinned_.reset();
-    prefetch();
+    if (pinned_ || nextPlanToCursor_ == 0) {
+      pinned_.reset();
+      prefetch();
+    }
 
     // Admission: ensure every chunk that could contain a message at or before
     // (forward) / at or after (reverse) the current heap frontier has a cursor.
@@ -480,7 +564,7 @@ bool ParallelMessageView::produceNext() {
       } else if (opts_.read.readOrder == ReadMessageOptions::ReadOrder::FileOrder) {
         break;  // Drain this chunk before admitting the next.
       } else {
-        const Timestamp frontier = heap_.top().timestamp;
+        const Timestamp frontier = heap_.front().timestamp;
         required = reverse_ ? (plan.endTime >= frontier) : (plan.startTime <= frontier);
       }
       if (!required) break;
@@ -495,23 +579,14 @@ bool ParallelMessageView::produceNext() {
       return false;
     }
 
-    const HeapItem top = heap_.top();
-    heap_.pop();
-    Cursor& cur = cursors_[top.cursorId];
+    currentCursor_ = heap_.front().cursorId;
+    Cursor& cur = cursors_[currentCursor_];
     const internal::PMsgEntry entry = cur.head();
-
-    // Pin the backing chunk for the message we're about to emit so its bytes
-    // stay valid until we advance to a DIFFERENT chunk. Re-pinning only on a
-    // chunk change avoids an atomic shared_ptr inc/dec for every message within
-    // a chunk (profiling showed per-message refcount churn was a leading cost).
-    if (pinned_.get() != cur.chunk.get()) {
-      pinned_ = cur.chunk;
-    }
-
-    // Read the message out of the decompressed chunk (zero-copy into rc->bytes).
+    const auto& chunk = *cur.chunk;
+    const auto size = chunk.liveBytesAccounted;
     BufferReader br;
-    br.reset(cur.chunk->bytes.data(), cur.chunk->bytes.size(), cur.chunk->bytes.size());
-    RecordReader rr(br, entry.offset, cur.chunk->bytes.size());
+    br.reset(chunk.bytes.data() + chunk.recordsOffset, size, size);
+    RecordReader rr(br, entry.offset, size);
     auto rec = rr.next();
     if (!rr.status().ok() || !rec.has_value() || rec->opcode != OpCode::Message) {
       status_ = Status{StatusCode::InvalidRecord, "expected a message record in chunk"};
@@ -524,17 +599,16 @@ bool ParallelMessageView::produceNext() {
       return false;
     }
 
-    // Advance the cursor; re-push its next head if any. When a cursor is
-    // exhausted, release the chunk it held: pinned_ still owns the chunk backing
-    // the current message, so dropping cursors_'s reference here makes the
-    // ReadyChunk destruct once pinned_ rotates on the next ++ -- which returns
-    // its bytes to the ByteSemaphore so prefetch can keep filling the window.
-    cur.idx++;
-    if (cur.live()) {
-      const auto& e = cur.head();
-      heap_.push(HeapItem{e.timestamp, RecordOffset{e.offset, e.chunkOffset}, top.cursorId});
-    } else {
-      cur.chunk.reset();
+    ++cur.idx;
+    advanceHeap(cur);
+    if (!cur.live()) {
+      pinned_ = std::move(cur.chunk);
+      // A filtered index with one entry is insufficient proof. Require the
+      // Message (9-byte header + 22-byte preamble) to fill the whole chunk.
+      if (cur.idx == 1 && entry.offset == 0 && curMessage_.dataSize + 31 == size &&
+          curMessage_.dataSize >= 4096) {
+        pinned_->singleMessage = std::make_shared<internal::RawByteArray>(std::move(pinned_->bytes));
+      }
     }
 
     // Resolve channel/schema from one-time snapshots by const-ref, so emitting

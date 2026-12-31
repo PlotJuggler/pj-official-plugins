@@ -10,7 +10,7 @@
 //
 // It serves two regimes from one `MessageByteFetcher` callable:
 //   * HOT  — the fetcher is invoked while the iterator is still positioned on
-//            the message (its chunk is still pinned). Copies the message's bytes
+//            the message (its chunk is still pinned). Shares a large sole message or copies its bytes
 //            out of the worker-decompressed chunk. No re-decompression, and the
 //            returned anchor pins only the message — never the whole chunk, so a
 //            retained view can't keep a chunk (and its ~100 siblings) resident.
@@ -22,7 +22,7 @@
 //
 // The fetcher distinguishes the two by a non-owning liveness handle obtained
 // from `Iterator::currentBuffer()`. This is what avoids decompressing every
-// eager message twice (worker + consumer): the hot path copies out the bytes the
+// eager message twice (worker + consumer): the hot path uses the bytes the
 // worker already produced instead of re-decompressing the chunk.
 //
 // std-only public surface: `ByteView` carries only `{const std::byte*, size_t,
@@ -246,6 +246,9 @@ public:
     // object topic present in every chunk, e.g. /tf, would otherwise pin the
     // entire decompressed file). The chunk is still decompressed only once, so
     // consecutive messages never re-decompress; this only adds a small memcpy.
+    if (auto bytes = single_message_.lock()) {
+      return ByteView{hot_data_, size_, std::move(bytes)};
+    }
     if (auto anchor = hot_buffer_.lock()) {
       if (hot_data_ == nullptr || size_ == 0) {
         return {};  // empty/degenerate message: nothing to copy, and don't pin the chunk
@@ -264,6 +267,7 @@ public:
 
 private:
   friend class MessageByteStore;
+  std::weak_ptr<const void> single_message_;
   std::weak_ptr<const void> hot_buffer_;  // type-erased pinned chunk; empty -> cold
   const std::byte* hot_data_ = nullptr;   // valid iff hot_buffer_.lock() succeeds
   std::size_t size_ = 0;
@@ -329,6 +333,7 @@ public:
     f.cold_ = cold_;
     f.size_ = view.message.dataSize;
     f.hot_buffer_ = it.currentBuffer();
+    f.single_message_ = it.singleMessageBuffer();
     f.hot_data_ = view.message.data;
     // Cold locator. RecordOffset in the parallel reader: .chunkOffset = chunk's
     // FILE offset (== ChunkIndex::chunkStartOffset), .offset = the Message

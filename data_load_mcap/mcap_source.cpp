@@ -334,7 +334,7 @@ class McapSource : public PJ::FileSourceBase {
 
     // The parallel reader decompresses chunks on a worker pool ahead of the merge frontier and pins each chunk only
     // while a message from it is being emitted. Every message hands the host a MessageByteFetcher:
-    //   * invoked eagerly during this loop, it copies the payload from the still-pinned decompressed bytes;
+    //   * invoked eagerly during this loop, it shares a large single-message buffer or copies just the payload;
     //   * invoked lazily after import, the pinned chunk is gone, so it falls back to the byte store's bounded cold
     //     re-decompression.
     // LinearMessageView (the indexless branch) exposes no status(), so this callback is that branch's only failure
@@ -484,7 +484,9 @@ class McapSource : public PJ::FileSourceBase {
       // whose summary lacks message indexes pays a message-sized eager copy: its in-chunk messages have no stable file
       // offset to re-read from.
       auto payload_store = std::make_shared<mcap::UnchunkedPayloadStore>(path);
-      auto messages = parallel_reader.reader().readMessages(on_problem, parallel_opts.read);
+      auto scan = parallel_opts.read;
+      scan.skipUnselectedChunks = false;  // Recovery must not trust the damaged index.
+      auto messages = parallel_reader.reader().readMessages(on_problem, scan);
       for (const auto& mv : messages) {
         if (mv.channel == nullptr || mv.message.data == nullptr) {
           continue;

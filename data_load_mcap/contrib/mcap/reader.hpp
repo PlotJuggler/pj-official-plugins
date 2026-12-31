@@ -68,6 +68,12 @@ struct MCAP_PUBLIC IReadable {
    *   method should return 0.
    */
   virtual uint64_t read(std::byte** output, uint64_t offset, uint64_t size) = 0;
+  virtual uint64_t readInto(std::byte* dst, uint64_t offset, uint64_t size) {
+    std::byte* src = nullptr;
+    auto n = read(&src, offset, size);
+    if (n) std::copy_n(src, n, dst);
+    return n;
+  }
 
   /**
    * @brief Returns true if read() is safe to call concurrently from multiple
@@ -289,6 +295,8 @@ public:
    * if readOrder == ReverseLogTimeOrder, messages will be returned in descending log time order.
    */
   ReadOrder readOrder = ReadOrder::FileOrder;
+  // Disable for recovery scans that must ignore suspect index metadata.
+  bool skipUnselectedChunks = true;
 
   ReadMessageOptions(Timestamp start, Timestamp end)
       : startTime(start)
@@ -614,6 +622,9 @@ struct MCAP_PUBLIC TypedRecordReader {
   std::function<void(const Record&, ByteOffset, std::optional<ByteOffset>)> onUnknownRecord;
   std::function<void(ByteOffset)> onChunkEnd;
 
+  // Sorted by physical offset, populated only for indexed file-order reads.
+  std::vector<std::pair<ByteOffset, ByteOffset>> skipRanges;
+
   TypedRecordReader(IReadable& dataSource, ByteOffset startOffset,
                     ByteOffset endOffset = EndOffset);
 
@@ -630,6 +641,7 @@ struct MCAP_PUBLIC TypedRecordReader {
 
 private:
   RecordReader reader_;
+  size_t nextSkip_ = 0;
   TypedChunkReader chunkReader_;
   Status status_;
   bool parsingChunk_;
@@ -669,7 +681,12 @@ private:
   struct ChunkSlot {
     ByteArray decompressedChunk;
     ByteOffset chunkStartOffset;
-    int unreadMessages = 0;
+    std::vector<std::pair<Timestamp, ByteOffset>> entries;
+    size_t next = 0;
+    internal::ReadMessageJob take(size_t slot) {
+      const auto& [time, offset] = entries[next++];
+      return {time, RecordOffset{offset, chunkStartOffset}, slot};
+    }
   };
   size_t findFreeChunkSlot();
   void decompressChunk(const Chunk& chunk, ChunkSlot& slot);

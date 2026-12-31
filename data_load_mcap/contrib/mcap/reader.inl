@@ -1504,6 +1504,10 @@ bool TypedRecordReader::next() {
     return true;
   }
 
+  while (nextSkip_ < skipRanges.size() && skipRanges[nextSkip_].first <= reader_.offset) {
+    const auto [start, end] = skipRanges[nextSkip_++];
+    if (start == reader_.offset) reader_.offset = end;
+  }
   const auto maybeRecord = reader_.next();
   status_ = reader_.status();
   if (!maybeRecord.has_value()) {
@@ -1738,6 +1742,28 @@ LinearMessageView::Iterator::Impl::Impl(LinearMessageView& view)
   if (readMessageOptions.readOrder == ReadMessageOptions::ReadOrder::FileOrder) {
     recordReader_.emplace(*(view_.mcapReader_.dataSource()), dataStart, dataEnd);
 
+    const auto& reader = view_.mcapReader_;
+    if (readMessageOptions.skipUnselectedChunks && reader.parsedSummary_ &&
+        (readMessageOptions.topicFilter || readMessageOptions.startTime || readMessageOptions.endTime != MaxTime)) {
+      for (const auto& ci : reader.chunkIndexes_) {
+        if (ci.chunkStartOffset < dataStart || ci.chunkStartOffset >= dataEnd ||
+            ci.messageIndexOffsets.empty() || !ci.messageIndexLength ||
+            ci.chunkLength > dataEnd - ci.chunkStartOffset) continue;
+        bool selected = false;
+        for (const auto& [id, offset] : ci.messageIndexOffsets) {
+          auto channel = reader.channel(id);
+          if (!channel || !readMessageOptions.topicFilter || readMessageOptions.topicFilter(channel->topic)) {
+            selected = true;
+            break;
+          }
+        }
+        if (!selected || ci.messageStartTime >= readMessageOptions.endTime ||
+            ci.messageEndTime < readMessageOptions.startTime) {
+          recordReader_->skipRanges.emplace_back(ci.chunkStartOffset, ci.chunkStartOffset + ci.chunkLength);
+        }
+      }
+    }
+
     recordReader_->onSchema = [this](const SchemaPtr schema, ByteOffset,
                                      std::optional<ByteOffset>) {
       view_.mcapReader_.schemas_.insert_or_assign(schema->id, schema);
@@ -1942,8 +1968,8 @@ IndexedMessageReader::IndexedMessageReader(
     if (!status_.ok()) {
       return;
     }
-    for (const auto& channelId : selectedChannels_) {
-      if (chunkIndex.messageIndexOffsets.find(channelId) != chunkIndex.messageIndexOffsets.end()) {
+    for (const auto& [channelId, offset] : chunkIndex.messageIndexOffsets) {
+      if (selectedChannels_.count(channelId)) {
         internal::DecompressChunkJob job;
         job.chunkStartOffset = chunkIndex.chunkStartOffset;
         job.messageIndexEndOffset =
@@ -1955,11 +1981,12 @@ IndexedMessageReader::IndexedMessageReader(
       }
     }
   }
+  queue_.finishPlanning();
 }
 
 size_t IndexedMessageReader::findFreeChunkSlot() {
   for (size_t chunkReaderIndex = 0; chunkReaderIndex < chunkSlots_.size(); chunkReaderIndex++) {
-    if (chunkSlots_[chunkReaderIndex].unreadMessages == 0) {
+    if (chunkSlots_[chunkReaderIndex].entries.empty()) {
       return chunkReaderIndex;
     }
   }
@@ -2002,7 +2029,7 @@ bool IndexedMessageReader::next() {
   if (!status_.ok()) return false;
   // The previous message borrows its bytes until the next increment.
   if (finishedSlot_) {
-    ByteArray{}.swap(chunkSlots_[*finishedSlot_].decompressedChunk);
+    chunkSlots_[*finishedSlot_] = ChunkSlot{};
     finishedSlot_.reset();
   }
   while (queue_.len() != 0) {
@@ -2056,13 +2083,7 @@ bool IndexedMessageReader::next() {
             if (selectedChannels_.find(messageIndex.channelId) != selectedChannels_.end()) {
               for (const auto& [timestamp, byteOffset] : messageIndex.records) {
                 if (timestamp >= options_.startTime && timestamp < options_.endTime) {
-                  internal::ReadMessageJob job;
-                  job.chunkReaderIndex = chunkReaderIndex;
-                  job.offset.offset = byteOffset;
-                  job.offset.chunkOffset = decompressChunkJob.chunkStartOffset;
-                  job.timestamp = timestamp;
-                  queue_.push(std::move(job));
-                  chunkSlot.unreadMessages++;
+                  chunkSlot.entries.emplace_back(timestamp, byteOffset);
                 }
               }
             }
@@ -2076,15 +2097,23 @@ bool IndexedMessageReader::next() {
       }
       status_ = recordReader_.status();
       if (!status_.ok()) return false;
-      if (chunkSlot.unreadMessages == 0) {
-        ByteArray{}.swap(chunkSlot.decompressedChunk);
+      auto& entries = chunkSlot.entries;
+      if (entries.empty()) {
+        chunkSlot = ChunkSlot{};
+      } else {
+        const bool reverse = options_.readOrder == ReadMessageOptions::ReadOrder::ReverseLogTimeOrder;
+        const auto before = [reverse](const auto& a, const auto& b) { return reverse ? a > b : a < b; };
+        if (!std::is_sorted(entries.begin(), entries.end(), before))
+          std::sort(entries.begin(), entries.end(), before);
+        queue_.push(chunkSlot.take(chunkReaderIndex));
       }
     } else if (std::holds_alternative<internal::ReadMessageJob>(nextItem)) {
       // Read the message out of the already-decompressed chunk.
       const auto& readMessageJob = std::get<internal::ReadMessageJob>(nextItem);
       auto& chunkSlot = chunkSlots_[readMessageJob.chunkReaderIndex];
-      assert(chunkSlot.unreadMessages > 0);
-      if (--chunkSlot.unreadMessages == 0) {
+      if (chunkSlot.next < chunkSlot.entries.size()) {
+        queue_.push(chunkSlot.take(readMessageJob.chunkReaderIndex));
+      } else {
         finishedSlot_ = readMessageJob.chunkReaderIndex;
       }
       BufferReader reader;
