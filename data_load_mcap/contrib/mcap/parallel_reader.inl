@@ -143,12 +143,9 @@ void ParallelMessageView::init() {
     }
   }
   const auto& chunkIndexes = reader_.chunkIndexes();
-  if (chunkIndexes.empty() ||
-      std::all_of(chunkIndexes.begin(), chunkIndexes.end(), [](const ChunkIndex& ci) {
-        return ci.messageIndexLength == 0;
-      })) {
+  if (!reader_.canReadInLogTimeOrder()) {
     status_ = Status{StatusCode::NoMessageIndexesAvailable,
-                     "parallel reading requires message indexes"};
+                     "parallel reading requires chunk indexes and no standalone messages"};
     onProblem_(status_);
     return;
   }
@@ -171,14 +168,7 @@ void ParallelMessageView::init() {
       onProblem_(status_);
       return;
     }
-    bool hasSelected = false;
-    for (const auto& [channelId, _off] : ci.messageIndexOffsets) {
-      if (selectedChannels_.count(channelId) != 0) {
-        hasSelected = true;
-        break;
-      }
-    }
-    if (!hasSelected) continue;
+    if (selectedChannels_.empty() || !internal::chunkSelected(ci, selectedChannels_)) continue;
     if (opts_.maxChunkUncompressedSize != 0 &&
         ci.uncompressedSize > opts_.maxChunkUncompressedSize) {
       status_ = Status{StatusCode::DecompressionSizeMismatch,
@@ -200,7 +190,8 @@ void ParallelMessageView::init() {
     plan.startTime = ci.messageStartTime;
     plan.endTime = ci.messageEndTime;
     plan.chunkStartOffset = ci.chunkStartOffset;
-    plan.messageIndexEndOffset = ci.chunkStartOffset + ci.chunkLength + ci.messageIndexLength;
+    plan.chunkEndOffset = ci.chunkStartOffset + ci.chunkLength;
+    plan.messageIndexEndOffset = plan.chunkEndOffset + ci.messageIndexLength;
     plan.uncompressedSize = ci.uncompressedSize;
     plans_.push_back(plan);
   }
@@ -270,47 +261,41 @@ void ParallelMessageView::runChunkJob(size_t planIdx, Result& result, const std:
   // Any throw in decompression/parsing/allocation is converted to a Status;
   // the promise is ALWAYS fulfilled so the consumer can never hang on get().
   try {
-    const auto length = plan.messageIndexEndOffset - plan.chunkStartOffset;
+    const auto length = plan.chunkEndOffset - plan.chunkStartOffset;
     BufferReader buffer;
     // Raw chunks have a fixed 49-byte header including the record prefix.
-    // Read small trailing indexes with the payload, large ones separately.
     constexpr uint64_t rawHeader = 9 + 8 + 8 + 8 + 4 + 4 + 8;
     const bool direct = !batch && plan.raw &&
                         plan.uncompressedSize <= McapReader::MaxChunkUncompressedSize &&
                         length >= plan.uncompressedSize + rawHeader;
-    const auto buffered = direct && length - plan.uncompressedSize > 4096
-                            ? plan.uncompressedSize + rawHeader : length;
     if (direct) {
-      rc->bytes.resize(buffered);
-      if (source_->readInto(rc->bytes.data(), plan.chunkStartOffset, buffered) != buffered) {
+      rc->bytes.resize(length);
+      if (source_->readInto(rc->bytes.data(), plan.chunkStartOffset, length) != length) {
         rc->status = StatusCode::ReadFailed;
         result.set_value(std::move(rc));
         return;
       }
       batch = rc->bytes.data();
     }
-    if (batch) buffer.reset(batch, buffered, buffered);
+    if (batch) buffer.reset(batch, length, length);
     RecordReader rr(batch ? static_cast<IReadable&>(buffer) : *source_,
-                    batch ? 0 : plan.chunkStartOffset, batch ? buffered : plan.messageIndexEndOffset);
-    bool gotChunk = false;
+                    batch ? 0 : plan.chunkStartOffset, batch ? length : plan.chunkEndOffset);
     uint64_t payloadSize = 0;
-    // Each MessageIndex contributes one contiguous, per-channel run of entries.
-    // We record the run boundaries so orderEntries() can k-way MERGE the
-    // already-sorted runs (O(N log C)) instead of a full O(N log N) std::sort.
-    std::vector<std::pair<size_t, size_t>> runs;
-    for (auto rec = rr.next(); rec.has_value(); rec = rr.next()) {
-      if (rec->opcode == OpCode::Chunk) {
+    const auto rec = rr.next();
+    rc->status = rr.status();
+    if (rc->status.ok() && (!rec || rec->opcode != OpCode::Chunk || rr.offset != rr.endOffset)) {
+      rc->status = StatusCode::InvalidChunkOffset;
+    }
+    if (rc->status.ok()) {
+      rc->status = [&]() -> Status {
         Chunk chunk;
-        rc->status = McapReader::ParseChunk(*rec, &chunk);
-        if (!rc->status.ok()) break;
-        if (gotChunk || (direct && !chunk.compression.empty())) {
-          rc->status = StatusCode::InvalidRecord;
-          break;
+        if (auto status = McapReader::ParseChunk(*rec, &chunk); !status.ok()) return status;
+        if (direct && !chunk.compression.empty()) {
+          return StatusCode::InvalidRecord;
         }
         payloadSize = chunk.uncompressedSize;
         if (opts_.maxChunkUncompressedSize && payloadSize > opts_.maxChunkUncompressedSize) {
-          rc->status = StatusCode::DecompressionSizeMismatch;
-          break;
+          return StatusCode::DecompressionSizeMismatch;
         }
         // A stale summary can understate the actual allocation. Reserve the
         // difference without waiting on chunks later in the merge.
@@ -318,51 +303,32 @@ void ParallelMessageView::runChunkJob(size_t planIdx, Result& result, const std:
           const auto extra = payloadSize - rc->budgetHeld;
           if (!sem_->tryAcquire(extra)) {
             if (opts_.capPolicy != MemoryCapPolicy::Adapt) {
-              rc->status = StatusCode::DecompressionSizeMismatch;
-              break;
+              return StatusCode::DecompressionSizeMismatch;
             }
             sem_->forceAcquire(extra);
           }
           rc->budgetHeld = payloadSize;
         }
         if (direct) {
-          if (buffered < length)
-            rr.reset(*source_, plan.chunkStartOffset + buffered, plan.messageIndexEndOffset);
           rc->recordsOffset = chunk.records - rc->bytes.data();
-          rc->status = internal::VerifyChunkCrc(chunk.uncompressedCrc, chunk.records, chunk.uncompressedSize);
-        } else {
-          rc->status = decompressInto(chunk, rc->bytes);
+          return internal::VerifyChunkCrc(chunk.uncompressedCrc, chunk.records, payloadSize);
         }
-        if (!rc->status.ok()) break;
-        gotChunk = true;
-      } else if (rec->opcode == OpCode::MessageIndex) {
-        MessageIndex mi;
-        rc->status = McapReader::ParseMessageIndex(*rec, &mi);
-        if (!rc->status.ok()) break;
-        if (selectedChannels_.count(mi.channelId) == 0) continue;
-        const size_t runStart = rc->entries.size();
-        for (const auto& [ts, off] : mi.records) {
-          if (ts >= opts_.read.startTime && ts < opts_.read.endTime) {
-            rc->entries.push_back({ts, off, plan.chunkStartOffset});
-          }
-        }
-        if (rc->entries.size() > runStart) {
-          runs.emplace_back(runStart, rc->entries.size());
-        }
-      }
+        auto status = decompressInto(chunk, rc->bytes);
+        rc->skipChunk = status.code == StatusCode::DecompressionFailed ||
+                        status.code == StatusCode::DecompressionSizeMismatch;
+        return status;
+      }();
     }
-    // The for-loop exits when rr.next() returns nullopt, which can mean either
-    // a clean end-of-range OR a record-read failure (truncated/corrupt input).
-    // Surface that failure here so a successfully-decompressed chunk does not
-    // mask a subsequent read error.
-    if (rc->status.ok() && !rr.status().ok()) {
-      rc->status = rr.status();
-    }
-    if (rc->status.ok() && !gotChunk) {
-      rc->status = Status{StatusCode::InvalidChunkOffset, "no chunk record at planned offset"};
+    if (rc->status.ok() && payloadSize) {
+      rc->status = internal::ScanChunkMessages(
+        rc->bytes.data() + rc->recordsOffset, payloadSize, plan.chunkStartOffset,
+        selectedChannels_, opts_.read.startTime, opts_.read.endTime, [&](Timestamp ts, ByteOffset off) {
+          rc->entries.push_back({ts, off, plan.chunkStartOffset});
+        });
+      rc->skipChunk = !rc->status.ok();
     }
     if (rc->status.ok()) {
-      orderEntries(rc->entries, runs);
+      orderEntries(rc->entries);
       rc->liveBytesAccounted = payloadSize;
       stats_->addLive(rc->liveBytesAccounted);
       stats_->chunksDecompressed.fetch_add(1, std::memory_order_relaxed);
@@ -381,52 +347,15 @@ void ParallelMessageView::runChunkJob(size_t planIdx, Result& result, const std:
   result.set_value(std::move(rc));
 }
 
-void ParallelMessageView::orderEntries(std::vector<internal::PMsgEntry>& entries,
-                                       const std::vector<std::pair<size_t, size_t>>& runs) const {
-  if (opts_.read.readOrder == ReadMessageOptions::ReadOrder::FileOrder) {
-    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
-      return a.offset < b.offset;
-    });
-    return;
-  }
-  const bool reverse = reverse_;
-  auto less = [reverse](const internal::PMsgEntry& a, const internal::PMsgEntry& b) {
-    return internal::entryLess(a, b, reverse);
+void ParallelMessageView::orderEntries(std::vector<internal::PMsgEntry>& entries) const {
+  // Scanning already produces physical file order.
+  if (opts_.read.readOrder == ReadMessageOptions::ReadOrder::FileOrder) return;
+  auto less = [this](const auto& a, const auto& b) {
+    return internal::entryLess(a, b, reverse_);
   };
-  if (reverse || runs.size() <= 1) {
-    if (!std::is_sorted(entries.begin(), entries.end(), less)) {
-      std::sort(entries.begin(), entries.end(), less);
-    }
-    return;
+  if (!std::is_sorted(entries.begin(), entries.end(), less)) {
+    std::sort(entries.begin(), entries.end(), less);
   }
-  for (const auto& r : runs) {
-    if (!std::is_sorted(entries.begin() + static_cast<std::ptrdiff_t>(r.first),
-                        entries.begin() + static_cast<std::ptrdiff_t>(r.second), less)) {
-      std::sort(entries.begin(), entries.end(), less);
-      return;
-    }
-  }
-  // All runs sorted -> k-way merge them (O(N log C)).
-  std::vector<internal::PMsgEntry> merged;
-  merged.reserve(entries.size());
-  struct Node {
-    size_t idx;
-    size_t end;
-  };
-  auto worse = [&](const Node& a, const Node& b) {
-    return less(entries[b.idx], entries[a.idx]);
-  };
-  std::priority_queue<Node, std::vector<Node>, decltype(worse)> pq(worse);
-  for (const auto& r : runs) {
-    if (r.first < r.second) pq.push(Node{r.first, r.second});
-  }
-  while (!pq.empty()) {
-    const Node n = pq.top();
-    pq.pop();
-    merged.push_back(entries[n.idx]);
-    if (n.idx + 1 < n.end) pq.push(Node{n.idx + 1, n.end});
-  }
-  entries.swap(merged);
 }
 
 Status ParallelMessageView::decompressInto(const Chunk& chunk, internal::RawByteArray& out) {
@@ -495,6 +424,7 @@ bool ParallelMessageView::scheduleChunk(size_t planIdx, bool force) {
   constexpr uint64_t maxBatch = 256 * 1024;
   auto start = plans_[planIdx].chunkStartOffset;
   auto limit = plans_[planIdx].messageIndexEndOffset;
+  auto readEnd = plans_[planIdx].chunkEndOffset;
   size_t end = planIdx + 1;
   while (end < plans_.size() && end - planIdx < 32 && !scheduled_[end]) {
     const auto& next = plans_[end];
@@ -504,8 +434,10 @@ bool ParallelMessageView::scheduleChunk(size_t planIdx, bool force) {
     if (hi - lo > maxBatch || !sem_->tryAcquire(next.uncompressedSize)) break;
     start = lo;
     limit = hi;
+    readEnd = std::max(readEnd, next.chunkEndOffset);
     ++end;
   }
+  // Interior index bytes may bridge adjacent chunks. Never fetch the last index.
   auto results = std::make_shared<std::vector<Result>>(end - planIdx);
   for (size_t i = planIdx; i < end; ++i) {
     futures_[i] = (*results)[i - planIdx].get_future();
@@ -513,7 +445,7 @@ bool ParallelMessageView::scheduleChunk(size_t planIdx, bool force) {
   }
   stats_->chunksScheduled.fetch_add(end - planIdx, std::memory_order_relaxed);
   if (force) stats_->chunksForced.fetch_add(1, std::memory_order_relaxed);
-  pool_->submit([this, planIdx, end, results, start, size = limit - start] {
+  pool_->submit([this, planIdx, end, results, start, size = readEnd - start] {
     std::byte* data = nullptr;
     // The source's thread-local buffer stays valid until the next read on
     // this worker. A short batch read falls back to individual record reads.
@@ -549,7 +481,8 @@ void ParallelMessageView::prefetch() {
 
 void ParallelMessageView::addCursor(size_t planIdx) {
   internal::ReadyChunkPtr rc = futures_[planIdx].get();
-  if (rc->status.code == StatusCode::InvalidCrc) {
+  // Codec, CRC and nested record failures leave the next planned chunk readable.
+  if (rc->status.code == StatusCode::InvalidCrc || rc->skipChunk) {
     if (skippedChunk_.ok()) {
       skippedChunk_ = rc->status;
       skippedChunk_.message += internal::StrCat(" at offset ", plans_[planIdx].chunkStartOffset);

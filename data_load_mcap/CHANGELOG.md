@@ -6,10 +6,12 @@ below; for earlier releases see the git history of `data_load_mcap/`.
 ## Upcoming
 
 ### Changed
+- Chunked recordings with chunk indexes can load in log-time order even when the recorder omitted message indexes.
 - Opening recordings with many chunks needs fewer reads for the summary and adjacent chunks. Large messages stored alone in a chunk can now be imported without copying the payload.
 
 ### Fixed
-- The loader reports damaged chunk indexes and skips chunks that fail their CRC check. It keeps readable messages from later chunks when their channel definitions are available.
+- File-order reads report the correct chunk and message offsets. Full scans detect missing or damaged trailing magic.
+- The loader reports damaged chunk indexes and skips chunks that fail decompression or their CRC check. It keeps readable messages from later chunks when their channel definitions are available.
 
 ## [1.3.7] - 2026-11-28
 

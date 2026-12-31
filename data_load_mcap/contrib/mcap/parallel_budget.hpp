@@ -46,10 +46,10 @@ struct ResidencyProfile {
 
 namespace internal {
 
-// A chunk counts if no filter is given, or it carries at least one selected channel.
+// Without message indexes, channel membership is unknown until decompression.
 inline bool chunkSelected(const ChunkIndex& c,
                           const std::unordered_set<ChannelId>& selectedChannels) {
-  if (selectedChannels.empty()) {
+  if (selectedChannels.empty() || c.messageIndexOffsets.empty()) {
     return true;
   }
   for (const auto& [channelId, _offset] : c.messageIndexOffsets) {
@@ -82,7 +82,8 @@ inline ResidencyProfile computeResidencyProfile(
   events.reserve(chunkIndexes.size() * 2);
 
   for (const auto& c : chunkIndexes) {
-    if (!internal::chunkSelected(c, selectedChannels)) {
+    if (c.messageStartTime > c.messageEndTime || c.messageStartTime == MaxTime ||
+        !internal::chunkSelected(c, selectedChannels)) {
       continue;
     }
     p.consideredChunks++;

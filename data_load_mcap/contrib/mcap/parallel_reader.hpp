@@ -18,7 +18,7 @@
 //         budget is full we simply don't prefetch yet -> back-pressure).
 //   * Workers only decompress: read compressed bytes from a concurrent
 //     IReadable (ConcurrentFileReader), DecompressAll into an owned buffer, parse
-//     the trailing MessageIndex records into a sorted, filtered entry list, fulfill
+//     the decompressed records into a sorted, filtered entry list, fulfill
 //     a promise. Budget is released when the ReadyChunk is destroyed.
 //   * A k-way merge over per-chunk cursors emits the global (timestamp,
 //     RecordOffset) order, reusing mcap::RecordOffset's operators so tie-breaks
@@ -168,6 +168,7 @@ struct ReadyChunk {
   std::shared_ptr<RawByteArray> singleMessage;
   std::vector<PMsgEntry> entries;
   Status status;
+  bool skipChunk = false;  // A local failure after locating a complete chunk record.
   std::shared_ptr<ByteSemaphore> sem;
   std::shared_ptr<ParallelStats> stats;
   uint64_t budgetHeld = 0;
@@ -180,7 +181,8 @@ struct ChunkPlan {
   Timestamp startTime = 0;
   Timestamp endTime = 0;
   ByteOffset chunkStartOffset = 0;
-  ByteOffset messageIndexEndOffset = 0;
+  ByteOffset chunkEndOffset = 0;
+  ByteOffset messageIndexEndOffset = 0;  // Physical adjacency for batching only.
   uint64_t uncompressedSize = 0;
   bool raw = false;
 };
@@ -286,8 +288,7 @@ private:
   using Result = std::promise<internal::ReadyChunkPtr>;
   void init();
   void runChunkJob(size_t planIdx, Result& result, const std::byte* batch);
-  void orderEntries(std::vector<internal::PMsgEntry>& entries,
-                    const std::vector<std::pair<size_t, size_t>>& runs) const;
+  void orderEntries(std::vector<internal::PMsgEntry>& entries) const;
   bool scheduleChunk(size_t planIdx, bool force);
   void prefetch();
   void addCursor(size_t planIdx);

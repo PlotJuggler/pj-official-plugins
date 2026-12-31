@@ -17,15 +17,13 @@ struct ReadMessageJob {
 };
 
 /**
- * @brief A job to decompress the chunk starting at `chunkStartOffset`. The message indices
- * starting directly after the chunk record and ending at `messageIndexEndOffset` will be used to
- * find specific messages within the chunk.
+ * @brief Decompress and scan one chunk, excluding any following message indexes.
  */
 struct DecompressChunkJob {
   Timestamp messageStartTime;
   Timestamp messageEndTime;
   ByteOffset chunkStartOffset;
-  ByteOffset messageIndexEndOffset;
+  ByteOffset chunkEndOffset;
 };
 
 /**

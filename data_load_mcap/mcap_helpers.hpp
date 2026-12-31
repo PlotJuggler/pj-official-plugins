@@ -19,27 +19,6 @@
 
 namespace PJ::McapHelpers {
 
-/// True when the recording cannot be replayed in log-time order.
-///
-/// LogTimeOrder needs Message Index records, which are separate from Chunk Index records: a chunked recording can
-/// carry chunk indexes and no message indexes, and chunkIndexes().empty() detects neither case:
-///   * the file was written with McapWriterOptions::noMessageIndex = true (valid, produced by real recorders);
-///   * the summary was unusable (damaged footer, writer killed mid-write), so readSummary() fell back to a sequential
-///     scan, which synthesizes chunk indexes with messageIndexLength == 0 (a scan cannot recover message indexes).
-/// LogTimeOrder then fails with NoMessageIndexesAvailable and delivers zero messages, so callers must fall back to
-/// FileOrder. Mirrors the reader's own guard.
-///
-/// all_of, NOT any_of: a chunk can legitimately have messageIndexLength == 0 while its neighbours do not. McapWriter
-/// emits the Schema and Channel records of a new channel into the CURRENT chunk before checking for overflow, so the
-/// chunk it then flushes can hold nothing but those records; it has no messages, so the parallel planner skipping it
-/// loses nothing, while any_of would drop such files to serial FileOrder. The genuinely lossy shape (message-bearing
-/// chunks without indexes next to indexed ones) needs noMessageIndex to vary per chunk, which McapWriter cannot do.
-inline bool lacksMessageIndexes(const std::vector<mcap::ChunkIndex>& chunk_indexes) {
-  return chunk_indexes.empty() || std::all_of(
-                                      chunk_indexes.begin(), chunk_indexes.end(),
-                                      [](const mcap::ChunkIndex& ci) { return ci.messageIndexLength == 0; });
-}
-
 /// The MCAP spec's "no schema" sentinel. Schema ids are 1-based, so 0 is not a broken reference: the payload is
 /// self-describing and the parser is chosen from the channel's message encoding alone (schemaless JSON is the common
 /// case). Shared by the dialog's channel filter and the source's binding loop so they agree on what is importable.
@@ -88,10 +67,7 @@ inline ImportOutcome classifyImportOutcome(
 
 /// True when a failed indexed read is worth retrying as a serial file-order scan.
 ///
-/// A summary can advertise Message Index records that turn out to be unreadable (truncated, or corrupt after an
-/// interrupted write): the indexed reader then dies having produced nothing, while a file-order scan, which never
-/// consults message indexes, could still recover every message. lacksMessageIndexes() cannot predict this: it only
-/// sees what the summary CLAIMS.
+/// A serial scan can recover messages when a damaged chunk index prevents planning.
 ///
 /// Safe only when the first attempt delivered nothing at all: an accepted message would be re-ingested as a duplicate,
 /// and a merely rejected one means the host is refusing the data, which another read order will not fix. A cancelled

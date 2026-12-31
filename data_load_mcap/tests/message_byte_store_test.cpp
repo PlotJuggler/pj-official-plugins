@@ -95,11 +95,13 @@ class MessageByteStoreTest : public ::testing::Test {
   // chunkSize forces several chunks; the writer stores a chunk under 1 KiB uncompressed unless `force` is set.
   void writeFixture(
       mcap::Compression compression = mcap::Compression::Zstd, bool force = false, uint64_t chunk_size = 256,
-      bool grouped = false) {
+      bool grouped = false, bool no_index = false, bool no_crc = false) {
     mcap::McapWriter writer;
     mcap::McapWriterOptions options("");
     options.compression = compression;
     options.forceCompression = force;
+    options.noMessageIndex = no_index;
+    options.noChunkCRC = no_crc;
     options.chunkSize = chunk_size;
     ASSERT_TRUE(writer.open(path_, options).ok());
 
@@ -197,14 +199,15 @@ class MessageByteStoreTest : public ::testing::Test {
 };
 
 using Order = mcap::ReadMessageOptions::ReadOrder;
-using MessageKey = std::tuple<mcap::ChannelId, mcap::Timestamp, uint32_t, mcap::ByteArray>;
+using MessageKey = std::tuple<mcap::ChannelId, mcap::Timestamp, uint32_t, mcap::ByteArray, mcap::RecordOffset>;
 
 template <typename View>
 std::vector<MessageKey> messageKeys(View&& view) {
   std::vector<MessageKey> keys;
   for (const auto& item : view) {
     const auto& m = item.message;
-    keys.emplace_back(m.channelId, m.logTime, m.sequence, mcap::ByteArray(m.data, m.data + m.dataSize));
+    keys.emplace_back(
+        m.channelId, m.logTime, m.sequence, mcap::ByteArray(m.data, m.data + m.dataSize), item.messageOffset);
   }
   return keys;
 }
@@ -213,6 +216,7 @@ struct CountingSource : mcap::IReadable {
   mcap::ConcurrentFileReader file;
   std::atomic<uint64_t> reads{0};
   std::atomic<uint64_t> direct{0};
+  uint64_t direct_min_size = 0;
   bool short_read = false;
   uint64_t size() const override {
     return file.size();
@@ -225,8 +229,13 @@ struct CountingSource : mcap::IReadable {
     return file.read(data, offset, length);
   }
   uint64_t readInto(std::byte* data, uint64_t offset, uint64_t length) override {
-    ++direct;
-    return file.readInto(data, offset, length - (short_read ? 1 : 0));
+    if (length >= direct_min_size) {
+      ++direct;
+      if (short_read) {
+        --length;
+      }
+    }
+    return file.readInto(data, offset, length);
   }
 };
 
@@ -331,6 +340,8 @@ TEST_F(MessageByteStoreTest, RawSingleMessageTransfersStorageAndRejectsShortRead
     ASSERT_TRUE(writer.status().ok());
   }
   CountingSource source;
+  // The writer also emits a definition-only chunk. Count and truncate only the payload read.
+  source.direct_min_size = size;
   ASSERT_TRUE(source.file.open(path_).ok());
   mcap::ParallelReader reader;
   ASSERT_TRUE(reader.open(source).ok());
@@ -358,27 +369,42 @@ TEST_F(MessageByteStoreTest, RawSingleMessageTransfersStorageAndRejectsShortRead
 }
 
 TEST_F(MessageByteStoreTest, ParallelOrdersMatchSerialWithOverlappingChunks) {
-  for (auto codec : {mcap::Compression::None, mcap::Compression::Lz4, mcap::Compression::Zstd}) {
-    writeFixture(codec, codec != mcap::Compression::None, 256, true);
-    mcap::ParallelReader reader;
-    ASSERT_TRUE(reader.open(path_).ok());
-    ASSERT_GT(reader.chunkIndexes().size(), 1u);
-    auto fail = [](const mcap::Status& s) { ADD_FAILURE() << s.message; };
-    for (auto order : {Order::FileOrder, Order::LogTimeOrder, Order::ReverseLogTimeOrder}) {
-      mcap::ParallelReadOptions opts;
-      opts.read.readOrder = order;
-      opts.threadCount = 2;
-      for (bool filtered : {false, true}) {
-        if (filtered) {
-          opts.read.topicFilter = [](auto topic) { return topic == "/topic/a"; };
-          opts.read.startTime = 1'003'000'000;
-          opts.read.endTime = 1'008'000'000;
+  for (bool no_index : {false, true}) {
+    for (auto codec : {mcap::Compression::None, mcap::Compression::Lz4, mcap::Compression::Zstd}) {
+      writeFixture(codec, codec != mcap::Compression::None, 256, true, no_index);
+      mcap::ParallelReader reader;
+      ASSERT_TRUE(reader.open(path_).ok());
+      ASSERT_GT(reader.chunkIndexes().size(), 1u);
+      auto fail = [](const mcap::Status& s) { ADD_FAILURE() << s.message; };
+      for (auto order : {Order::FileOrder, Order::LogTimeOrder, Order::ReverseLogTimeOrder}) {
+        mcap::ParallelReadOptions opts;
+        opts.read.readOrder = order;
+        opts.threadCount = 2;
+        for (bool filtered : {false, true}) {
+          if (filtered) {
+            opts.read.topicFilter = [](auto topic) { return topic == "/topic/a"; };
+            opts.read.startTime = 1'003'000'000;
+            opts.read.endTime = 1'008'000'000;
+          }
+          const auto expected = messageKeys(reader.reader().readMessages(fail, opts.read));
+          ASSERT_EQ(expected.size(), filtered ? 5u : 26u);
+          EXPECT_EQ(messageKeys(reader.readMessages(fail, opts)), expected);
         }
-        const auto expected = messageKeys(reader.reader().readMessages(fail, opts.read));
-        ASSERT_EQ(expected.size(), filtered ? 5u : 26u);
-        EXPECT_EQ(messageKeys(reader.readMessages(fail, opts)), expected);
       }
     }
+  }
+}
+
+TEST_F(MessageByteStoreTest, DeferredFetchWithoutMessageIndexes) {
+  writeFixture(mcap::Compression::Zstd, true, 256, true, true);
+  mcap::MessageByteStore store;
+  auto items = collect(store, false);
+  ASSERT_EQ(items.size(), 26u);
+  for (const auto& item : items) {
+    const auto bytes = item.fetcher();
+    ASSERT_NE(bytes.data, nullptr);
+    ASSERT_EQ(bytes.size, item.expected.size());
+    EXPECT_EQ(std::memcmp(bytes.data, item.expected.data(), bytes.size), 0);
   }
 }
 
@@ -416,6 +442,35 @@ TEST_F(MessageByteStoreTest, FileOrderReleasesCompletedChunkBeforeSchedulingAnot
   EXPECT_LE(messages.stats().peakDecompressedBytes.load(), static_cast<int64_t>(opts.maxBytesInFlight));
 }
 
+TEST_F(MessageByteStoreTest, MissingMessageIndexesAndDamagedMiddleChunkStillDeliverLaterMessages) {
+  for (auto codec : {mcap::Compression::None, mcap::Compression::Zstd}) {
+    writeFixture(codec, true, 256, true, true, true);
+    mcap::ParallelReader reader;
+    ASSERT_TRUE(reader.open(path_).ok());
+    const auto& chunks = reader.chunkIndexes();
+    ASSERT_GT(chunks.size(), 3u);
+    const auto& middle = chunks[chunks.size() / 2];
+    const auto start = middle.chunkStartOffset + middle.chunkLength - middle.compressedSize;
+    {
+      std::fstream file(path_, std::ios::binary | std::ios::in | std::ios::out);
+      file.seekp(static_cast<std::streamoff>(start));
+      file.put(static_cast<char>(mcap::OpCode::Header));
+      ASSERT_TRUE(file.good());
+    }
+    mcap::ParallelReadOptions opts;
+    opts.read.readOrder = Order::LogTimeOrder;
+    int errors = 0;
+    auto report = [&](const mcap::Status&) { ++errors; };
+    const auto keys = messageKeys(reader.readMessages(report, opts));
+    EXPECT_EQ(errors, 1);
+    EXPECT_EQ(keys, messageKeys(reader.reader().readMessages(report, opts.read)));
+    EXPECT_EQ(errors, 2);
+    EXPECT_TRUE(std::any_of(keys.begin(), keys.end(), [&](const auto& key) {
+      return std::get<4>(key).chunkOffset == chunks.back().chunkStartOffset;
+    }));
+  }
+}
+
 TEST_F(MessageByteStoreTest, BadMiddleChunkDoesNotHideLaterMessages) {
   writeManyChunkFixture(path_, 5, 3000);
   uint64_t offset;
@@ -427,10 +482,10 @@ TEST_F(MessageByteStoreTest, BadMiddleChunkDoesNotHideLaterMessages) {
   }
   {
     std::fstream file(path_, std::ios::binary | std::ios::in | std::ios::out);
-    file.seekg(offset);
+    file.seekg(static_cast<std::streamoff>(offset));
     const int byte = file.get();
     ASSERT_NE(byte, EOF);
-    file.seekp(offset);
+    file.seekp(static_cast<std::streamoff>(offset));
     file.put(static_cast<char>(byte ^ 1));
     ASSERT_TRUE(file.good());
   }
@@ -470,10 +525,10 @@ TEST_F(MessageByteStoreTest, RejectsDamagedChunkOnIndexedScanAndColdReads) {
       const auto offset = items.front().chunk_start +
                           (codec == mcap::Compression::None ? 9 + 40 + items.front().within_chunk + 9 + 22 : 9 + 24);
       std::fstream file(path_, std::ios::binary | std::ios::in | std::ios::out);
-      file.seekg(offset);
+      file.seekg(static_cast<std::streamoff>(offset));
       const int byte = file.get();
       ASSERT_NE(byte, EOF);
-      file.seekp(offset);
+      file.seekp(static_cast<std::streamoff>(offset));
       file.put(static_cast<char>(byte ^ 1));
       ASSERT_TRUE(file.good());
     }

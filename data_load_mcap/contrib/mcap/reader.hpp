@@ -473,6 +473,12 @@ public:
    */
   const std::vector<ChunkIndex>& chunkIndexes() const;
 
+  // A scan can encounter both chunks and standalone messages. Planning from
+  // chunk indexes alone would silently drop the latter.
+  bool canReadInLogTimeOrder() const {
+    return !chunkIndexes_.empty() && !hasUnchunkedMessages_;
+  }
+
   /**
    * @brief Returns all of the parsed MetadataIndex records. Call `readSummary()`
    * first to fully populate this data structure.
@@ -493,6 +499,11 @@ public:
 
   static Status ReadRecord(IReadable& reader, uint64_t offset, Record* record);
   static Status ReadFooter(IReadable& reader, uint64_t offset, Footer* footer);
+  /**
+   * @brief Checks that the trailing magic bytes are at `offset`, which should be the end of the
+   * Footer record, and that nothing follows them before `endOffset`.
+   */
+  static Status CheckTrailingMagic(IReadable& reader, uint64_t offset, uint64_t endOffset);
 
   static Status ParseHeader(const Record& record, Header* header);
   static Status ParseFooter(const Record& record, Footer* footer);
@@ -537,6 +548,7 @@ private:
   ByteOffset dataStart_ = 0;
   ByteOffset dataEnd_ = EndOffset;
   bool parsedSummary_ = false;
+  bool hasUnchunkedMessages_ = false;
 
   void reset_();
   Status readSummarySection_(IReadable& reader);
@@ -601,9 +613,34 @@ private:
 
 /**
  * @brief A mid-level interface for parsing and validating MCAP records from a
- * data source.
+ * data source. See `endOfInput` for what it expects at the end of its range.
  */
 struct MCAP_PUBLIC TypedRecordReader {
+  /**
+   * @brief What the reader expects at the end of its range.
+   */
+  enum class EndOfInput {
+    /**
+     * `FooterAndMagic` when the range runs to the end of the input, as it does
+     * with the default `endOffset`, and `AnyRecordBoundary` otherwise.
+     */
+    Default,
+    /**
+     * A whole file: the range must end with a Footer record followed by the
+     * trailing magic bytes, and nothing after them. Otherwise `status()`
+     * reports `MagicMismatch` for missing or wrong magic bytes, or
+     * `InvalidFile` for bytes after them or a range that ends at a record
+     * boundary without a Footer.
+     */
+    FooterAndMagic,
+    /**
+     * A fragment of a file: the range may end at any record boundary, and
+     * the trailing magic bytes are not expected.
+     */
+    AnyRecordBoundary,
+  };
+  EndOfInput endOfInput = EndOfInput::Default;
+
   std::function<void(const Header&, ByteOffset)> onHeader;
   std::function<void(const Footer&, ByteOffset)> onFooter;
   std::function<void(const SchemaPtr, ByteOffset, std::optional<ByteOffset>)> onSchema;
@@ -640,20 +677,18 @@ struct MCAP_PUBLIC TypedRecordReader {
   const Status& status() const;
 
 private:
+  IReadable* dataSource_;
   RecordReader reader_;
   size_t nextSkip_ = 0;
   TypedChunkReader chunkReader_;
   Status status_;
   bool parsingChunk_;
+  bool readsToEndOfInput_;
+  bool expectsFooterAndMagic() const;
 };
 
 /**
- * @brief Uses message indices to read messages out of an MCAP in log time order.
- * The underlying MCAP must be chunked, with a summary section and message indexes.
- * The required McapWriterOptions are:
- *  - noChunking: false
- *  - noMessageIndex: false
- *  - noSummary: false
+ * @brief Merge messages scanned from indexed chunks in log time order.
  */
 struct MCAP_PUBLIC IndexedMessageReader {
 public:
@@ -676,6 +711,8 @@ public:
    * @return Status
    */
   Status status() const;
+  // Recoverable chunk failures are reported through onProblem_ as they occur.
+  const Status& terminalStatus() const { return status_; }
 
 private:
   struct ChunkSlot {
@@ -708,6 +745,12 @@ private:
 
 /**
  * @brief An iterable view of Messages in an MCAP file.
+ *
+ * Every `McapReader::readMessages()` overload returns one of these. A file
+ * order read made before the summary has been read runs to the end of the
+ * input, through the Footer record and the trailing magic bytes, and reports
+ * a problem to the `ProblemCallback` if the input ends before them or they
+ * are wrong, so a truncated file is reported after its last message.
  */
 struct MCAP_PUBLIC LinearMessageView {
   struct MCAP_PUBLIC Iterator {
