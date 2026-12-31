@@ -2,8 +2,10 @@
 
 #include "crc32.hpp"
 #include "types.hpp"
+#include <cstddef>
 #include <cstring>
 #include <string_view>
+#include <type_traits>
 
 // Do not compile on systems with non-8-bit bytes
 static_assert(std::numeric_limits<unsigned char>::digits == 8);
@@ -23,6 +25,25 @@ constexpr uint64_t FooterLength = /* opcode */ 1 +
                                   /* summary offset start */ 8 +
                                   /* summary crc */ 4 +
                                   /* magic bytes */ sizeof(Magic);
+
+// The C++ standard guarantees that std::pair declares `first` before `second`,
+// but not that it is standard-layout, nor that it has the same size and padding
+// as a flat struct of the same two types. Returns whether Pair's members are
+// laid out as two consecutive fields with no padding before, between, or after
+// them. Byte order is not checked.
+template <typename Pair>
+constexpr bool isPackedPair() {
+  using First = typename Pair::first_type;
+  using Second = typename Pair::second_type;
+
+  // offsetof requires a standard-layout type
+  if constexpr (std::is_standard_layout_v<Pair>) {
+    return offsetof(Pair, first) == 0 && offsetof(Pair, second) == sizeof(First) &&
+           sizeof(Pair) == sizeof(First) + sizeof(Second);
+  }
+
+  return false;
+}
 
 inline std::string ToHex(uint8_t byte) {
   std::string result{2, '\0'};
@@ -56,6 +77,14 @@ inline uint32_t KeyValueMapSize(const KeyValueMap& map) {
     size += 4 + key.size() + 4 + value.size();
   }
   return (uint32_t)(size);
+}
+
+inline uint64_t ByteSpanArraySize(const ByteSpan* payload, std::size_t payloadCount) {
+  uint64_t size = 0;
+  for (std::size_t i = 0; i < payloadCount; ++i) {
+    size += payload[i].size;
+  }
+  return size;
 }
 
 inline const std::string CompressionString(Compression compression) {
@@ -204,14 +233,15 @@ inline Status VerifyChunkCrc(uint32_t expectedCrc, const std::byte* data, uint64
 
 // Adapted from foxglove/mcap #1938. Scan only the fixed fields needed for
 // ordering. The caller retains the verified chunk and parses payloads on demand.
-template <typename Channels, typename Emit>
+template <typename Channels, typename Options, typename Emit>
 Status ScanChunkMessages(const std::byte* data, uint64_t size, ByteOffset chunkStart,
-                         const Channels& selected, Timestamp start, Timestamp end, Emit emit) {
+                         const Channels& selected, const Options& options, Emit emit) {
   constexpr uint64_t header = 1 + 8;
   constexpr uint64_t messageFields = 2 + 4 + 8 + 8;
   for (uint64_t offset = 0; offset < size;) {
     if (size - offset < header) {
-      return {StatusCode::InvalidRecord, StrCat("truncated record header in chunk at ", chunkStart)};
+      return {StatusCode::InvalidRecord,
+              StrCat("truncated record header in chunk at ", chunkStart)};
     }
     const auto length = ParseUint64(data + offset + 1);
     const auto body = offset + header;
@@ -224,11 +254,11 @@ Status ScanChunkMessages(const std::byte* data, uint64_t size, ByteOffset chunkS
         return {StatusCode::InvalidRecord, StrCat("short message in chunk at ", chunkStart)};
       }
       const auto timestamp = ParseUint64(data + body + 2 + 4);
-      if (timestamp >= start && timestamp < end && selected.count(ParseUint16(data + body))) {
+      if (options.includesLogTime(timestamp) && selected.count(ParseUint16(data + body))) {
         emit(timestamp, offset);
       }
-    } else if (opcode != OpCode::Schema && opcode != OpCode::Channel &&
-               opcode >= OpCode::Header && opcode <= OpCode::DataEnd) {
+    } else if (opcode != OpCode::Schema && opcode != OpCode::Channel && opcode >= OpCode::Header &&
+               opcode <= OpCode::DataEnd) {
       return {StatusCode::InvalidOpCode, StrCat("unexpected record in chunk at ", chunkStart)};
     }
     offset = body + length;

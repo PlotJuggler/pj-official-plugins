@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #ifndef MCAP_COMPRESSION_NO_LZ4
+#  include <lz4.h>
 #  include <lz4frame.h>
 #endif
 #ifndef MCAP_COMPRESSION_NO_ZSTD
@@ -58,7 +59,7 @@ FileReader::FileReader(std::FILE* file)
 #if defined _WIN32 || defined __CYGWIN__
   offset_type s = _ftelli64(file_);
 #else
-  // PJ4 local patch: 64-bit offsets (see FileReader::offset_type).
+  // 64-bit offsets (see FileReader::offset_type).
   offset_type s = ftello(file_);
 #endif
   if (s < 0) {
@@ -91,7 +92,7 @@ uint64_t FileReader::read(std::byte** output, uint64_t offset, uint64_t size) {
 #if defined _WIN32 || defined __CYGWIN__
     int status = _fseeki64(file_, (offset_type)offset, SEEK_SET);
 #else
-    // PJ4 local patch: 64-bit offsets (see FileReader::offset_type).
+    // 64-bit offsets (see FileReader::offset_type).
     int status = fseeko(file_, (offset_type)offset, SEEK_SET);
 #endif
     if (status < 0) {
@@ -212,10 +213,10 @@ Status LZ4Reader::decompressAll(const std::byte* data, uint64_t compressedSize,
   return result;
 }
 
-// PJ4 local patch (not upstream; re-apply on any mcap re-vendor): decompresses into a caller-sized buffer, so a
+// decompresses into a caller-sized buffer, so a
 // caller can hand it uninitialized memory instead of a zero-filled ByteArray.
 Status LZ4Reader::decompressAll(const std::byte* data, uint64_t compressedSize,
-                                uint64_t uncompressedSize, std::byte* output) {
+                                uint64_t uncompressedSize, std::byte* output, bool verifyChunkCrc) {
   if (!decompressionContext_) {
     return status_;
   }
@@ -223,13 +224,13 @@ Status LZ4Reader::decompressAll(const std::byte* data, uint64_t compressedSize,
   size_t dstSize = uncompressedSize;
   size_t srcSize = compressedSize;
   LZ4F_resetDecompressionContext((LZ4F_dctx*)decompressionContext_);
-  // PJ4 local patch: skip XXH32 block/content-checksum verification. Profiling a
-  // point-cloud-heavy MCAP showed the frame checksum (LZ4_XXH32_update) costing
-  // more than the decompression itself (~12% vs ~9% of total CPU). PlotJuggler
-  // only reads trusted local files, and the size/consumption checks below still
-  // catch gross corruption structurally. (Re-apply on any mcap re-vendor.)
   LZ4F_decompressOptions_t decompressOptions = {};
-  decompressOptions.skipChecksums = 1;
+  // Only bypass redundant frame checks when the caller verifies the full MCAP chunk.
+#if LZ4_VERSION_NUMBER >= 10904
+  decompressOptions.skipChecksums = verifyChunkCrc ? 1u : 0u;
+#else
+  (void)verifyChunkCrc;
+#endif
   const auto status = LZ4F_decompress((LZ4F_dctx*)decompressionContext_, output, &dstSize,
                                       data, &srcSize, &decompressOptions);
   if (status != 0) {
@@ -368,15 +369,13 @@ Status McapReader::open(IReadable& reader) {
 }
 
 Status McapReader::open(std::string_view filename) {
-  if (file_) {
-    std::fclose(file_);
-    file_ = nullptr;
-  }
+  // Fully close any previous file first, so that a failed fopen() leaves the reader closed
+  // rather than pointing at a FILE* that has already been closed.
+  close();
 #ifdef _WIN32
-  // PJ4 local patch (not upstream): fopen reads the UTF-8 name in the ANSI code page.
   file_ = ::_wfopen(internal::pathFromUtf8(filename).c_str(), L"rb");
 #else
-  file_ = std::fopen(filename.data(), "rb");
+  file_ = std::fopen(std::string(filename).c_str(), "rb");
 #endif
   if (!file_) {
     const auto msg = internal::StrCat("failed to open \"", filename, "\"");
@@ -404,6 +403,9 @@ void McapReader::close() {
 }
 
 void McapReader::reset_() {
+  // Clear the data source as well, so that a failed re-open leaves the reader fully closed
+  // rather than pointing at the previous file with the rest of the state reset.
+  input_ = nullptr;
   header_ = std::nullopt;
   footer_ = std::nullopt;
   statistics_ = std::nullopt;
@@ -431,8 +433,11 @@ Status McapReader::readSummary(ReadSummaryMethod method, const ProblemCallback& 
     // Build indexes and read stats from the Summary section
     const auto status = readSummarySection_(reader);
     if (status.ok()) {
-      // Summary section parsing was successful
-      parsed = true;
+      // Writers may omit repeated definitions even when chunk indexes and statistics
+      // are present. Filtering against an incomplete channel map would lose messages.
+      parsed = method == ReadSummaryMethod::NoFallbackScan ||
+               (channels_.size() >= statistics_->channelCount &&
+                schemas_.size() >= statistics_->schemaCount);
     } else if (method == ReadSummaryMethod::NoFallbackScan) {
       // No fallback allowed, fail immediately
       onProblem(status);
@@ -484,18 +489,22 @@ Status McapReader::readSummarySection_(IReadable& reader) {
 
   // Read the Summary section
   bool readStatistics = false;
-  // Parse ordinary summaries from one read. Keep very large summaries streaming
-  // so a footer cannot force the source to retain a file-sized scratch buffer.
-  BufferReader buffer;
+  // Avoid two source reads per record (header and body). Keep large summaries
+  // streaming and retry record by record if the source cannot serve a bulk read.
+  constexpr uint64_t MaxBufferedSummarySize = 64 * 1024 * 1024;
   const auto length = summaryOffsetStart - summaryStart;
+  BufferReader buffer;
   std::byte* data = nullptr;
-  const bool buffered = length != 0 && length <= 64 * 1024 * 1024 &&
+  const bool buffered = length != 0 && length <= MaxBufferedSummarySize &&
+                        summaryOffsetStart <= fileSize - internal::FooterLength &&
                         reader.read(&data, summaryStart, length) == length;
   if (buffered) {
     buffer.reset(data, length, length);
   }
   TypedRecordReader typedReader{buffered ? static_cast<IReadable&>(buffer) : reader,
-                                buffered ? 0 : summaryStart, buffered ? length : summaryOffsetStart};
+                                buffered ? 0 : summaryStart,
+                                buffered ? length : summaryOffsetStart};
+  // The buffer ends at a record boundary, without the file's Footer and magic.
   typedReader.endOfInput = TypedRecordReader::EndOfInput::AnyRecordBoundary;
   typedReader.onSchema = [&](SchemaPtr schemaPtr, ByteOffset, std::optional<ByteOffset>) {
     schemas_.try_emplace(schemaPtr->id, schemaPtr);
@@ -509,21 +518,16 @@ Status McapReader::readSummarySection_(IReadable& reader) {
   typedReader.onMetadataIndex = [&](const MetadataIndex& metadataIndex, ByteOffset) {
     metadataIndexes_.emplace(metadataIndex.name, metadataIndex);
   };
-  typedReader.onChunkIndex = [&](const ChunkIndex chunkIndex, ByteOffset) {
-    // Check if this chunk index is a duplicate
-    if (std::binary_search(chunkIndexes_.begin(), chunkIndexes_.end(), chunkIndex,
-                           CompareChunkIndexes)) {
+  typedReader.onChunkIndex = [&](const ChunkIndex& index, ByteOffset) {
+    // Writers normally emit one index per chunk in ascending file order.
+    if (chunkIndexes_.empty() || CompareChunkIndexes(chunkIndexes_.back(), index)) {
+      chunkIndexes_.push_back(index);
       return;
     }
-
-    // Check if this chunk index is out of order
-    const bool needsSorting =
-      !chunkIndexes_.empty() && chunkIndexes_.back().chunkStartOffset > chunkIndex.chunkStartOffset;
-    // Add the new chunk index interval
-    chunkIndexes_.push_back(chunkIndex);
-    // Sort if the new chunk index is out of order
-    if (needsSorting) {
-      std::sort(chunkIndexes_.begin(), chunkIndexes_.end(), CompareChunkIndexes);
+    const auto pos = std::lower_bound(chunkIndexes_.begin(), chunkIndexes_.end(), index,
+                                      CompareChunkIndexes);
+    if (pos == chunkIndexes_.end() || pos->chunkStartOffset != index.chunkStartOffset) {
+      chunkIndexes_.insert(pos, index);
     }
   };
   typedReader.onStatistics = [&](const Statistics& statistics, ByteOffset) {
@@ -538,6 +542,7 @@ Status McapReader::readSummarySection_(IReadable& reader) {
     }
   }
 
+  // A truncated record can make next() return false before the loop body runs.
   if (!typedReader.status().ok()) {
     return typedReader.status();
   }
@@ -555,9 +560,9 @@ Status McapReader::readSummaryFromScan_(IReadable& reader, const ProblemCallback
   attachmentIndexes_.clear();
   metadataIndexes_.clear();
   chunkIndexes_.clear();
+  hasUnchunkedMessages_ = false;
 
   dataEnd_ = reader.size();
-  hasUnchunkedMessages_ = false;
   TypedRecordReader typedReader{reader, dataStart_, reader.size()};
   typedReader.endOfInput = TypedRecordReader::EndOfInput::AnyRecordBoundary;
   typedReader.onSchema = [&](SchemaPtr schemaPtr, ByteOffset, std::optional<ByteOffset>) {
@@ -589,8 +594,11 @@ Status McapReader::readSummaryFromScan_(IReadable& reader, const ProblemCallback
 
     chunkIndexes_.emplace_back(std::move(chunkIndex));
   };
-  typedReader.onMessage = [&](const Message& message, ByteOffset, std::optional<ByteOffset> inChunk) {
-    if (!inChunk) hasUnchunkedMessages_ = true;
+  typedReader.onMessage = [&](const Message& message, ByteOffset,
+                              std::optional<ByteOffset> chunkStartOffset) {
+    if (!chunkStartOffset.has_value()) {
+      hasUnchunkedMessages_ = true;
+    }
     if (message.logTime < statistics.messageStartTime) {
       statistics.messageStartTime = message.logTime;
     }
@@ -606,11 +614,16 @@ Status McapReader::readSummaryFromScan_(IReadable& reader, const ProblemCallback
   };
 
   Status skippedChunk;
-  while (!done && typedReader.next()) {
+  while (!done) {
+    const bool nested = typedReader.parsingChunk_;
+    const auto previousChunks = chunkIndexes_.size();
+    if (!typedReader.next()) break;
     const auto& status = typedReader.status();
     // The chunk record itself was intact. Continue at the next record, as in
     // file-order replay, without including damaged messages in the statistics.
-    if (status.code == StatusCode::InvalidCrc) {
+    if (!status.ok() && (nested || chunkIndexes_.size() != previousChunks)) {
+      // The outer record reader is already positioned after this chunk.
+      typedReader.parsingChunk_ = false;
       if (skippedChunk.ok()) skippedChunk = status;
       continue;
     }
@@ -641,46 +654,124 @@ Status McapReader::readSummaryFromScan_(IReadable& reader, const ProblemCallback
   return StatusCode::Success;
 }
 
-LinearMessageView McapReader::readMessages(Timestamp startTime, Timestamp endTime) {
-  const auto onProblem = [](const Status&) {};
-  return readMessages(onProblem, startTime, endTime);
+bool ReadMessageOptions::lowerBoundIncludes_(Timestamp logTime) const {
+  if (startAt_.has_value()) {
+    return logTime >= *startAt_;
+  }
+  if (startAfter_.has_value()) {
+    return logTime > *startAfter_;
+  }
+  MCAP_DIAGNOSTIC_PUSH
+  MCAP_IGNORE_DEPRECATED
+  const Timestamp deprecatedStart = startTime;
+  MCAP_DIAGNOSTIC_POP
+  return logTime >= deprecatedStart;
 }
 
-LinearMessageView McapReader::readMessages(const ProblemCallback& onProblem, Timestamp startTime,
-                                           Timestamp endTime) {
+bool ReadMessageOptions::upperBoundIncludes_(Timestamp logTime) const {
+  if (endBefore_.has_value()) {
+    return logTime < *endBefore_;
+  }
+  if (endAt_.has_value()) {
+    return logTime <= *endAt_;
+  }
+  MCAP_DIAGNOSTIC_PUSH
+  MCAP_IGNORE_DEPRECATED
+  const Timestamp deprecatedEnd = endTime;
+  MCAP_DIAGNOSTIC_POP
+  return logTime < deprecatedEnd;
+}
+
+LinearMessageView McapReader::readMessages() {
+  const auto onProblem = [](const Status&) {};
+  return readMessages(onProblem);
+}
+
+LinearMessageView McapReader::readMessages(const ProblemCallback& onProblem) {
+  return readMessages(onProblem, ReadMessageOptions{});
+}
+
+LinearMessageView McapReader::readMessages(const ReadMessageOptions& options) {
+  const auto onProblem = [](const Status&) {};
+  return readMessages(onProblem, options);
+}
+
+LinearMessageView McapReader::readMessages(Timestamp startingAt, Timestamp endingBefore) {
+  const auto onProblem = [](const Status&) {};
   ReadMessageOptions options;
-  options.startTime = startTime;
-  options.endTime = endTime;
+  options.startingAt(startingAt).endingBefore(endingBefore);
+  return readMessages(onProblem, options);
+}
+
+LinearMessageView McapReader::readMessages(const ProblemCallback& onProblem, Timestamp startingAt,
+                                           Timestamp endingBefore) {
+  ReadMessageOptions options;
+  options.startingAt(startingAt).endingBefore(endingBefore);
   return readMessages(onProblem, options);
 }
 
 LinearMessageView McapReader::readMessages(const ProblemCallback& onProblem,
                                            const ReadMessageOptions& options) {
-  // Check that open() has been successfully called
-  if (!dataSource() || dataStart_ == 0) {
-    onProblem(StatusCode::NotOpen);
+  // Check that open() has been successfully called. The empty view reports NotOpen itself.
+  if (!dataSource()) {
     return LinearMessageView{*this, onProblem};
   }
 
-  // A recovery scan must not derive its bounds from the index that just failed.
-  if (options.readOrder == ReadMessageOptions::ReadOrder::FileOrder && !options.skipUnselectedChunks) {
-    return LinearMessageView{*this, options, dataStart_, parsedSummary_ ? dataEnd_ : input_->size(), onProblem};
+  // Invalid options yield an empty view that reports the problem, both through the callback and
+  // through its status().
+  const auto boundsStatus = options.validate();
+  if (!boundsStatus.ok()) {
+    LinearMessageView view{*this, onProblem};
+    view.reportProblem(boundsStatus);
+    return view;
   }
-  const auto [startOffset, endOffset] = byteRange(options.startTime, options.endTime);
+  const auto [startOffset, endOffset] = byteRange_(options);
   return LinearMessageView{*this, options, startOffset, endOffset, onProblem};
 }
 
-std::pair<ByteOffset, ByteOffset> McapReader::byteRange(Timestamp startTime,
-                                                        Timestamp endTime) const {
-  if (!parsedSummary_ && input_) return {dataStart_, input_->size()};
-  if (!canReadInLogTimeOrder()) {
+std::pair<ByteOffset, ByteOffset> McapReader::byteRange_(const ReadMessageOptions& options) const {
+  if (!input_) return {0, 0};
+  if (!parsedSummary_) {
+    // Nothing has validated the end of the file yet, so read to the end of the input, through the
+    // Footer record and the trailing magic bytes, as a streamed read does.
+    return {dataStart_, input_->size()};
+  }
+  if (!canReadInLogTimeOrder() ||
+      (options.readOrder == ReadMessageOptions::ReadOrder::FileOrder && !options.skipUnselectedChunks)) {
     return {dataStart_, dataEnd_};
   }
 
   ByteOffset dataStart = dataEnd_;
   ByteOffset dataEnd = dataStart_;
   for (const auto& chunkIndex : chunkIndexes_) {
-    if (chunkIndex.messageEndTime < startTime || chunkIndex.messageStartTime > endTime) {
+    if (options.overlapsLogTimes(chunkIndex.messageStartTime, chunkIndex.messageEndTime)) {
+      dataStart = std::min(dataStart, chunkIndex.chunkStartOffset);
+      dataEnd = std::max(dataEnd, chunkIndex.chunkStartOffset + chunkIndex.chunkLength);
+    }
+  }
+  if (dataStart >= dataEnd) {
+    return {0, 0};
+  }
+  return {dataStart, dataEnd};
+}
+
+std::pair<ByteOffset, ByteOffset> McapReader::byteRange(Timestamp startingAt,
+                                                        Timestamp endingBefore) const {
+  if (!input_) return {0, 0};
+  if (!parsedSummary_) {
+    // Nothing has validated the end of the file yet, so read to the end of the input, through the
+    // Footer record and the trailing magic bytes, as a streamed read does.
+    return {dataStart_, input_->size()};
+  }
+  if (!canReadInLogTimeOrder()) {
+    return {dataStart_, dataEnd_};
+  }
+
+  ByteOffset dataStart = dataEnd_;
+  ByteOffset dataEnd = dataStart_;
+  // The legacy byteRange API includes both endpoints.
+  for (const auto& chunkIndex : chunkIndexes_) {
+    if (chunkIndex.messageEndTime < startingAt || chunkIndex.messageStartTime > endingBefore) {
       continue;
     }
     dataStart = std::min(dataStart, chunkIndex.chunkStartOffset);
@@ -983,7 +1074,7 @@ Status McapReader::ParseChunk(const Record& record, Chunk* chunk) {
   chunk->messageEndTime = internal::ParseUint64(record.data + 8);
   chunk->uncompressedSize = internal::ParseUint64(record.data + 8 + 8);
   chunk->uncompressedCrc = internal::ParseUint32(record.data + 8 + 8 + 8);
-  // PJ4 local patch: see McapReader::MaxChunkUncompressedSize.
+  // see McapReader::MaxChunkUncompressedSize.
   if (chunk->uncompressedSize > MaxChunkUncompressedSize) {
     const auto msg = internal::StrCat("invalid Chunk.uncompressed_size: ", chunk->uncompressedSize, " exceeds ",
                                       MaxChunkUncompressedSize);
@@ -1010,13 +1101,14 @@ Status McapReader::ParseChunk(const Record& record, Chunk* chunk) {
     const auto msg = internal::StrCat("invalid Chunk.records length: ", chunk->compressedSize);
     return Status{StatusCode::InvalidRecord, msg};
   }
-  // PJ4 local patch (not upstream; re-apply on any mcap re-vendor).
-  // Uncompressed records ARE the decompressed chunk: readers copy uncompressedSize bytes from them, so a larger
-  // declared size would read past the record.
+  // An uncompressed chunk stores its records verbatim, so the declared uncompressed size must
+  // match the compressed size. Without this check, decompressChunk() would trust uncompressedSize
+  // to bound a copy out of a buffer only compressedSize bytes long, reading out of bounds.
   if (chunk->compression.empty() && chunk->uncompressedSize != chunk->compressedSize) {
-    const auto msg = internal::StrCat("invalid uncompressed Chunk: uncompressed_size ", chunk->uncompressedSize,
-                                      " != records length ", chunk->compressedSize);
-    return Status{StatusCode::InvalidRecord, msg};
+    const auto msg = internal::StrCat("uncompressed chunk declares uncompressed size ",
+                                      chunk->uncompressedSize, " but carries ",
+                                      chunk->compressedSize, " bytes");
+    return Status{StatusCode::DecompressionSizeMismatch, msg};
   }
   // records
   chunk->records = record.data + offset;
@@ -1527,6 +1619,8 @@ TypedRecordReader::TypedRecordReader(IReadable& dataSource, ByteOffset startOffs
 }
 
 bool TypedRecordReader::next() {
+  // Keep the terminal footer status visible both in and after the read loop.
+  if (reader_.offset == EndOffset) return false;
   if (parsingChunk_) {
     const bool chunkInProgress = chunkReader_.next();
     status_ = chunkReader_.status();
@@ -1580,7 +1674,7 @@ bool TypedRecordReader::next() {
         status_ = McapReader::CheckTrailingMagic(*dataSource_, reader_.offset, reader_.endOffset);
       }
       reader_.offset = EndOffset;
-      return status_.ok();
+      break;
     }
     case OpCode::Schema: {
       if (onSchema) {
@@ -1753,15 +1847,19 @@ LinearMessageView::LinearMessageView(McapReader& mcapReader, const ProblemCallba
     : mcapReader_(mcapReader)
     , dataStart_(0)
     , dataEnd_(0)
-    , onProblem_(onProblem) {}
+    , onProblem_(onProblem) {
+  if (!mcapReader_.dataSource()) {
+    reportProblem(StatusCode::NotOpen);
+  }
+}
 
 LinearMessageView::LinearMessageView(McapReader& mcapReader, ByteOffset dataStart,
-                                     ByteOffset dataEnd, Timestamp startTime, Timestamp endTime,
-                                     const ProblemCallback& onProblem)
+                                     ByteOffset dataEnd, Timestamp startingAt,
+                                     Timestamp endingBefore, const ProblemCallback& onProblem)
     : mcapReader_(mcapReader)
     , dataStart_(dataStart)
     , dataEnd_(dataEnd)
-    , readMessageOptions_(startTime, endTime)
+    , readMessageOptions_(ReadMessageOptions().startingAt(startingAt).endingBefore(endingBefore))
     , onProblem_(onProblem) {}
 
 LinearMessageView::LinearMessageView(McapReader& mcapReader, const ReadMessageOptions& options,
@@ -1772,6 +1870,17 @@ LinearMessageView::LinearMessageView(McapReader& mcapReader, const ReadMessageOp
     , dataEnd_(dataEnd)
     , readMessageOptions_(options)
     , onProblem_(onProblem) {}
+
+const Status& LinearMessageView::status() const {
+  return status_;
+}
+
+void LinearMessageView::reportProblem(const Status& status) {
+  if (status_.ok()) {
+    status_ = status;
+  }
+  onProblem_(status);
+}
 
 LinearMessageView::Iterator LinearMessageView::begin() {
   if (dataStart_ == dataEnd_ || !mcapReader_.dataSource()) {
@@ -1811,8 +1920,10 @@ LinearMessageView::Iterator::Impl::Impl(LinearMessageView& view)
         return !schema || reader.schemas_.count(schema);
       });
     if (readMessageOptions.skipUnselectedChunks && reader.parsedSummary_ && complete &&
-        (readMessageOptions.topicFilter || readMessageOptions.startTime || readMessageOptions.endTime != MaxTime)) {
-      for (const auto& ci : reader.chunkIndexes_) {
+        (readMessageOptions.topicFilter || !readMessageOptions.includesLogTime(0) ||
+         !readMessageOptions.includesLogTime(MaxTime - 1))) {
+      for (size_t i = 0; i < reader.chunkIndexes_.size(); ++i) {
+        const auto& ci = reader.chunkIndexes_[i];
         if (ci.chunkStartOffset < dataStart || ci.chunkStartOffset >= dataEnd ||
             ci.messageIndexOffsets.empty() || !ci.messageIndexLength ||
             ci.chunkLength > dataEnd - ci.chunkStartOffset) continue;
@@ -1824,11 +1935,16 @@ LinearMessageView::Iterator::Impl::Impl(LinearMessageView& view)
             break;
           }
         }
-        if (!selected || ci.messageStartTime >= readMessageOptions.endTime ||
-            ci.messageEndTime < readMessageOptions.startTime) {
+        if (!selected || !readMessageOptions.overlapsLogTimes(ci.messageStartTime, ci.messageEndTime)) {
           const auto end = ci.chunkStartOffset + ci.chunkLength;
-          if (ci.messageIndexLength <= dataEnd - end)
+          const auto limit = i + 1 < reader.chunkIndexes_.size()
+                               ? std::min(dataEnd, reader.chunkIndexes_[i + 1].chunkStartOffset)
+                               : dataEnd;
+          if (end == dataEnd) {
+            recordReader_->skipRanges.emplace_back(ci.chunkStartOffset, end);
+          } else if (end <= limit && ci.messageIndexLength <= limit - end) {
             recordReader_->skipRanges.emplace_back(ci.chunkStartOffset, end + ci.messageIndexLength);
+          }
         }
       }
     }
@@ -1851,7 +1967,7 @@ LinearMessageView::Iterator::Impl::Impl(LinearMessageView& view)
     indexedMessageReader_.emplace(view_.mcapReader_, readMessageOptions,
                                   std::bind(&LinearMessageView::Iterator::Impl::onMessage, this,
                                             std::placeholders::_1, std::placeholders::_2),
-                                  view_.onProblem_);
+                                  [this](const Status& status) { view_.reportProblem(status); });
   }
 
   increment();
@@ -1863,15 +1979,12 @@ LinearMessageView::Iterator::Impl::Impl(LinearMessageView& view)
  */
 void LinearMessageView::Iterator::Impl::onMessage(const Message& message, RecordOffset offset) {
   // make sure the message is within the expected time range
-  if (message.logTime < view_.readMessageOptions_.startTime) {
-    return;
-  }
-  if (message.logTime >= view_.readMessageOptions_.endTime) {
+  if (!view_.readMessageOptions_.includesLogTime(message.logTime)) {
     return;
   }
   auto maybeChannel = view_.mcapReader_.channel(message.channelId);
   if (!maybeChannel) {
-    view_.onProblem_(
+    view_.reportProblem(
       Status{StatusCode::InvalidChannelId,
              internal::StrCat("message at log_time ", message.logTime, " (seq ", message.sequence,
                               ") references missing channel id ", message.channelId)});
@@ -1888,7 +2001,7 @@ void LinearMessageView::Iterator::Impl::onMessage(const Message& message, Record
   if (channel.schemaId != 0) {
     maybeSchema = view_.mcapReader_.schema(channel.schemaId);
     if (!maybeSchema) {
-      view_.onProblem_(
+      view_.reportProblem(
         Status{StatusCode::InvalidSchemaId,
                internal::StrCat("channel ", channel.id, " (", channel.topic,
                                 ") references missing schema id ", channel.schemaId)});
@@ -1911,10 +2024,10 @@ void LinearMessageView::Iterator::Impl::increment() {
       // Surface any problem that may have occurred while reading
       auto& status = recordReader_->status();
       if (!status.ok()) {
-        view_.onProblem_(status);
+        view_.reportProblem(status);
       }
 
-      if (!found) {
+      if (!found || recordReader_->offset() == EndOffset) {
         recordReader_ = std::nullopt;
         return;
       }
@@ -1927,7 +2040,7 @@ void LinearMessageView::Iterator::Impl::increment() {
         // alert with onProblem_.
         const auto& status = indexedMessageReader_->terminalStatus();
         if (!status.ok()) {
-          view_.onProblem_(status);
+          view_.reportProblem(status);
         }
         indexedMessageReader_ = std::nullopt;
         return;
@@ -1984,7 +2097,35 @@ bool operator!=(const LinearMessageView::Iterator& a, const LinearMessageView::I
 }
 
 Status ReadMessageOptions::validate() const {
-  if (startTime > endTime) {
+  // Only a strictly crossed range is an error; an empty range is valid. Compare the first log
+  // time the lower bound admits with the first one the upper bound rejects, as if one more
+  // timestamp existed past MaxTime: a lower bound that admits nothing sits there, and so does
+  // an upper bound that rejects nothing.
+  MCAP_DIAGNOSTIC_PUSH
+  MCAP_IGNORE_DEPRECATED
+  bool lowerPastEnd = false;
+  Timestamp firstIncluded = startTime;
+  if (startAt_.has_value()) {
+    firstIncluded = *startAt_;
+  } else if (startAfter_.has_value()) {
+    lowerPastEnd = *startAfter_ == MaxTime;
+    firstIncluded = lowerPastEnd ? MaxTime : *startAfter_ + 1;
+  }
+  // The deprecated endTime default, an exclusive MaxTime, is the historical "no upper bound".
+  bool upperPastEnd = endTime == MaxTime;
+  Timestamp firstExcluded = endTime;
+  if (endBefore_.has_value()) {
+    upperPastEnd = false;
+    firstExcluded = *endBefore_;
+  } else if (endAt_.has_value()) {
+    upperPastEnd = *endAt_ == MaxTime;
+    firstExcluded = upperPastEnd ? MaxTime : *endAt_ + 1;
+  }
+  MCAP_DIAGNOSTIC_POP
+  if (upperPastEnd) {
+    return Status();
+  }
+  if (lowerPastEnd || firstIncluded > firstExcluded) {
     return Status(StatusCode::InvalidMessageReadOptions, "start time must be before end time");
   }
   return Status();
@@ -2020,12 +2161,8 @@ IndexedMessageReader::IndexedMessageReader(
   }
   // Initialize the read job queue by finding all of the chunks that need to be read from.
   for (const auto& chunkIndex : mcapReader_.chunkIndexes()) {
-    if (chunkIndex.messageStartTime >= options_.endTime) {
-      // chunk starts after requested time range, skip it.
-      continue;
-    }
-    if (chunkIndex.messageEndTime < options_.startTime) {
-      // chunk end before requested time range starts, skip it.
+    if (!options_.overlapsLogTimes(chunkIndex.messageStartTime, chunkIndex.messageEndTime)) {
+      // chunk lies entirely outside the requested time range, skip it.
       continue;
     }
     status_ = internal::ValidateChunkChannels(chunkIndex, channels);
@@ -2128,17 +2265,15 @@ bool IndexedMessageReader::next() {
       }
       if (status_.ok()) {
         status_ = internal::ScanChunkMessages(bytes.data(), bytes.size(), chunkSlot.chunkStartOffset,
-                                              selectedChannels_, options_.startTime, options_.endTime,
+                                              selectedChannels_, options_,
                                               [&](Timestamp ts, ByteOffset off) {
                                                 chunkSlot.entries.emplace_back(ts, off);
                                               });
       }
       if (!status_.ok()) {
-        if (skippedChunk_.ok()) {
-          skippedChunk_ = status_;
-          skippedChunk_.message += internal::StrCat(" at offset ", chunkSlot.chunkStartOffset);
-          if (onProblem_) onProblem_(skippedChunk_);
-        }
+        status_.message += internal::StrCat(" at offset ", chunkSlot.chunkStartOffset);
+        if (skippedChunk_.ok()) skippedChunk_ = status_;
+        if (onProblem_) onProblem_(status_);
         status_ = StatusCode::Success;
         chunkSlot = ChunkSlot{};
         continue;

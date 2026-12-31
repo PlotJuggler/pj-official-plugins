@@ -1,10 +1,14 @@
 #include "crc32.hpp"
 #include "local_utf8_path.hpp"
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cerrno>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
+#include <system_error>
+#include <utility>
 #ifndef MCAP_COMPRESSION_NO_LZ4
 #  include <lz4frame.h>
 #  include <lz4hc.h>
@@ -50,10 +54,10 @@ Status FileWriter::open(std::string_view filename) {
   end();
   status_ = StatusCode::Success;
 #ifdef _WIN32
-  // PJ4 local patch (not upstream): fopen reads the UTF-8 name in the ANSI code page.
+  // fopen reads the UTF-8 name in the ANSI code page.
   file_ = ::_wfopen(internal::pathFromUtf8(filename).c_str(), L"wb");
 #else
-  file_ = std::fopen(filename.data(), "wb");
+  file_ = std::fopen(std::string(filename).c_str(), "wb");
 #endif
   if (!file_) {
     const auto msg = internal::StrCat("failed to open file \"", filename, "\" for writing");
@@ -64,23 +68,31 @@ Status FileWriter::open(std::string_view filename) {
 }
 
 void FileWriter::handleWrite(const std::byte* data, uint64_t size) {
+  if (!status_.ok()) return;
   if (!file_) {
-    if (status_.ok()) {
-      status_ = Status(StatusCode::NotOpen, "file is not open for writing");
-    }
+    status_ = Status(StatusCode::NotOpen, "file is not open for writing");
     return;
   }
-  if (!status_.ok()) {
-    return;
-  }
+  errno = 0;
+  // file_ is owned exclusively by FileWriter rather than a handle shared with
+  // the caller, so fwrite()'s internal per-call lock protects nothing real here.
+#if defined(__GLIBC__) && defined(__USE_MISC)
+  const size_t written = fwrite_unlocked(data, 1, size, file_);
+#elif defined(_MSC_VER)
+  const size_t written = _fwrite_nolock(data, 1, size, file_);
+#else
   const size_t written = std::fwrite(data, 1, size, file_);
-  size_ += written;
+#endif
   if (written != size) {
-    const int err = errno;
-    status_ = Status(StatusCode::WriteFailed,
-                     internal::StrCat("failed to write ", size, " bytes (wrote ", written,
-                                      "): ", std::strerror(err)));
+    const auto error = errno == 0 ? std::make_error_code(std::errc::io_error)
+                                  : std::error_code(errno, std::generic_category());
+    const auto message =
+      internal::StrCat("failed to write ", size, " bytes (", written, " bytes written)");
+    size_ += written;
+    status_ = Status(StatusCode::WriteFailed, message);
+    throw std::system_error(error, message);
   }
+  size_ += size;
 }
 
 void FileWriter::flush() {
@@ -156,6 +168,75 @@ void IChunkWriter::clear() {
   resetCrc();
 }
 
+// ByteBuffer //////////////////////////////////////////////////////////////////
+
+namespace internal {
+
+ByteBuffer::ByteBuffer(ByteBuffer&& other) noexcept
+    : data_(std::move(other.data_))
+    , size_(std::exchange(other.size_, 0)) {
+  other.data_.clear();
+}
+
+ByteBuffer& ByteBuffer::operator=(ByteBuffer&& other) noexcept {
+  if (this != &other) {
+    data_ = std::move(other.data_);
+    size_ = std::exchange(other.size_, 0);
+    other.data_.clear();
+  }
+  return *this;
+}
+
+void ByteBuffer::append(const std::byte* data, size_t n) {
+  // memcpy() does not accept nullptr, which data may be when n is 0.
+  if (n == 0) {
+    return;
+  }
+  if (n > data_.size() - size_) {
+    growAndAppend(data, n);
+    return;
+  }
+  std::byte* dst = data_.data() + size_;
+  size_ += n;
+  std::memcpy(dst, data, n);
+}
+
+void ByteBuffer::reserve(size_t n) {
+  data_.reserve(n);
+}
+
+void ByteBuffer::clear() {
+  size_ = 0;
+}
+
+std::byte* ByteBuffer::data() {
+  return data_.data();
+}
+
+const std::byte* ByteBuffer::data() const {
+  return data_.data();
+}
+
+size_t ByteBuffer::size() const {
+  return size_;
+}
+
+bool ByteBuffer::empty() const {
+  return size_ == 0;
+}
+
+void ByteBuffer::growAndAppend(const std::byte* data, size_t n) {
+  if (n > data_.max_size() - size_) {
+    throw std::length_error("mcap::internal::ByteBuffer");
+  }
+  // Use reserved capacity first, then grow geometrically.
+  data_.resize(std::max({size_ + n, 2 * data_.size(), data_.capacity()}));
+  std::memcpy(data_.data() + size_, data, n);
+  size_ += n;
+}
+
+}  // namespace internal
+
 // BufferWriter //////////////////////////////////////////////////////////////
 
 BufferWriter::BufferWriter(uint64_t chunkSize) {
@@ -163,7 +244,7 @@ BufferWriter::BufferWriter(uint64_t chunkSize) {
 }
 
 void BufferWriter::handleWrite(const std::byte* data, uint64_t size) {
-  buffer_.insert(buffer_.end(), data, data + size);
+  buffer_.append(data, size);
 }
 
 void BufferWriter::end() {
@@ -204,10 +285,12 @@ int LZ4CompressionLevel(CompressionLevel level) {
     case CompressionLevel::Fastest:
       return -1;  // "fast acceleration"
     case CompressionLevel::Fast:
-      return 0;  // "fast mode"
     case CompressionLevel::Default:
     default:
-      return LZ4HC_CLEVEL_DEFAULT;
+      // Fast mode, matching the default of the other MCAP writer implementations (Go, Rust,
+      // Python). LZ4HC remains available through Slow/Slowest for callers that prefer ratio
+      // over the speed that makes LZ4 worth choosing.
+      return 0;  // "fast mode"
     case CompressionLevel::Slow:
       return LZ4HC_CLEVEL_OPT_MIN;
     case CompressionLevel::Slowest:
@@ -223,7 +306,7 @@ LZ4Writer::LZ4Writer(CompressionLevel compressionLevel, uint64_t chunkSize)
 }
 
 void LZ4Writer::handleWrite(const std::byte* data, uint64_t size) {
-  uncompressedBuffer_.insert(uncompressedBuffer_.end(), data, data + size);
+  uncompressedBuffer_.append(data, size);
 }
 
 void LZ4Writer::end() {
@@ -280,7 +363,7 @@ int ZStdCompressionLevel(CompressionLevel level) {
       return -3;
     case CompressionLevel::Default:
     default:
-      return 1;
+      return 3;
     case CompressionLevel::Slow:
       return 5;
     case CompressionLevel::Slowest:
@@ -304,7 +387,7 @@ ZStdWriter::~ZStdWriter() {
 }
 
 void ZStdWriter::handleWrite(const std::byte* data, uint64_t size) {
-  uncompressedBuffer_.insert(uncompressedBuffer_.end(), data, data + size);
+  uncompressedBuffer_.append(data, size);
 }
 
 void ZStdWriter::end() {
@@ -351,7 +434,13 @@ const std::byte* ZStdWriter::compressedData() const {
 // McapWriter //////////////////////////////////////////////////////////////////
 
 McapWriter::~McapWriter() {
-  close();
+  // Explicit close() can report an I/O failure. Destruction must not throw
+  // if flushing the last buffered chunk is the first write to fail.
+  try {
+    close();
+  } catch (...) {
+    terminate();
+  }
 }
 
 void McapWriter::open(IWritable& writer, const McapWriterOptions& options) {
@@ -380,10 +469,10 @@ void McapWriter::open(IWritable& writer, const McapWriterOptions& options) {
   }
   auto* chunkWriter = getChunkWriter();
   if (chunkWriter) {
-    chunkWriter->crcEnabled = !options.noChunkCRC;
-    if (chunkWriter->crcEnabled) {
-      chunkWriter->resetCrc();
-    }
+    // The chunk CRC is computed in a single pass over the buffered chunk data
+    // in writeChunk() rather than incrementally on every write, so the
+    // streaming CRC stays disabled here even when chunk CRCs are enabled.
+    chunkWriter->crcEnabled = false;
   }
   writer.crcEnabled = options.enableDataCRC;
   output_ = &writer;
@@ -565,7 +654,10 @@ void McapWriter::terminate() {
   statistics_.messageStartTime = 0;
   statistics_.messageEndTime = 0;
   writtenSchemas_.clear();
-  currentMessageIndex_.clear();
+  // Clear records: Keep currentMessageIndex_ sized to channels_
+  for (auto& messageIndex : currentMessageIndex_) {
+    messageIndex.records.clear();
+  }
   currentChunkStart_ = MaxTime;
   currentChunkEnd_ = 0;
   compression_ = Compression::None;
@@ -586,10 +678,12 @@ void McapWriter::addSchema(Schema& schema) {
 void McapWriter::addChannel(Channel& channel) {
   channel.id = uint16_t(channels_.size() + 1);
   channels_.push_back(channel);
+  currentMessageIndex_.push_back(MessageIndex{channel.id, {}});
   ++statistics_.channelCount;
 }
 
-Status McapWriter::write(const Message& message) {
+Status McapWriter::write(const MessageHeader& header, const ByteSpan* payload,
+                         std::size_t payloadCount) {
   if (!output_) {
     return StatusCode::NotOpen;
   }
@@ -597,10 +691,11 @@ Status McapWriter::write(const Message& message) {
   auto& channelMessageCounts = statistics_.channelMessageCounts;
 
   // Write out Channel if we have not yet done so
-  if (channelMessageCounts.find(message.channelId) == channelMessageCounts.end()) {
-    const size_t channelIndex = message.channelId - 1;
+  auto channelMessageCountIt = channelMessageCounts.find(header.channelId);
+  if (channelMessageCountIt == channelMessageCounts.end()) {
+    const size_t channelIndex = header.channelId - 1;
     if (channelIndex >= channels_.size()) {
-      const auto msg = internal::StrCat("invalid channel id ", message.channelId);
+      const auto msg = internal::StrCat("invalid channel id ", header.channelId);
       return Status{StatusCode::InvalidChannelId, msg};
     }
 
@@ -624,48 +719,41 @@ Status McapWriter::write(const Message& message) {
     uncompressedSize_ += write(output, channel);
 
     // Update channel statistics
-    channelMessageCounts.emplace(message.channelId, 0);
+    channelMessageCountIt = channelMessageCounts.emplace(header.channelId, 0).first;
   }
 
-  // Before writing a message that would overflow the current chunk, close it.
   auto* chunkWriter = getChunkWriter();
-  if (chunkWriter != nullptr && /* Chunked? */
-      uncompressedSize_ != 0 && /* Current chunk is not empty/new? */
-      9 + getRecordSize(message) + uncompressedSize_ >= chunkSize_ /* Overflowing? */) {
-    auto& fileOutput = *output_;
-    writeChunk(fileOutput, *chunkWriter);
-  }
 
   // For the chunk-local message index.
   const uint64_t messageOffset = uncompressedSize_;
 
   // Write the message
-  uncompressedSize_ += write(output, message);
+  uncompressedSize_ += write(output, header, payload, payloadCount);
 
   // Update message statistics
   if (!options_.noSummary) {
     if (statistics_.messageCount == 0) {
-      statistics_.messageStartTime = message.logTime;
-      statistics_.messageEndTime = message.logTime;
+      statistics_.messageStartTime = header.logTime;
+      statistics_.messageEndTime = header.logTime;
     } else {
-      statistics_.messageStartTime = std::min(statistics_.messageStartTime, message.logTime);
-      statistics_.messageEndTime = std::max(statistics_.messageEndTime, message.logTime);
+      statistics_.messageStartTime = std::min(statistics_.messageStartTime, header.logTime);
+      statistics_.messageEndTime = std::max(statistics_.messageEndTime, header.logTime);
     }
     ++statistics_.messageCount;
-    channelMessageCounts[message.channelId] += 1;
+    ++channelMessageCountIt->second;
   }
 
   if (chunkWriter != nullptr) {
     if (!options_.noMessageIndex) {
       // Update the message index
-      auto& messageIndex = currentMessageIndex_[message.channelId];
-      messageIndex.channelId = message.channelId;
-      messageIndex.records.emplace_back(message.logTime, messageOffset);
+      auto& messageIndex = currentMessageIndex_[header.channelId - 1];
+      messageIndex.channelId = header.channelId;
+      messageIndex.records.emplace_back(header.logTime, messageOffset);
     }
 
     // Update the chunk index start/end times
-    currentChunkStart_ = std::min(currentChunkStart_, message.logTime);
-    currentChunkEnd_ = std::max(currentChunkEnd_, message.logTime);
+    currentChunkStart_ = std::min(currentChunkStart_, header.logTime);
+    currentChunkEnd_ = std::max(currentChunkEnd_, header.logTime);
 
     // Check if the current chunk is ready to close
     if (uncompressedSize_ >= chunkSize_) {
@@ -684,7 +772,15 @@ Status McapWriter::write(const Message& message) {
   return StatusCode::Success;
 }
 
-Status McapWriter::write(Attachment& attachment) {
+Status McapWriter::write(const Message& message) {
+  const MessageHeader header{message.channelId, message.sequence, message.logTime,
+                             message.publishTime};
+  const ByteSpan payload{message.data, message.dataSize};
+  return write(header, &payload, 1);
+}
+
+Status McapWriter::writeAttachment(const AttachmentHeader& header, const ByteSpan* payload,
+                                   std::size_t payloadCount, uint32_t& crc) {
   if (!output_) {
     return StatusCode::NotOpen;
   }
@@ -696,36 +792,40 @@ Status McapWriter::write(Attachment& attachment) {
     writeChunk(fileOutput, *chunkWriter);
   }
 
+  const uint64_t dataSize = internal::ByteSpanArraySize(payload, payloadCount);
+
+  crc = 0;
   if (!options_.noAttachmentCRC) {
     // Calculate the CRC32 of the attachment
     uint32_t sizePrefix = 0;
-    uint32_t crc = internal::CRC32_INIT;
-    crc = internal::crc32Update(crc, reinterpret_cast<const std::byte*>(&attachment.logTime), 8);
-    crc = internal::crc32Update(crc, reinterpret_cast<const std::byte*>(&attachment.createTime), 8);
-    sizePrefix = uint32_t(attachment.name.size());
-    crc = internal::crc32Update(crc, reinterpret_cast<const std::byte*>(&sizePrefix), 4);
-    crc = internal::crc32Update(crc, reinterpret_cast<const std::byte*>(attachment.name.data()),
-                                sizePrefix);
-    sizePrefix = uint32_t(attachment.mediaType.size());
-    crc = internal::crc32Update(crc, reinterpret_cast<const std::byte*>(&sizePrefix), 4);
-    crc = internal::crc32Update(
-      crc, reinterpret_cast<const std::byte*>(attachment.mediaType.data()), sizePrefix);
-    crc = internal::crc32Update(crc, reinterpret_cast<const std::byte*>(&attachment.dataSize), 8);
-    crc = internal::crc32Update(crc, reinterpret_cast<const std::byte*>(attachment.data),
-                                attachment.dataSize);
-    attachment.crc = internal::crc32Final(crc);
+    uint32_t c = internal::CRC32_INIT;
+    c = internal::crc32Update(c, reinterpret_cast<const std::byte*>(&header.logTime), 8);
+    c = internal::crc32Update(c, reinterpret_cast<const std::byte*>(&header.createTime), 8);
+    sizePrefix = uint32_t(header.name.size());
+    c = internal::crc32Update(c, reinterpret_cast<const std::byte*>(&sizePrefix), 4);
+    c =
+      internal::crc32Update(c, reinterpret_cast<const std::byte*>(header.name.data()), sizePrefix);
+    sizePrefix = uint32_t(header.mediaType.size());
+    c = internal::crc32Update(c, reinterpret_cast<const std::byte*>(&sizePrefix), 4);
+    c = internal::crc32Update(c, reinterpret_cast<const std::byte*>(header.mediaType.data()),
+                              sizePrefix);
+    c = internal::crc32Update(c, reinterpret_cast<const std::byte*>(&dataSize), 8);
+    for (std::size_t i = 0; i < payloadCount; ++i) {
+      c = internal::crc32Update(c, payload[i].data, payload[i].size);
+    }
+    crc = internal::crc32Final(c);
   }
 
   const uint64_t fileOffset = fileOutput.size();
 
   // Write the attachment
-  write(fileOutput, attachment);
+  write(fileOutput, header, payload, payloadCount, crc);
 
   // Update statistics and attachment index
   if (!options_.noSummary) {
     ++statistics_.attachmentCount;
     if (!options_.noAttachmentIndex) {
-      attachmentIndex_.emplace_back(attachment, fileOffset);
+      attachmentIndex_.emplace_back(header, dataSize, fileOffset);
     }
   }
 
@@ -737,6 +837,19 @@ Status McapWriter::write(Attachment& attachment) {
   }
 
   return StatusCode::Success;
+}
+
+Status McapWriter::write(Attachment& attachment) {
+  const AttachmentHeader header{attachment.logTime, attachment.createTime, attachment.name,
+                                attachment.mediaType};
+  const ByteSpan payload{attachment.data, attachment.dataSize};
+  return writeAttachment(header, &payload, 1, attachment.crc);
+}
+
+Status McapWriter::write(const AttachmentHeader& header, const ByteSpan* payload,
+                         std::size_t payloadCount) {
+  uint32_t crc = 0;
+  return writeAttachment(header, payload, payloadCount, crc);
 }
 
 Status McapWriter::write(const Metadata& metadata) {
@@ -841,6 +954,15 @@ void McapWriter::writeChunk(IWritable& output, IChunkWriter& chunkData) {
   uint64_t compressedSize = uncompressedSize;
   const std::byte* compressedData = chunkData.data();
 
+  // Computed before end() so data()/size() unambiguously refer to the
+  // uncompressed buffer. One pass over the full buffer is roughly 2x faster
+  // than updating the CRC on each write, which is dominated by small
+  // (1-8 byte) record fields.
+  const uint32_t uncompressedCrc =
+    options_.noChunkCRC ? 0
+                        : internal::crc32Final(internal::crc32Update(
+                            internal::CRC32_INIT, chunkData.data(), chunkData.size()));
+
   if (options_.forceCompression || uncompressedSize >= MIN_COMPRESSION_SIZE) {
     // Flush any in-progress compression stream
     chunkData.end();
@@ -856,7 +978,6 @@ void McapWriter::writeChunk(IWritable& output, IChunkWriter& chunkData) {
   }
 
   const auto compressionStr = internal::CompressionString(compression);
-  const uint32_t uncompressedCrc = chunkData.crc();
 
   // Write the chunk
   const uint64_t chunkStartOffset = output.size();
@@ -872,11 +993,11 @@ void McapWriter::writeChunk(IWritable& output, IChunkWriter& chunkData) {
     const uint64_t messageIndexOffset = output.size();
     if (!options_.noMessageIndex) {
       // Write the message index records
-      for (auto& [channelId, messageIndex] : currentMessageIndex_) {
+      for (auto& messageIndex : currentMessageIndex_) {
         // currentMessageIndex_ contains entries for every channel ever seen, not just in this
         // chunk. Only write message index records for channels with messages in this chunk.
         if (messageIndex.records.size() > 0) {
-          chunkIndexRecord.messageIndexOffsets.emplace(channelId, output.size());
+          chunkIndexRecord.messageIndexOffsets.emplace(messageIndex.channelId, output.size());
           write(output, messageIndex);
           // reset this message index for the next chunk. This allows us to re-use
           // allocations vs. the alternative strategy of allocating a fresh set of MessageIndex
@@ -901,7 +1022,7 @@ void McapWriter::writeChunk(IWritable& output, IChunkWriter& chunkData) {
     chunkIndexRecord.uncompressedSize = uncompressedSize;
   } else if (!options_.noMessageIndex) {
     // Write the message index records
-    for (auto& [channelId, messageIndex] : currentMessageIndex_) {
+    for (auto& messageIndex : currentMessageIndex_) {
       // currentMessageIndex_ contains entries for every channel ever seen, not just in this
       // chunk. Only write message index records for channels with messages in this chunk.
       if (messageIndex.records.size() > 0) {
@@ -999,32 +1120,74 @@ uint64_t McapWriter::getRecordSize(const Message& message) {
 }
 
 uint64_t McapWriter::write(IWritable& output, const Message& message) {
-  const uint64_t recordSize = getRecordSize(message);
+  const MessageHeader header{message.channelId, message.sequence, message.logTime,
+                             message.publishTime};
+  const ByteSpan payload{message.data, message.dataSize};
+  return write(output, header, &payload, 1);
+}
 
-  write(output, OpCode::Message);
-  write(output, recordSize);
-  write(output, message.channelId);
-  write(output, message.sequence);
-  write(output, message.logTime);
-  write(output, message.publishTime);
-  write(output, message.data, message.dataSize);
+uint64_t McapWriter::write(IWritable& output, const MessageHeader& header, const ByteSpan* payload,
+                           std::size_t payloadCount) {
+  static const uint64_t emptyMessageRecordSize = getRecordSize(Message{});
+  const uint64_t recordSize =
+    emptyMessageRecordSize + internal::ByteSpanArraySize(payload, payloadCount);
+
+  // Stage the fixed-size record header in one buffer so that the output
+  // receives one write for the header plus one write per payload span. Each
+  // IWritable::write call updates the CRC when enabled and, for unchunked
+  // files, reaches the FileWriter/StreamWriter and its error check.
+  constexpr size_t HeaderSize = /* opcode */ 1 + /* record length */ 8 + /* channel id */ 2 +
+                                /* sequence */ 4 + /* log time */ 8 + /* publish time */ 8;
+  static_assert(sizeof(OpCode) + sizeof(recordSize) + sizeof(header.channelId) +
+                    sizeof(header.sequence) + sizeof(header.logTime) + sizeof(header.publishTime) ==
+                  HeaderSize,
+                "Message header layout does not match HeaderSize");
+  std::array<std::byte, HeaderSize> headerBytes;
+  size_t offset = 0;
+  const auto put = [&headerBytes, &offset](const auto& value) {
+    std::memcpy(headerBytes.data() + offset, &value, sizeof(value));
+    offset += sizeof(value);
+  };
+  put(OpCode::Message);
+  put(recordSize);
+  put(header.channelId);
+  put(header.sequence);
+  put(header.logTime);
+  put(header.publishTime);
+  assert(offset == HeaderSize);
+
+  output.write(headerBytes.data(), HeaderSize);
+  for (std::size_t i = 0; i < payloadCount; ++i) {
+    output.write(payload[i].data, payload[i].size);
+  }
 
   return 9 + recordSize;
 }
 
 uint64_t McapWriter::write(IWritable& output, const Attachment& attachment) {
-  const uint64_t recordSize = 4 + attachment.name.size() + 8 + 8 + 4 + attachment.mediaType.size() +
-                              8 + attachment.dataSize + 4;
+  const AttachmentHeader header{attachment.logTime, attachment.createTime, attachment.name,
+                                attachment.mediaType};
+  const ByteSpan payload{attachment.data, attachment.dataSize};
+  return write(output, header, &payload, 1, attachment.crc);
+}
+
+uint64_t McapWriter::write(IWritable& output, const AttachmentHeader& header,
+                           const ByteSpan* payload, std::size_t payloadCount, uint32_t crc) {
+  const uint64_t dataSize = internal::ByteSpanArraySize(payload, payloadCount);
+  const uint64_t recordSize =
+    4 + header.name.size() + 8 + 8 + 4 + header.mediaType.size() + 8 + dataSize + 4;
 
   write(output, OpCode::Attachment);
   write(output, recordSize);
-  write(output, attachment.logTime);
-  write(output, attachment.createTime);
-  write(output, attachment.name);
-  write(output, attachment.mediaType);
-  write(output, attachment.dataSize);
-  write(output, attachment.data, attachment.dataSize);
-  write(output, attachment.crc);
+  write(output, header.logTime);
+  write(output, header.createTime);
+  write(output, header.name);
+  write(output, header.mediaType);
+  write(output, dataSize);
+  for (std::size_t i = 0; i < payloadCount; ++i) {
+    write(output, payload[i].data, payload[i].size);
+  }
+  write(output, crc);
 
   return 9 + recordSize;
 }
@@ -1060,7 +1223,10 @@ uint64_t McapWriter::write(IWritable& output, const Chunk& chunk) {
 }
 
 uint64_t McapWriter::write(IWritable& output, const MessageIndex& index) {
-  const uint32_t recordsSize = (uint32_t)(index.records.size()) * 16;
+  using Entry = decltype(index.records)::value_type;
+  static_assert(std::is_same_v<Entry, std::pair<Timestamp, ByteOffset>>);
+  constexpr uint32_t entrySize = sizeof(Timestamp) + sizeof(ByteOffset);
+  const uint32_t recordsSize = (uint32_t)(index.records.size()) * entrySize;
   const uint64_t recordSize = 2 + 4 + recordsSize;
 
   write(output, OpCode::MessageIndex);
@@ -1068,9 +1234,18 @@ uint64_t McapWriter::write(IWritable& output, const MessageIndex& index) {
   write(output, index.channelId);
 
   write(output, recordsSize);
-  for (const auto& [timestamp, offset] : index.records) {
-    write(output, timestamp);
-    write(output, offset);
+
+  // Write index.records all at once if each entry occupies exactly the same bytes in memory as
+  // on the wire. This relies on the host being little-endian, as do the scalar write() overloads.
+  if constexpr (internal::isPackedPair<Entry>()) {
+    if (!index.records.empty()) {
+      output.write(reinterpret_cast<const std::byte*>(index.records.data()), recordsSize);
+    }
+  } else {
+    for (const auto& [timestamp, offset] : index.records) {
+      write(output, timestamp);
+      write(output, offset);
+    }
   }
 
   return 9 + recordSize;
