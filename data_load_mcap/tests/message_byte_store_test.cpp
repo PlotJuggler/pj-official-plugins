@@ -445,18 +445,28 @@ TEST_F(MessageByteStoreTest, FileOrderReleasesCompletedChunkBeforeSchedulingAnot
 TEST_F(MessageByteStoreTest, MissingMessageIndexesAndDamagedMiddleChunkStillDeliverLaterMessages) {
   for (auto codec : {mcap::Compression::None, mcap::Compression::Zstd}) {
     writeFixture(codec, true, 256, true, true, true);
+    uint64_t start;
+    {
+      // Windows prohibits opening the fixture for writing while the reader holds it.
+      mcap::ParallelReader reader;
+      ASSERT_TRUE(reader.open(path_).ok());
+      const auto& chunks = reader.chunkIndexes();
+      ASSERT_GT(chunks.size(), 3u);
+      const auto& middle = chunks[chunks.size() / 2];
+      start = middle.chunkStartOffset + middle.chunkLength - middle.compressedSize;
+    }
+    {
+      std::fstream file(path_, std::ios::binary | std::ios::in | std::ios::out);
+      ASSERT_TRUE(file.is_open());
+      file.seekp(static_cast<std::streamoff>(start));
+      file.put(static_cast<char>(mcap::OpCode::Header));
+      file.close();
+      ASSERT_TRUE(file.good());
+    }
     mcap::ParallelReader reader;
     ASSERT_TRUE(reader.open(path_).ok());
     const auto& chunks = reader.chunkIndexes();
     ASSERT_GT(chunks.size(), 3u);
-    const auto& middle = chunks[chunks.size() / 2];
-    const auto start = middle.chunkStartOffset + middle.chunkLength - middle.compressedSize;
-    {
-      std::fstream file(path_, std::ios::binary | std::ios::in | std::ios::out);
-      file.seekp(static_cast<std::streamoff>(start));
-      file.put(static_cast<char>(mcap::OpCode::Header));
-      ASSERT_TRUE(file.good());
-    }
     mcap::ParallelReadOptions opts;
     opts.read.readOrder = Order::LogTimeOrder;
     int errors = 0;
