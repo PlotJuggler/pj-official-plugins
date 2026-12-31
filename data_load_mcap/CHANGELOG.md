@@ -6,7 +6,7 @@ below; for earlier releases see the git history of `data_load_mcap/`.
 ## Upcoming
 
 ### Changed
-- Opening recordings with many chunks needs fewer reads to load the summary.
+- Opening recordings with many chunks needs fewer reads for the summary and adjacent chunks. Large messages stored alone in a chunk can now be imported without copying the payload.
 
 ### Fixed
 - The loader reports damaged chunk indexes and skips chunks that fail their CRC check. It keeps readable messages from later chunks when their channel definitions are available.

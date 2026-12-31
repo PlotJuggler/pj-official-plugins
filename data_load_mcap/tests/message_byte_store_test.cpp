@@ -230,6 +230,17 @@ struct CountingSource : mcap::IReadable {
   }
 };
 
+TEST_F(MessageByteStoreTest, StaleSummarySizeDoesNotTruncateLaterChunks) {
+  writeManyChunkFixture(path_, 5, 3000);
+  mcap::ParallelReader reader;
+  ASSERT_TRUE(reader.open(path_).ok());
+  ASSERT_EQ(reader.chunkIndexes().size(), 5u);
+  auto& chunk = const_cast<mcap::ChunkIndex&>(reader.chunkIndexes()[2]);
+  --chunk.uncompressedSize;
+  auto fail = [](const auto& status) { ADD_FAILURE() << status.message; };
+  EXPECT_EQ(messageKeys(reader.readMessages(fail, {})).size(), 5u);
+}
+
 TEST_F(MessageByteStoreTest, AdjacentChunksShareReadsAndPreserveSequence) {
   writeManyChunkFixture(path_, 96, 3000);
   CountingSource source;

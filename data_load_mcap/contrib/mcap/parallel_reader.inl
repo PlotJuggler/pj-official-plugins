@@ -195,7 +195,8 @@ void ParallelMessageView::init() {
       return;
     }
     internal::ChunkPlan plan;
-    plan.raw = ci.compression.empty();
+    // Only use the direct layout when the summary describes a canonical raw record.
+    plan.raw = ci.compression.empty() && ci.chunkLength >= 49 && ci.chunkLength - 49 == ci.uncompressedSize;
     plan.startTime = ci.messageStartTime;
     plan.endTime = ci.messageEndTime;
     plan.chunkStartOffset = ci.chunkStartOffset;
@@ -292,6 +293,7 @@ void ParallelMessageView::runChunkJob(size_t planIdx, Result& result, const std:
     RecordReader rr(batch ? static_cast<IReadable&>(buffer) : *source_,
                     batch ? 0 : plan.chunkStartOffset, batch ? buffered : plan.messageIndexEndOffset);
     bool gotChunk = false;
+    uint64_t payloadSize = 0;
     // Each MessageIndex contributes one contiguous, per-channel run of entries.
     // We record the run boundaries so orderEntries() can k-way MERGE the
     // already-sorted runs (O(N log C)) instead of a full O(N log N) std::sort.
@@ -301,10 +303,27 @@ void ParallelMessageView::runChunkJob(size_t planIdx, Result& result, const std:
         Chunk chunk;
         rc->status = McapReader::ParseChunk(*rec, &chunk);
         if (!rc->status.ok()) break;
-        if (gotChunk || chunk.uncompressedSize != plan.uncompressedSize ||
-            (direct && !chunk.compression.empty())) {
+        if (gotChunk || (direct && !chunk.compression.empty())) {
           rc->status = StatusCode::InvalidRecord;
           break;
+        }
+        payloadSize = chunk.uncompressedSize;
+        if (opts_.maxChunkUncompressedSize && payloadSize > opts_.maxChunkUncompressedSize) {
+          rc->status = StatusCode::DecompressionSizeMismatch;
+          break;
+        }
+        // A stale summary can understate the actual allocation. Reserve the
+        // difference without waiting on chunks later in the merge.
+        if (payloadSize > rc->budgetHeld) {
+          const auto extra = payloadSize - rc->budgetHeld;
+          if (!sem_->tryAcquire(extra)) {
+            if (opts_.capPolicy != MemoryCapPolicy::Adapt) {
+              rc->status = StatusCode::DecompressionSizeMismatch;
+              break;
+            }
+            sem_->forceAcquire(extra);
+          }
+          rc->budgetHeld = payloadSize;
         }
         if (direct) {
           if (buffered < length)
@@ -344,7 +363,7 @@ void ParallelMessageView::runChunkJob(size_t planIdx, Result& result, const std:
     }
     if (rc->status.ok()) {
       orderEntries(rc->entries, runs);
-      rc->liveBytesAccounted = plan.uncompressedSize;
+      rc->liveBytesAccounted = payloadSize;
       stats_->addLive(rc->liveBytesAccounted);
       stats_->chunksDecompressed.fetch_add(1, std::memory_order_relaxed);
     }
