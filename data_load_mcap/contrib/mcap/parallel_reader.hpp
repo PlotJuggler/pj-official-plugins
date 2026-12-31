@@ -63,8 +63,9 @@ struct ParallelReadOptions {
   MemoryCapPolicy capPolicy =
     MemoryCapPolicy::Adapt;  // sub-floor behavior: exceed the cap rather than deadlock
   // Reject a chunk whose declared uncompressed size exceeds this (corruption /
-  // decompression-bomb guard), checked against the summary's ChunkIndex before scheduling. 0 disables
-  // this check; McapReader::ParseChunk still bounds every chunk header by the same default.
+  // decompression-bomb guard), checked against the summary's ChunkIndex before scheduling. 0
+  // disables this check; McapReader::ParseChunk still bounds every chunk header by the same
+  // default.
   uint64_t maxChunkUncompressedSize = McapReader::MaxChunkUncompressedSize;
 };
 
@@ -219,8 +220,8 @@ public:
   // Diagnostic counters (chunk counts, peak resident decompressed bytes).
   const internal::ParallelStats& stats() const;
 
-  // Decompresses one parsed chunk into `out` (resized to its uncompressedSize, never zero-filled). Stateless and
-  // thread-safe: MessageByteStore's cold path uses it too.
+  // Decompresses one parsed chunk into `out` (resized to its uncompressedSize, never zero-filled).
+  // Stateless and thread-safe: MessageByteStore's cold path uses it too.
   static Status decompressInto(const Chunk& chunk, internal::RawByteArray& out);
 
   // ---- iterator ---------------------------------------------------------

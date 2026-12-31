@@ -10,10 +10,10 @@
 //
 // It serves two regimes from one `MessageByteFetcher` callable:
 //   * HOT  — the fetcher is invoked while the iterator is still positioned on
-//            the message (its chunk is still pinned). Shares a large sole message or copies its bytes
-//            out of the worker-decompressed chunk. No re-decompression, and the
-//            returned anchor pins only the message — never the whole chunk, so a
-//            retained view can't keep a chunk (and its ~100 siblings) resident.
+//            the message (its chunk is still pinned). Shares a large sole message or copies its
+//            bytes out of the worker-decompressed chunk. No re-decompression, and the returned
+//            anchor pins only the message — never the whole chunk, so a retained view can't keep a
+//            chunk (and its ~100 siblings) resident.
 //   * COLD — the fetcher is invoked after the chunk is gone. Re-decompresses the
 //            containing chunk on demand (O(1) seek), under a byte-budgeted LRU,
 //            reads the message record at its within-chunk offset, and returns a
@@ -54,16 +54,6 @@
 #include <vector>
 
 namespace mcap {
-
-// Non-owning view of one message's payload, plus an ownership anchor that keeps
-// the bytes alive. See LIFETIME CONTRACT at the top of this file. An empty
-// ByteView (data == nullptr) means "could not resolve" — the caller renders no
-// data for that message.
-struct ByteView {
-  const std::byte* data = nullptr;
-  std::size_t size = 0;
-  std::shared_ptr<const void> anchor;
-};
 
 namespace detail {
 
@@ -161,8 +151,8 @@ private:
       lru_.splice(lru_.begin(), lru_, it->second.lru_it);
       return it->second.bytes;
     }
-    // Reported once by loadChunkLocked: reading and decompressing a chunk that cannot be loaded again on every
-    // fetch would hold mu_ for a whole chunk read per message.
+    // Reported once by loadChunkLocked: reading and decompressing a chunk that cannot be loaded
+    // again on every fetch would hold mu_ for a whole chunk read per message.
     if (failed_.count(chunk_start) != 0) {
       return nullptr;
     }
@@ -210,7 +200,8 @@ private:
         st = ParallelMessageView::decompressInto(chunk, *bytes);
       }
     } catch (const std::exception& e) {
-      st = Status{StatusCode::DecompressionFailed, std::string("exception decompressing chunk: ") + e.what()};
+      st = Status{StatusCode::DecompressionFailed,
+                  std::string("exception decompressing chunk: ") + e.what()};
     }
     if (!st.ok()) {
       std::fprintf(stderr, "[data_load_mcap] cold-path chunk@%llu mcap problem (code=%d): %s\n",
@@ -227,7 +218,8 @@ private:
   std::list<uint64_t> lru_;             // front = MRU, keyed by chunkStartOffset
   std::unordered_map<uint64_t, MapValue> map_;
   size_t total_bytes_ = 0;
-  std::unordered_set<uint64_t> failed_;  // chunks that failed to load, by chunkStartOffset; at most meta_.size()
+  std::unordered_set<uint64_t>
+    failed_;  // chunks that failed to load, by chunkStartOffset; at most meta_.size()
 };
 
 }  // namespace detail
@@ -310,12 +302,11 @@ public:
     cold_->filepath_ = std::move(filepath);
     cold_->capacity_bytes_ = options.cacheCapacityBytes;
     for (const auto& ci : chunkIndexes) {
-      cold_->meta_.emplace(
-        ci.chunkStartOffset,
-        detail::ColdChunkStore::ChunkMeta{ci.chunkLength});
+      cold_->meta_.emplace(ci.chunkStartOffset, detail::ColdChunkStore::ChunkMeta{ci.chunkLength});
     }
     if (onProblem) {
-      std::ifstream probe(internal::pathFromUtf8(cold_->filepath_), std::ios::binary);  // PJ4 local patch: UTF-8 name
+      std::ifstream probe(internal::pathFromUtf8(cold_->filepath_),
+                          std::ios::binary);  // UTF-8 name
       if (!probe.is_open()) {
         onProblem(Status{StatusCode::OpenFailed,
                          "MCAP file not readable for lazy reads: " + cold_->filepath_});

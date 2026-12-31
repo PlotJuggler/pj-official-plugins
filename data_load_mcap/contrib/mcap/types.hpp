@@ -14,7 +14,7 @@
 
 namespace mcap {
 
-#define MCAP_LIBRARY_VERSION "2.1.3"
+#define MCAP_LIBRARY_VERSION "2.2.0"
 
 using SchemaId = uint16_t;
 using ChannelId = uint16_t;
@@ -23,6 +23,14 @@ using ByteOffset = uint64_t;
 using KeyValueMap = std::unordered_map<std::string, std::string>;
 using ByteArray = std::vector<std::byte>;
 using ProblemCallback = std::function<void(const Status&)>;
+
+// A deferred message payload. Keep the anchor alive while using data.
+// A null data pointer indicates that the payload could not be resolved.
+struct ByteView {
+  const std::byte* data = nullptr;
+  std::size_t size = 0;
+  std::shared_ptr<const void> anchor;
+};
 
 constexpr char SpecVersion = '0';
 constexpr char LibraryVersion[] = MCAP_LIBRARY_VERSION;
@@ -178,35 +186,65 @@ using SchemaPtr = std::shared_ptr<Schema>;
 using ChannelPtr = std::shared_ptr<Channel>;
 
 /**
+ * @brief A non-owning pointer and size describing a region of memory.
+ */
+struct MCAP_PUBLIC ByteSpan {
+  const std::byte* data;
+  std::size_t size;
+};
+
+/**
  * @brief A single Message published to a Channel.
  */
 struct MCAP_PUBLIC Message {
-  ChannelId channelId;
+  ChannelId channelId = 0;
   /**
    * @brief An optional sequence number. If non-zero, sequence numbers should be
    * unique per channel and increasing over time.
    */
-  uint32_t sequence;
+  uint32_t sequence = 0;
   /**
    * @brief Nanosecond timestamp when this message was recorded or received for
    * recording.
    */
-  Timestamp logTime;
+  Timestamp logTime = 0;
   /**
    * @brief Nanosecond timestamp when this message was initially published. If
    * not available, this should be set to `logTime`.
    */
-  Timestamp publishTime;
+  Timestamp publishTime = 0;
   /**
    * @brief Size of the message payload in bytes, pointed to via `data`.
    */
-  uint64_t dataSize;
+  uint64_t dataSize = 0;
   /**
    * @brief A pointer to the message payload. For readers, this pointer is only
    * valid for the lifetime of an onMessage callback or before the message
    * iterator is advanced.
    */
   const std::byte* data = nullptr;
+};
+
+/**
+ * @brief A single Message published to a Channel, excluding its payload.
+ */
+struct MCAP_PUBLIC MessageHeader {
+  ChannelId channelId = 0;
+  /**
+   * @brief An optional sequence number. If non-zero, sequence numbers should be
+   * unique per channel and increasing over time.
+   */
+  uint32_t sequence = 0;
+  /**
+   * @brief Nanosecond timestamp when this message was recorded or received for
+   * recording.
+   */
+  Timestamp logTime = 0;
+  /**
+   * @brief Nanosecond timestamp when this message was initially published. If
+   * not available, this should be set to `logTime`.
+   */
+  Timestamp publishTime = 0;
 };
 
 /**
@@ -265,6 +303,16 @@ struct MCAP_PUBLIC Attachment {
 };
 
 /**
+ * @brief An Attachment, excluding its payload and CRC.
+ */
+struct MCAP_PUBLIC AttachmentHeader {
+  Timestamp logTime;
+  Timestamp createTime;
+  std::string name;
+  std::string mediaType;
+};
+
+/**
  * @brief Attachment Index records are found in the Summary section, providing
  * summary information for a single Attachment.
  */
@@ -279,19 +327,23 @@ struct MCAP_PUBLIC AttachmentIndex {
 
   AttachmentIndex() = default;
   AttachmentIndex(const Attachment& attachment, ByteOffset fileOffset)
+      : AttachmentIndex(AttachmentHeader{attachment.logTime, attachment.createTime, attachment.name,
+                                         attachment.mediaType},
+                        attachment.dataSize, fileOffset) {}
+  AttachmentIndex(const AttachmentHeader& header, uint64_t _dataSize, ByteOffset fileOffset)
       : offset(fileOffset)
       , length(9 +
-               /* name */ 4 + attachment.name.size() +
+               /* name */ 4 + header.name.size() +
                /* log_time */ 8 +
                /* create_time */ 8 +
-               /* media_type */ 4 + attachment.mediaType.size() +
-               /* data */ 8 + attachment.dataSize +
+               /* media_type */ 4 + header.mediaType.size() +
+               /* data */ 8 + _dataSize +
                /* crc */ 4)
-      , logTime(attachment.logTime)
-      , createTime(attachment.createTime)
-      , dataSize(attachment.dataSize)
-      , name(attachment.name)
-      , mediaType(attachment.mediaType) {}
+      , logTime(header.logTime)
+      , createTime(header.createTime)
+      , dataSize(_dataSize)
+      , name(header.name)
+      , mediaType(header.mediaType) {}
 };
 
 /**
@@ -352,6 +404,16 @@ struct MCAP_PUBLIC DataEnd {
   uint32_t dataSectionCrc;
 };
 
+/**
+ * @brief The position of a record in an MCAP file. A record inside a chunk is identified by its
+ * offset within the decompressed chunk contents together with the file offset of the chunk
+ * record; a record outside any chunk is identified by its file offset alone.
+ *
+ * RecordOffsets are totally ordered by position in the file. Records are ordered by the file
+ * offset of the chunk that contains them (or their own file offset when not chunked); a plain
+ * file offset that names the start of a chunk sorts before every record inside that chunk; and
+ * records in the same chunk are ordered by their offset within it.
+ */
 struct MCAP_PUBLIC RecordOffset {
   ByteOffset offset;
   std::optional<ByteOffset> chunkOffset;
@@ -363,20 +425,29 @@ struct MCAP_PUBLIC RecordOffset {
       : offset(offset_)
       , chunkOffset(chunkOffset_) {}
 
-  bool operator==(const RecordOffset& other) const;
-  bool operator>(const RecordOffset& other) const;
+  /**
+   * @brief Three-way comparison: negative if this record precedes `other` in the file, zero if
+   * they name the same record, positive if this record follows `other`.
+   */
+  int compare(const RecordOffset& other) const;
 
-  bool operator!=(const RecordOffset& other) const {
-    return !(*this == other);
+  bool operator==(const RecordOffset& other) const {
+    return compare(other) == 0;
   }
-  bool operator>=(const RecordOffset& other) const {
-    return ((*this == other) || (*this > other));
+  bool operator!=(const RecordOffset& other) const {
+    return compare(other) != 0;
   }
   bool operator<(const RecordOffset& other) const {
-    return !(*this >= other);
+    return compare(other) < 0;
   }
   bool operator<=(const RecordOffset& other) const {
-    return !(*this > other);
+    return compare(other) <= 0;
+  }
+  bool operator>(const RecordOffset& other) const {
+    return compare(other) > 0;
+  }
+  bool operator>=(const RecordOffset& other) const {
+    return compare(other) >= 0;
   }
 };
 

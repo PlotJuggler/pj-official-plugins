@@ -1,6 +1,5 @@
 #pragma once
 
-// Foxglove MCAP 2a4b1410f (PR #1829), with a local include guard.
 #include <array>
 #include <cstddef>
 #include <cstdint>

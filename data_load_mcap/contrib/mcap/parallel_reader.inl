@@ -134,6 +134,11 @@ void ParallelMessageView::init() {
     onProblem_(status_);
     return;
   }
+  status_ = opts_.read.validate();
+  if (!status_.ok()) {
+    onProblem_(status_);
+    return;
+  }
   // Ensure the summary (chunk index, channels, schemas) is available.
   if (reader_.chunkIndexes().empty()) {
     status_ = reader_.readSummary(ReadSummaryMethod::AllowFallbackScan);
@@ -161,8 +166,7 @@ void ParallelMessageView::init() {
   // Build the plan list: chunks overlapping the time range that carry a
   // selected channel, sorted by start time (forward) / end time (reverse).
   for (const auto& ci : chunkIndexes) {
-    if (ci.messageStartTime >= opts_.read.endTime) continue;
-    if (ci.messageEndTime < opts_.read.startTime) continue;
+    if (!opts_.read.overlapsLogTimes(ci.messageStartTime, ci.messageEndTime)) continue;
     status_ = internal::ValidateChunkChannels(ci, chanById_);
     if (!status_.ok()) {
       onProblem_(status_);
@@ -195,6 +199,7 @@ void ParallelMessageView::init() {
     plan.uncompressedSize = ci.uncompressedSize;
     plans_.push_back(plan);
   }
+  if (plans_.empty()) return;
   // Chunk indexes are already in physical order.
   if (opts_.read.readOrder != ReadMessageOptions::ReadOrder::FileOrder) {
     std::stable_sort(plans_.begin(), plans_.end(),
@@ -211,7 +216,7 @@ void ParallelMessageView::init() {
 
   // Precise byte budget: profile worst-case residency and resolve an effective
   // byte cap (floor + lookahead).
-  const auto profile = computeResidencyProfile(chunkIndexes, selectedChannels_);
+  const auto profile = computeResidencyProfile(chunkIndexes, selectedChannels_, &opts_.read);
   uint64_t lookahead = opts_.lookaheadBytes;
   if (lookahead == 0) {
     const unsigned t = opts_.threadCount ? opts_.threadCount : std::thread::hardware_concurrency();
@@ -300,6 +305,9 @@ void ParallelMessageView::runChunkJob(size_t planIdx, Result& result, const std:
         // A stale summary can understate the actual allocation. Reserve the
         // difference without waiting on chunks later in the merge.
         if (payloadSize > rc->budgetHeld) {
+          if (opts_.capPolicy != MemoryCapPolicy::Adapt && payloadSize > budget_.effectiveBudgetBytes) {
+            return StatusCode::DecompressionSizeMismatch;
+          }
           const auto extra = payloadSize - rc->budgetHeld;
           if (!sem_->tryAcquire(extra)) {
             if (opts_.capPolicy != MemoryCapPolicy::Adapt) {
@@ -322,7 +330,7 @@ void ParallelMessageView::runChunkJob(size_t planIdx, Result& result, const std:
     if (rc->status.ok() && payloadSize) {
       rc->status = internal::ScanChunkMessages(
         rc->bytes.data() + rc->recordsOffset, payloadSize, plan.chunkStartOffset,
-        selectedChannels_, opts_.read.startTime, opts_.read.endTime, [&](Timestamp ts, ByteOffset off) {
+        selectedChannels_, opts_.read, [&](Timestamp ts, ByteOffset off) {
           rc->entries.push_back({ts, off, plan.chunkStartOffset});
         });
       rc->skipChunk = !rc->status.ok();
@@ -401,7 +409,7 @@ Status ParallelMessageView::decompressInto(const Chunk& chunk, internal::RawByte
     out.resize(chunk.uncompressedSize);
     LZ4Reader lz4;  // per-job instance: LZ4Reader is not thread-safe to share
     const Status s =
-      lz4.decompressAll(chunk.records, chunk.compressedSize, chunk.uncompressedSize, out.data());
+      lz4.decompressAll(chunk.records, chunk.compressedSize, chunk.uncompressedSize, out.data(), chunk.uncompressedCrc != 0);
     if (!s.ok()) {
       out.clear();
     }
@@ -483,11 +491,9 @@ void ParallelMessageView::addCursor(size_t planIdx) {
   internal::ReadyChunkPtr rc = futures_[planIdx].get();
   // Codec, CRC and nested record failures leave the next planned chunk readable.
   if (rc->status.code == StatusCode::InvalidCrc || rc->skipChunk) {
-    if (skippedChunk_.ok()) {
-      skippedChunk_ = rc->status;
-      skippedChunk_.message += internal::StrCat(" at offset ", plans_[planIdx].chunkStartOffset);
-      onProblem_(skippedChunk_);
-    }
+    rc->status.message += internal::StrCat(" at offset ", plans_[planIdx].chunkStartOffset);
+    if (skippedChunk_.ok()) skippedChunk_ = rc->status;
+    onProblem_(rc->status);
     return;
   }
   if (!rc->status.ok()) {

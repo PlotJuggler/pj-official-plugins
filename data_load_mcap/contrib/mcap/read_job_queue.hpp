@@ -52,14 +52,18 @@ private:
   };
 
 public:
-  explicit ReadJobQueue(bool reverse) : reverse_(reverse) {}
+  explicit ReadJobQueue(bool reverse)
+      : reverse_(reverse) {}
 
-  void push(DecompressChunkJob job) { chunks_.push_back(job); }
+  void push(DecompressChunkJob job) {
+    chunks_.push_back(job);
+  }
 
   void finishPlanning() {
     // Pop the earliest start (latest end for reverse reads) from the back.
     std::sort(chunks_.begin(), chunks_.end(), [this](const auto& a, const auto& b) {
-      return reverse_ ? a.messageEndTime < b.messageEndTime : a.messageStartTime > b.messageStartTime;
+      return reverse_ ? a.messageEndTime < b.messageEndTime
+                      : a.messageStartTime > b.messageStartTime;
     });
   }
 
@@ -73,7 +77,7 @@ public:
       const auto& chunk = chunks_.back();
       // Admit ties before emitting, so physical record offsets decide them.
       if (heap_.empty() || (reverse_ ? chunk.messageEndTime >= heap_.front().timestamp
-                                    : chunk.messageStartTime <= heap_.front().timestamp)) {
+                                     : chunk.messageStartTime <= heap_.front().timestamp)) {
         auto job = chunk;
         chunks_.pop_back();
         return job;
@@ -85,7 +89,9 @@ public:
     return job;
   }
 
-  size_t len() const { return chunks_.size() + heap_.size(); }
+  size_t len() const {
+    return chunks_.size() + heap_.size();
+  }
 };
 
 }  // namespace mcap::internal
