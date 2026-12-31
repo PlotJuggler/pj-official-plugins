@@ -17,6 +17,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -93,11 +94,14 @@ class MessageByteStoreTest : public ::testing::Test {
   // Writes a chunked MCAP with two channels and a deliberate duplicate-(channel, logTime) collision. The default small
   // chunkSize forces several chunks; the writer stores a chunk under 1 KiB uncompressed unless `force` is set.
   void writeFixture(
-      mcap::Compression compression = mcap::Compression::Zstd, bool force = false, uint64_t chunk_size = 256) {
+      mcap::Compression compression = mcap::Compression::Zstd, bool force = false, uint64_t chunk_size = 256,
+      bool grouped = false, bool no_index = false, bool no_crc = false) {
     mcap::McapWriter writer;
     mcap::McapWriterOptions options("");
     options.compression = compression;
     options.forceCompression = force;
+    options.noMessageIndex = no_index;
+    options.noChunkCRC = no_crc;
     options.chunkSize = chunk_size;
     ASSERT_TRUE(writer.open(path_, options).ok());
 
@@ -126,7 +130,16 @@ class MessageByteStoreTest : public ::testing::Test {
     for (uint32_t i = 0; i < 12; ++i) {
       const mcap::Timestamp ts = 1'000'000'000ULL + i * 1'000'000ULL;
       emit(channel_a_, seq++, ts);
-      emit(channel_b_, seq++, ts);
+      if (!grouped) {
+        emit(channel_b_, seq++, ts);
+      }
+    }
+    if (grouped) {
+      writer.closeLastChunk();
+      for (uint32_t i = 0; i < 12; ++i) {
+        // Deliberately descending inside each chunk to distinguish byte order from log time.
+        emit(channel_b_, seq++, 1'000'000'000ULL + (11 - i) * 1'000'000ULL);
+      }
     }
     // Deliberate collision: two messages on channel A sharing one logTime, with
     // different payloads. Exercises the within-chunk third key element.
@@ -184,6 +197,368 @@ class MessageByteStoreTest : public ::testing::Test {
   mcap::ChannelId channel_a_ = 0;
   mcap::ChannelId channel_b_ = 0;
 };
+
+using Order = mcap::ReadMessageOptions::ReadOrder;
+using MessageKey = std::tuple<mcap::ChannelId, mcap::Timestamp, uint32_t, mcap::ByteArray, mcap::RecordOffset>;
+
+template <typename View>
+std::vector<MessageKey> messageKeys(View&& view) {
+  std::vector<MessageKey> keys;
+  for (const auto& item : view) {
+    const auto& m = item.message;
+    keys.emplace_back(
+        m.channelId, m.logTime, m.sequence, mcap::ByteArray(m.data, m.data + m.dataSize), item.messageOffset);
+  }
+  return keys;
+}
+
+struct CountingSource : mcap::IReadable {
+  mcap::ConcurrentFileReader file;
+  std::atomic<uint64_t> reads{0};
+  std::atomic<uint64_t> direct{0};
+  uint64_t direct_min_size = 0;
+  bool short_read = false;
+  uint64_t size() const override {
+    return file.size();
+  }
+  bool supportsConcurrentRead() const override {
+    return true;
+  }
+  uint64_t read(std::byte** data, uint64_t offset, uint64_t length) override {
+    ++reads;
+    return file.read(data, offset, length);
+  }
+  uint64_t readInto(std::byte* data, uint64_t offset, uint64_t length) override {
+    if (length >= direct_min_size) {
+      ++direct;
+      if (short_read) {
+        --length;
+      }
+    }
+    return file.readInto(data, offset, length);
+  }
+};
+
+TEST_F(MessageByteStoreTest, StaleSummarySizeDoesNotTruncateLaterChunks) {
+  writeManyChunkFixture(path_, 5, 3000);
+  mcap::ParallelReader reader;
+  ASSERT_TRUE(reader.open(path_).ok());
+  ASSERT_EQ(reader.chunkIndexes().size(), 5u);
+  auto& chunk = const_cast<mcap::ChunkIndex&>(reader.chunkIndexes()[2]);
+  --chunk.uncompressedSize;
+  auto fail = [](const auto& status) { ADD_FAILURE() << status.message; };
+  EXPECT_EQ(messageKeys(reader.readMessages(fail, {})).size(), 5u);
+}
+
+TEST_F(MessageByteStoreTest, AdjacentChunksShareReadsAndPreserveSequence) {
+  writeManyChunkFixture(path_, 96, 3000);
+  CountingSource source;
+  ASSERT_TRUE(source.file.open(path_).ok());
+  mcap::ParallelReader reader;
+  ASSERT_TRUE(reader.open(source).ok());
+  auto fail = [](const auto& status) { ADD_FAILURE() << status.message; };
+  for (auto order : {Order::LogTimeOrder, Order::FileOrder, Order::ReverseLogTimeOrder}) {
+    mcap::ParallelReadOptions opts;
+    opts.read.readOrder = order;
+    opts.maxBytesInFlight = 1024 * 1024;
+    source.reads = 0;
+    auto keys = messageKeys(reader.readMessages(fail, opts));
+    ASSERT_EQ(keys.size(), 96u);
+    EXPECT_LT(source.reads.load(), 96u);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      EXPECT_EQ(std::get<2>(keys[i]), order == Order::ReverseLogTimeOrder ? 95 - i : i);
+    }
+  }
+}
+
+TEST_F(MessageByteStoreTest, FileOrderSkipsUnselectedChunksButRecoveryReadsThem) {
+  writeFixture(mcap::Compression::None, false, 256, true);
+  CountingSource source;
+  ASSERT_TRUE(source.file.open(path_).ok());
+  mcap::ParallelReader reader;
+  ASSERT_TRUE(reader.open(source).ok());
+  auto fail = [](const auto& status) { ADD_FAILURE() << status.message; };
+  mcap::ReadMessageOptions opts;
+  opts.topicFilter = [](auto name) { return name == "/topic/a"; };
+  source.reads = 0;
+  auto keys = messageKeys(reader.reader().readMessages(fail, opts));
+  ASSERT_EQ(keys.size(), 14u);
+  const auto filtered = source.reads.load();
+  source.reads = 0;
+  opts.skipUnselectedChunks = false;
+  EXPECT_EQ(messageKeys(reader.reader().readMessages(fail, opts)), keys);
+  EXPECT_GT(source.reads.load(), filtered);
+}
+
+TEST_F(MessageByteStoreTest, FilterKeepsSchemaFromEarlierUnselectedChunk) {
+  mcap::McapWriter writer;
+  mcap::McapWriterOptions options("");
+  options.noRepeatedSchemas = true;
+  ASSERT_TRUE(writer.open(path_, options).ok());
+  mcap::Schema schema("test/Raw", "raw", mcap::ByteArray{});
+  writer.addSchema(schema);
+  for (const auto* topic : {"/a", "/b"}) {
+    mcap::Channel channel(topic, "raw", schema.id);
+    writer.addChannel(channel);
+    mcap::Message message{};
+    message.channelId = channel.id;
+    message.logTime = channel.id;
+    const std::byte value{42};
+    message.data = &value;
+    message.dataSize = 1;
+    ASSERT_TRUE(writer.write(message).ok());
+    writer.closeLastChunk();
+  }
+  writer.close();
+  mcap::McapReader reader;
+  ASSERT_TRUE(reader.open(path_).ok());
+  ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+  ASSERT_TRUE(reader.schemas().empty());
+  mcap::ReadMessageOptions opts;
+  opts.topicFilter = [](auto name) { return name == "/b"; };
+  auto fail = [](const auto& status) { ADD_FAILURE() << status.message; };
+  EXPECT_EQ(messageKeys(reader.readMessages(fail, opts)).size(), 1u);
+}
+
+TEST_F(MessageByteStoreTest, RawSingleMessageTransfersStorageAndRejectsShortReads) {
+  constexpr size_t size = 300000;
+  {
+    mcap::McapWriter writer;
+    mcap::McapWriterOptions options("");
+    options.compression = mcap::Compression::None;
+    options.chunkSize = size;
+    ASSERT_TRUE(writer.open(path_, options).ok());
+    mcap::Channel channel("/raw", "raw", 0);
+    writer.addChannel(channel);
+    mcap::ByteArray bytes(size, std::byte{42});
+    mcap::Message message{};
+    message.channelId = channel.id;
+    message.dataSize = bytes.size();
+    message.data = bytes.data();
+    ASSERT_TRUE(writer.write(message).ok());
+    writer.close();
+    ASSERT_TRUE(writer.status().ok());
+  }
+  CountingSource source;
+  // The writer also emits a definition-only chunk. Count and truncate only the payload read.
+  source.direct_min_size = size;
+  ASSERT_TRUE(source.file.open(path_).ok());
+  mcap::ParallelReader reader;
+  ASSERT_TRUE(reader.open(source).ok());
+  mcap::MessageByteStore store;
+  store.init(path_, reader.chunkIndexes());
+  mcap::Status problem;
+  auto report = [&](const mcap::Status& s) { problem = s; };
+  {
+    auto view = reader.readMessages(report, {});
+    auto it = view.begin();
+    ASSERT_NE(it, view.end());
+    auto bytes = store.makeFetcher(it, *it)();
+    ASSERT_EQ(bytes.data, it->message.data);
+    ASSERT_EQ(bytes.size, size);
+    ++it;
+    EXPECT_EQ(it, view.end());
+    EXPECT_EQ(view.stats().liveDecompressedBytes.load(), 0);
+    EXPECT_EQ(bytes.data[size - 1], std::byte{42});
+  }
+  EXPECT_TRUE(problem.ok());
+  EXPECT_EQ(source.direct.load(), 1u);
+  source.short_read = true;
+  EXPECT_TRUE(messageKeys(reader.readMessages(report, {})).empty());
+  EXPECT_EQ(problem.code, mcap::StatusCode::ReadFailed);
+}
+
+TEST_F(MessageByteStoreTest, ParallelOrdersMatchSerialWithOverlappingChunks) {
+  for (bool no_index : {false, true}) {
+    for (auto codec : {mcap::Compression::None, mcap::Compression::Lz4, mcap::Compression::Zstd}) {
+      writeFixture(codec, codec != mcap::Compression::None, 256, true, no_index);
+      mcap::ParallelReader reader;
+      ASSERT_TRUE(reader.open(path_).ok());
+      ASSERT_GT(reader.chunkIndexes().size(), 1u);
+      auto fail = [](const mcap::Status& s) { ADD_FAILURE() << s.message; };
+      for (auto order : {Order::FileOrder, Order::LogTimeOrder, Order::ReverseLogTimeOrder}) {
+        mcap::ParallelReadOptions opts;
+        opts.read.readOrder = order;
+        opts.threadCount = 2;
+        for (bool filtered : {false, true}) {
+          if (filtered) {
+            opts.read.topicFilter = [](auto topic) { return topic == "/topic/a"; };
+            opts.read.startTime = 1'003'000'000;
+            opts.read.endTime = 1'008'000'000;
+          }
+          const auto expected = messageKeys(reader.reader().readMessages(fail, opts.read));
+          ASSERT_EQ(expected.size(), filtered ? 5u : 26u);
+          EXPECT_EQ(messageKeys(reader.readMessages(fail, opts)), expected);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(MessageByteStoreTest, DeferredFetchWithoutMessageIndexes) {
+  writeFixture(mcap::Compression::Zstd, true, 256, true, true);
+  mcap::MessageByteStore store;
+  auto items = collect(store, false);
+  ASSERT_EQ(items.size(), 26u);
+  for (const auto& item : items) {
+    const auto bytes = item.fetcher();
+    ASSERT_NE(bytes.data, nullptr);
+    ASSERT_EQ(bytes.size, item.expected.size());
+    EXPECT_EQ(std::memcmp(bytes.data, item.expected.data(), bytes.size), 0);
+  }
+}
+
+TEST_F(MessageByteStoreTest, BothIndexedReadersRejectZeroLengthWithChannelOffsets) {
+  mcap::ParallelReader reader;
+  ASSERT_TRUE(reader.open(path_).ok());
+  ASSERT_GT(reader.chunkIndexes().size(), 1u);
+  // Simulate inconsistent summary metadata after parsing, leaving the data records intact.
+  auto& chunk = const_cast<mcap::ChunkIndex&>(reader.chunkIndexes().front());
+  ASSERT_FALSE(chunk.messageIndexOffsets.empty());
+  chunk.messageIndexLength = 0;
+  mcap::ParallelReadOptions opts;
+  opts.read.readOrder = Order::LogTimeOrder;
+  mcap::Status problem;
+  auto report = [&](const mcap::Status& s) { problem = s; };
+  EXPECT_TRUE(messageKeys(reader.reader().readMessages(report, opts.read)).empty());
+  EXPECT_EQ(problem.code, mcap::StatusCode::InvalidRecord);
+  problem = {};
+  EXPECT_TRUE(messageKeys(reader.readMessages(report, opts)).empty());
+  EXPECT_EQ(problem.code, mcap::StatusCode::InvalidRecord);
+}
+
+TEST_F(MessageByteStoreTest, FileOrderReleasesCompletedChunkBeforeSchedulingAnother) {
+  writeManyChunkFixture(path_, 16, 3000);
+  mcap::ParallelReader reader;
+  ASSERT_TRUE(reader.open(path_).ok());
+  mcap::ParallelReadOptions opts;
+  opts.read.readOrder = Order::FileOrder;
+  opts.capPolicy = mcap::MemoryCapPolicy::Strict;
+  for (const auto& ci : reader.chunkIndexes()) {
+    opts.maxBytesInFlight = std::max(opts.maxBytesInFlight, ci.uncompressedSize);
+  }
+  auto messages = reader.readMessages([](const auto& s) { ADD_FAILURE() << s.message; }, opts);
+  EXPECT_EQ(messageKeys(messages).size(), 16u);
+  EXPECT_LE(messages.stats().peakDecompressedBytes.load(), static_cast<int64_t>(opts.maxBytesInFlight));
+}
+
+TEST_F(MessageByteStoreTest, MissingMessageIndexesAndDamagedMiddleChunkStillDeliverLaterMessages) {
+  for (auto codec : {mcap::Compression::None, mcap::Compression::Zstd}) {
+    writeFixture(codec, true, 256, true, true, true);
+    uint64_t start;
+    {
+      // Windows prohibits opening the fixture for writing while the reader holds it.
+      mcap::ParallelReader reader;
+      ASSERT_TRUE(reader.open(path_).ok());
+      const auto& chunks = reader.chunkIndexes();
+      ASSERT_GT(chunks.size(), 3u);
+      const auto& middle = chunks[chunks.size() / 2];
+      start = middle.chunkStartOffset + middle.chunkLength - middle.compressedSize;
+    }
+    {
+      std::fstream file(path_, std::ios::binary | std::ios::in | std::ios::out);
+      ASSERT_TRUE(file.is_open());
+      file.seekp(static_cast<std::streamoff>(start));
+      file.put(static_cast<char>(mcap::OpCode::Header));
+      file.close();
+      ASSERT_TRUE(file.good());
+    }
+    mcap::ParallelReader reader;
+    ASSERT_TRUE(reader.open(path_).ok());
+    const auto& chunks = reader.chunkIndexes();
+    ASSERT_GT(chunks.size(), 3u);
+    mcap::ParallelReadOptions opts;
+    opts.read.readOrder = Order::LogTimeOrder;
+    int errors = 0;
+    auto report = [&](const mcap::Status&) { ++errors; };
+    const auto keys = messageKeys(reader.readMessages(report, opts));
+    EXPECT_EQ(errors, 1);
+    EXPECT_EQ(keys, messageKeys(reader.reader().readMessages(report, opts.read)));
+    EXPECT_EQ(errors, 2);
+    EXPECT_TRUE(std::any_of(keys.begin(), keys.end(), [&](const auto& key) {
+      return std::get<4>(key).chunkOffset == chunks.back().chunkStartOffset;
+    }));
+  }
+}
+
+TEST_F(MessageByteStoreTest, BadMiddleChunkDoesNotHideLaterMessages) {
+  writeManyChunkFixture(path_, 5, 3000);
+  uint64_t offset;
+  {
+    mcap::ParallelReader reader;
+    ASSERT_TRUE(reader.open(path_).ok());
+    ASSERT_EQ(reader.chunkIndexes().size(), 5u);
+    offset = reader.chunkIndexes()[2].chunkStartOffset + 9 + 24;  // uncompressed CRC
+  }
+  {
+    std::fstream file(path_, std::ios::binary | std::ios::in | std::ios::out);
+    file.seekg(static_cast<std::streamoff>(offset));
+    const int byte = file.get();
+    ASSERT_NE(byte, EOF);
+    file.seekp(static_cast<std::streamoff>(offset));
+    file.put(static_cast<char>(byte ^ 1));
+    ASSERT_TRUE(file.good());
+  }
+  mcap::ParallelReader reader;
+  ASSERT_TRUE(reader.open(path_).ok());
+  mcap::ParallelReadOptions opts;
+  opts.read.readOrder = Order::LogTimeOrder;
+  int errors = 0;
+  auto report = [&](const mcap::Status& s) {
+    EXPECT_EQ(s.code, mcap::StatusCode::InvalidCrc);
+    ++errors;
+  };
+  auto view = reader.readMessages(report, opts);
+  const auto keys = messageKeys(view);
+  ASSERT_EQ(keys.size(), 4u);
+  EXPECT_EQ(std::get<2>(keys.back()), 4u);
+  EXPECT_EQ(errors, 1);
+  EXPECT_EQ(view.status().code, mcap::StatusCode::InvalidCrc);
+  EXPECT_EQ(messageKeys(reader.reader().readMessages(report, opts.read)), keys);
+  EXPECT_EQ(errors, 2);
+  opts.read.readOrder = Order::FileOrder;
+  EXPECT_EQ(messageKeys(reader.reader().readMessages(report, opts.read)), keys);
+  EXPECT_EQ(errors, 3);
+  ASSERT_TRUE(reader.reader().readSummary(mcap::ReadSummaryMethod::ForceScan, report).ok());
+  EXPECT_EQ(errors, 4);
+  EXPECT_EQ(reader.reader().statistics()->messageCount, 4u);
+}
+
+TEST_F(MessageByteStoreTest, RejectsDamagedChunkOnIndexedScanAndColdReads) {
+  for (auto codec : {mcap::Compression::None, mcap::Compression::Lz4, mcap::Compression::Zstd}) {
+    writeFixture(codec, codec != mcap::Compression::None, 1024 * 1024);
+    mcap::MessageByteStore store;
+    auto items = collect(store, false);
+    ASSERT_EQ(items.size(), 26u);
+    {
+      // Flip a payload bit for raw records, or damage the stored CRC independently of the codec.
+      const auto offset = items.front().chunk_start +
+                          (codec == mcap::Compression::None ? 9 + 40 + items.front().within_chunk + 9 + 22 : 9 + 24);
+      std::fstream file(path_, std::ios::binary | std::ios::in | std::ios::out);
+      file.seekg(static_cast<std::streamoff>(offset));
+      const int byte = file.get();
+      ASSERT_NE(byte, EOF);
+      file.seekp(static_cast<std::streamoff>(offset));
+      file.put(static_cast<char>(byte ^ 1));
+      ASSERT_TRUE(file.good());
+    }
+    EXPECT_EQ(items.front().fetcher().data, nullptr);
+    mcap::ParallelReader reader;
+    ASSERT_TRUE(reader.open(path_).ok());
+    mcap::Status problem;
+    auto report = [&](const mcap::Status& s) { problem = s; };
+    mcap::ParallelReadOptions opts;
+    for (auto order : {Order::FileOrder, Order::LogTimeOrder}) {
+      opts.read.readOrder = order;
+      problem = {};
+      EXPECT_TRUE(messageKeys(reader.reader().readMessages(report, opts.read)).empty());
+      EXPECT_EQ(problem.code, mcap::StatusCode::InvalidCrc);
+      problem = {};
+      EXPECT_TRUE(messageKeys(reader.readMessages(report, opts)).empty());
+      EXPECT_EQ(problem.code, mcap::StatusCode::InvalidCrc);
+    }
+  }
+}
 
 TEST_F(MessageByteStoreTest, HotPathReturnsMessageCopy) {
   mcap::MessageByteStore store;
@@ -499,7 +874,7 @@ TEST_F(MessageByteStoreTest, RetainingEveryMessageKeepsResidencyBounded) {
         first_expected.assign(p, p + it->message.dataSize);
       }
       chunks.push_back(it.currentBuffer());
-      mcap::ByteView v = store.makeFetcher(it, *it)();  // hot copy, retained for the whole run
+      mcap::ByteView v = store.makeFetcher(it, *it)();  // retained for the whole run
       ASSERT_NE(v.data, nullptr);
       total_payload += v.size;
       held.push_back(std::move(v));
@@ -520,7 +895,7 @@ TEST_F(MessageByteStoreTest, RetainingEveryMessageKeepsResidencyBounded) {
     }
   }
   EXPECT_EQ(pinned, 0u) << pinned << " chunk(s) still pinned by retained hot views";
-  // The retained copies are still the right bytes after their chunks are gone.
+  // The retained payloads are still the right bytes after their chunks are gone.
   ASSERT_EQ(held.front().size, first_expected.size());
   EXPECT_EQ(0, std::memcmp(held.front().data, first_expected.data(), held.front().size));
 }

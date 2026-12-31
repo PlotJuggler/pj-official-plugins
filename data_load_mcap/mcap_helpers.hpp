@@ -19,27 +19,6 @@
 
 namespace PJ::McapHelpers {
 
-/// True when the recording cannot be replayed in log-time order.
-///
-/// LogTimeOrder needs Message Index records, which are separate from Chunk Index records: a chunked recording can
-/// carry chunk indexes and no message indexes, and chunkIndexes().empty() detects neither case:
-///   * the file was written with McapWriterOptions::noMessageIndex = true (valid, produced by real recorders);
-///   * the summary was unusable (damaged footer, writer killed mid-write), so readSummary() fell back to a sequential
-///     scan, which synthesizes chunk indexes with messageIndexLength == 0 (a scan cannot recover message indexes).
-/// LogTimeOrder then fails with NoMessageIndexesAvailable and delivers zero messages, so callers must fall back to
-/// FileOrder. Mirrors the reader's own guard.
-///
-/// all_of, NOT any_of: a chunk can legitimately have messageIndexLength == 0 while its neighbours do not. McapWriter
-/// emits the Schema and Channel records of a new channel into the CURRENT chunk before checking for overflow, so the
-/// chunk it then flushes can hold nothing but those records; it has no messages, so the parallel planner skipping it
-/// loses nothing, while any_of would drop such files to serial FileOrder. The genuinely lossy shape (message-bearing
-/// chunks without indexes next to indexed ones) needs noMessageIndex to vary per chunk, which McapWriter cannot do.
-inline bool lacksMessageIndexes(const std::vector<mcap::ChunkIndex>& chunk_indexes) {
-  return chunk_indexes.empty() || std::all_of(
-                                      chunk_indexes.begin(), chunk_indexes.end(),
-                                      [](const mcap::ChunkIndex& ci) { return ci.messageIndexLength == 0; });
-}
-
 /// The MCAP spec's "no schema" sentinel. Schema ids are 1-based, so 0 is not a broken reference: the payload is
 /// self-describing and the parser is chosen from the channel's message encoding alone (schemaless JSON is the common
 /// case). Shared by the dialog's channel filter and the source's binding loop so they agree on what is importable.
@@ -47,10 +26,10 @@ inline bool isSchemaless(mcap::SchemaId schema_id) {
   return schema_id == 0;
 }
 
-/// True when a reader problem actually ends the scan. LinearMessageView::onMessage reports InvalidChannelId /
+/// True when a reader problem makes the import incomplete. LinearMessageView::onMessage reports InvalidChannelId /
 /// InvalidSchemaId per message and keeps iterating, so one stray record with an unknown channel must not be reported as
-/// "the file was only partially recovered". Everything else (decompression failures, truncated records, parse errors)
-/// stops the read for good.
+/// "the file was only partially recovered". A skipped chunk with a bad CRC counts as a partial read even when the
+/// reader goes on to recover later chunks.
 inline bool problemIsTerminal(mcap::StatusCode code) {
   return code != mcap::StatusCode::InvalidChannelId && code != mcap::StatusCode::InvalidSchemaId;
 }
@@ -88,10 +67,7 @@ inline ImportOutcome classifyImportOutcome(
 
 /// True when a failed indexed read is worth retrying as a serial file-order scan.
 ///
-/// A summary can advertise Message Index records that turn out to be unreadable (truncated, or corrupt after an
-/// interrupted write): the indexed reader then dies having produced nothing, while a file-order scan, which never
-/// consults message indexes, could still recover every message. lacksMessageIndexes() cannot predict this: it only
-/// sees what the summary CLAIMS.
+/// A serial scan can recover messages when a damaged chunk index prevents planning.
 ///
 /// Safe only when the first attempt delivered nothing at all: an accepted message would be re-ingested as a duplicate,
 /// and a merely rejected one means the host is refusing the data, which another read order will not fix. A cancelled
@@ -257,10 +233,9 @@ inline void populateSummaryFromReader(const mcap::McapReader& reader, McapSummar
 }
 
 /// Schemas, channels and statistics of an opened file: all the import dialog needs, on the GUI thread.
-/// readSummary() parses every ChunkIndex and builds an interval tree over them, about half a second for
-/// a bag with 300k chunks, so the SummaryOffset records are tried first. The full read, with its fallback
-/// scan, runs whenever readSelectiveSummary() fails: no summary, no SummaryOffset section, no Statistics,
-/// or a summary whose groups are damaged or incomplete.
+/// readSummary() parses every ChunkIndex, so the SummaryOffset records are tried first. The full read, with its
+/// fallback scan, runs whenever readSelectiveSummary() fails: no summary, no SummaryOffset section, no Statistics, or a
+/// summary whose groups are damaged or incomplete.
 inline mcap::Status readChannelSummary(mcap::McapReader& reader, McapSummaryInfo& info) {
   info = {};
   if (mcap::IReadable* source = reader.dataSource(); source != nullptr && readSelectiveSummary(*source, info).ok()) {

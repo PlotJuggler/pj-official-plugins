@@ -3,11 +3,13 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <mcap/writer.hpp>
+#include <random>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -213,6 +215,163 @@ std::pair<uint64_t, uint64_t> chunkIndexGroup(const std::vector<uint8_t>& data) 
   ADD_FAILURE() << "no ChunkIndex SummaryOffset";
   return {0, 0};
 }
+
+TEST(McapCrcTest, MatchesIeeeCheckValueAndBytewiseUpdatesAtDispatchBoundaries) {
+  using namespace mcap::internal;
+  const auto* check = reinterpret_cast<const std::byte*>("123456789");
+  EXPECT_EQ(crc32Final(crc32Update(CRC32_INIT, check, 9)), 0xcbf43926u);
+
+  // The byte-at-a-time path is independent of CPU dispatch. Vary start alignment,
+  // residual lengths and initial state, including incremental writer updates.
+  std::array<std::byte, 4096 + 16> data{};
+  std::mt19937 generator(456);
+  for (auto& byte : data) {
+    byte = static_cast<std::byte>(generator() & 255);
+  }
+  for (size_t alignment = 0; alignment < 16; ++alignment) {
+    const auto* start = data.data() + alignment;
+    uint32_t reference = CRC32_INIT;
+    for (size_t n = 0; n <= 4096; ++n) {
+      if (n != 0) {
+        reference = crc32Update(reference, start + n - 1, 1);
+      }
+      if (n <= 256 || n >= 4080) {
+        EXPECT_EQ(crc32Update(CRC32_INIT, start, n), reference);
+        const auto prefix = crc32Update(CRC32_INIT, start, n / 3);
+        EXPECT_EQ(crc32Update(prefix, start + n / 3, n - n / 3), reference);
+      }
+    }
+  }
+}
+
+TEST(McapReaderTest, ReadsFooterAndSummaryOnceAndKeepsInclusiveByteRange) {
+  const auto data = createTestMcap(200, true, true, [](auto& options) { options.chunkSize = 1; });
+  RecordingReadable source(data);
+  mcap::McapReader reader;
+  ASSERT_TRUE(reader.open(source).ok());
+  source.ranges.clear();
+  ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+  ASSERT_GE(reader.chunkIndexes().size(), 200u);
+  ASSERT_EQ(source.ranges.size(), 2u);
+  EXPECT_EQ(source.ranges.back(), std::make_pair(reader.footer()->summaryStart, reader.footer()->summaryOffsetStart));
+  const auto& chunk = reader.chunkIndexes().back();
+  EXPECT_EQ(
+      reader.byteRange(chunk.messageStartTime, chunk.messageStartTime),
+      std::make_pair(chunk.chunkStartOffset, chunk.chunkStartOffset + chunk.chunkLength));
+  EXPECT_EQ(reader.byteRange(chunk.messageEndTime + 1), std::make_pair(uint64_t{0}, uint64_t{0}));
+}
+
+TEST(McapReaderTest, LogTimeReadIgnoresDamagedMessageIndexRecords) {
+  auto data = createTestMcap(50);
+  MemoryReadable source(data);
+  mcap::McapReader reader;
+  ASSERT_TRUE(reader.open(source).ok());
+  ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+  const auto& chunk = reader.chunkIndexes().front();
+  const auto index = chunk.chunkStartOffset + chunk.chunkLength;
+  ASSERT_EQ(data.at(index), static_cast<uint8_t>(mcap::OpCode::MessageIndex));
+  std::fill_n(data.data() + index + 1, 8, 0xff);
+  mcap::ReadMessageOptions opts;
+  opts.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+  mcap::Status problem;
+  auto messages = reader.readMessages([&](const auto& status) { problem = status; }, opts);
+  uint32_t count = 0;
+  for (const auto& item : messages) {
+    EXPECT_EQ(item.message.sequence, count++);
+  }
+  EXPECT_EQ(count, 50u);
+  EXPECT_TRUE(problem.ok());
+}
+
+TEST(McapReaderTest, UnknownChannelIsAnErrorEvenWhenTopicFilterSelectsNothing) {
+  auto data = createTestMcap();
+  const auto [start, end] = chunkIndexGroup(data);
+  // ChunkIndex header, four uint64 fields, then the length-prefixed channel map.
+  const auto first_id = start + 9 + 4 * 8 + 4;
+  ASSERT_LT(first_id, end);
+  data.at(first_id) = 99;
+  MemoryReadable source(data);
+  mcap::McapReader reader;
+  ASSERT_TRUE(reader.open(source).ok());
+  ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+  mcap::ReadMessageOptions opts;
+  opts.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+  opts.topicFilter = [](auto) { return false; };
+  mcap::Status problem;
+  auto messages = reader.readMessages([&](const auto& status) { problem = status; }, opts);
+  EXPECT_TRUE(messages.begin() == messages.end());
+  EXPECT_EQ(problem.code, mcap::StatusCode::InvalidChannelId);
+}
+
+TEST(McapReaderTest, BadNestedOpcodeDoesNotDiscardLaterMessages) {
+  auto data = createTestMcap(3, true, true, [](auto& opts) { opts.noChunkCRC = true; });
+  MemoryReadable source(data);
+  mcap::McapReader reader;
+  ASSERT_TRUE(reader.open(source).ok());
+  ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+  const auto& chunk = reader.chunkIndexes().front();
+  mcap::Record record;
+  ASSERT_TRUE(mcap::McapReader::ReadRecord(source, chunk.chunkStartOffset + chunk.chunkLength, &record).ok());
+  mcap::MessageIndex index;
+  ASSERT_TRUE(mcap::McapReader::ParseMessageIndex(record, &index).ok());
+  ASSERT_EQ(index.records.size(), 3u);
+  const auto records = chunk.chunkStartOffset + chunk.chunkLength - chunk.compressedSize;
+  data.at(records + index.records[1].second) = static_cast<uint8_t>(mcap::OpCode::Header);
+  std::vector<uint32_t> sequences;
+  int errors = 0;
+  auto report = [&](const mcap::Status& s) {
+    EXPECT_EQ(s.code, mcap::StatusCode::InvalidOpCode);
+    ++errors;
+  };
+  for (const auto& item : reader.readMessages(report)) {
+    sequences.push_back(item.message.sequence);
+  }
+  EXPECT_EQ(errors, 1);
+  EXPECT_EQ(sequences, (std::vector<uint32_t>{0, 2}));
+}
+
+TEST(McapReaderTest, ZeroCrcMeansUnchecked) {
+  auto data = createTestMcap(10, true, true, [](auto& opts) { opts.noChunkCRC = true; });
+  MemoryReadable source(data);
+  mcap::McapReader reader;
+  ASSERT_TRUE(reader.open(source).ok());
+  size_t count = 0;
+  for (const auto& item : reader.readMessages([](const auto& s) { ADD_FAILURE() << s.message; })) {
+    EXPECT_EQ(item.message.sequence, count++);
+  }
+  EXPECT_EQ(count, 10u);
+}
+
+TEST(McapWriterTest, RetainsFinalFlushFailureUntilReopened) {
+  struct FailedSync : std::stringbuf {
+    int sync() override {
+      return -1;
+    }
+  } sink;
+  std::ostream output(&sink);
+  std::ostringstream good;
+  mcap::McapWriter writer;
+  const mcap::McapWriterOptions options("");
+  writer.open(output, options);
+  ASSERT_TRUE(writer.status().ok());
+  writer.close();
+  EXPECT_EQ(writer.status().code, mcap::StatusCode::WriteFailed);
+  writer.open(good, options);
+  writer.close();
+  EXPECT_TRUE(writer.status().ok());
+}
+
+#ifdef __linux__
+TEST(McapWriterTest, ReportsFullDeviceAfterBufferedWrites) {
+  mcap::McapWriter writer;
+  if (!std::filesystem::exists("/dev/full")) {
+    GTEST_SKIP();
+  }
+  ASSERT_TRUE(writer.open("/dev/full", mcap::McapWriterOptions("")).ok());
+  writer.close();
+  EXPECT_EQ(writer.status().code, mcap::StatusCode::WriteFailed);
+}
+#endif
 
 // The dialog needs schemas, channels and counts only: parsing the chunk indexes of a bag with one chunk per message
 // (300k of them) would freeze the GUI for half a second per call.
@@ -558,10 +717,92 @@ TEST(McapHelpersTest, EmptyMcap) {
   EXPECT_EQ(stats->messageCount, 0u);
 }
 
-// Message-index detection: LogTimeOrder requires Message Index records, and two recordings lack them while still
-// reporting a non-empty chunkIndexes() list: a valid file written with McapWriterOptions::noMessageIndex = true, and
-// any file whose summary was reconstructed by a fallback scan (synthesized chunk indexes always carry
-// messageIndexLength == 0). "Are there chunk indexes?" answers neither; getting it wrong imports zero messages.
+TEST(McapReaderTest, RecoveryIgnoresDamagedChunkRange) {
+  auto data = createTestMcap(100);
+  MemoryReadable source(data);
+  mcap::McapReader reader;
+  ASSERT_TRUE(reader.open(source).ok());
+  ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+  auto& chunk = const_cast<mcap::ChunkIndex&>(reader.chunkIndexes().front());
+  ++chunk.chunkStartOffset;
+  mcap::ReadMessageOptions opts;
+  opts.readOrder = mcap::ReadMessageOptions::ReadOrder::FileOrder;
+  opts.skipUnselectedChunks = false;
+  size_t delivered = 0;
+  auto fail = [](const auto& status) { ADD_FAILURE() << status.message; };
+  for (const auto& item : reader.readMessages(fail, opts)) {
+    EXPECT_EQ(item.message.sequence, delivered++);
+  }
+  EXPECT_EQ(delivered, 100u);
+}
+
+TEST(McapReaderTest, FullFileScanChecksFooterAfterDeliveringMessages) {
+  for (int damage = 0; damage < 5; ++damage) {
+    SCOPED_TRACE(damage);
+    auto data = createTestMcap(10, false, true, [](auto& opts) { opts.noSummary = true; });
+    if (damage == 1) {
+      data.back() ^= 1;
+    }
+    if (damage == 2) {
+      data.pop_back();
+    }
+    if (damage == 3) {
+      data.push_back(0);
+    }
+    if (damage == 4) {
+      data.resize(data.size() - mcap::internal::FooterLength);
+    }
+    MemoryReadable source(data);
+    mcap::McapReader reader;
+    ASSERT_TRUE(reader.open(source).ok());
+    size_t delivered = 0;
+    std::vector<mcap::StatusCode> problems;
+    for (const auto& item : reader.readMessages([&](const auto& status) {
+           EXPECT_EQ(delivered, 10u);
+           problems.push_back(status.code);
+         })) {
+      EXPECT_FALSE(item.messageOffset.chunkOffset.has_value());
+      EXPECT_EQ(data.at(item.messageOffset.offset), static_cast<uint8_t>(mcap::OpCode::Message));
+      ++delivered;
+    }
+    EXPECT_EQ(delivered, 10u);
+    mcap::TypedRecordReader records(source, sizeof(mcap::Magic));
+    while (records.next()) {}
+    EXPECT_EQ(records.status().ok(), damage == 0);
+    if (!damage) {
+      EXPECT_TRUE(problems.empty());
+    } else {
+      ASSERT_EQ(problems.size(), 1u);
+      EXPECT_EQ(problems.front(), damage <= 2 ? mcap::StatusCode::MagicMismatch : mcap::StatusCode::InvalidFile);
+    }
+  }
+}
+
+TEST(McapReaderTest, LogTimeScanRejectsMalformedNestedLengths) {
+  for (uint64_t length : {uint64_t{21}, UINT64_MAX}) {
+    auto data = createTestMcap(3, true, false, [](auto& opts) { opts.noChunkCRC = true; });
+    MemoryReadable source(data);
+    mcap::McapReader reader;
+    ASSERT_TRUE(reader.open(source).ok());
+    ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+    const auto& chunk = reader.chunkIndexes().front();
+    auto view = reader.readMessages([](const auto& status) { ADD_FAILURE() << status.message; });
+    auto it = view.begin();
+    ASSERT_NE(it, view.end());
+    ASSERT_EQ(it->messageOffset.chunkOffset, chunk.chunkStartOffset);
+    const auto offset = chunk.chunkStartOffset + chunk.chunkLength - chunk.compressedSize + it->messageOffset.offset;
+    ASSERT_EQ(data.at(offset), static_cast<uint8_t>(mcap::OpCode::Message));
+    for (size_t i = 0; i < 8; ++i) {
+      data.at(offset + 1 + i) = static_cast<uint8_t>(length >> (8 * i));
+    }
+    mcap::ReadMessageOptions opts;
+    opts.readOrder = mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+    mcap::Status problem;
+    auto messages = reader.readMessages([&](const auto& status) { problem = status; }, opts);
+    EXPECT_TRUE(messages.begin() == messages.end());
+    EXPECT_EQ(problem.code, mcap::StatusCode::InvalidRecord);
+  }
+}
 
 // Messages actually delivered by an iteration in the given read order.
 uint64_t countDeliveredMessages(mcap::McapReader& reader, mcap::ReadMessageOptions::ReadOrder order) {
@@ -575,6 +816,67 @@ uint64_t countDeliveredMessages(mcap::McapReader& reader, mcap::ReadMessageOptio
   return count;
 }
 
+TEST(McapMessageIndexTest, ScannedIndexesIncludeChunkExtensionFields) {
+  auto data = createTestMcap(100, true, false);
+  MemoryReadable source(data);
+  mcap::McapReader reader;
+  ASSERT_TRUE(reader.open(source).ok());
+  ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+  ASSERT_GT(reader.chunkIndexes().size(), 2u);
+  const auto chunk = reader.chunkIndexes()[1];
+  const auto end = chunk.chunkStartOffset + chunk.chunkLength;
+  writeU64(data, chunk.chunkStartOffset + 1, chunk.chunkLength - 9 + 1);
+  data.insert(data.begin() + static_cast<std::ptrdiff_t>(end), uint8_t{0});
+  mcap::McapReader recovered;
+  ASSERT_TRUE(recovered.open(source).ok());
+  ASSERT_TRUE(recovered.readSummary(mcap::ReadSummaryMethod::ForceScan).ok());
+  ASSERT_GT(recovered.chunkIndexes().size(), 2u);
+  EXPECT_EQ(recovered.chunkIndexes()[1].chunkLength, chunk.chunkLength + 1);
+  EXPECT_EQ(countDeliveredMessages(recovered, mcap::ReadMessageOptions::ReadOrder::LogTimeOrder), 100u);
+}
+
+TEST(McapMessageIndexTest, CutFirstChunkReportsProblemWithoutRejectingEmptySplit) {
+  auto data = createTestMcap(100);
+  MemoryReadable source(data);
+  mcap::McapReader original;
+  ASSERT_TRUE(original.open(source).ok());
+  ASSERT_TRUE(original.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+  const auto& chunk = original.chunkIndexes().front();
+  data.resize(chunk.chunkStartOffset + chunk.chunkLength - 1);
+  mcap::McapReader recovered;
+  ASSERT_TRUE(recovered.open(source).ok());
+  mcap::Status problem;
+  ASSERT_TRUE(
+      recovered.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan, [&](const auto& status) { problem = status; })
+          .ok());
+  EXPECT_EQ(problem.code, mcap::StatusCode::InvalidRecord);
+  EXPECT_EQ(recovered.statistics()->messageCount, 0u);
+}
+
+TEST(McapMessageIndexTest, ScannedMixedFileKeepsStandaloneMessages) {
+  auto data = createTestMcap(100, true, false);
+  MemoryReadable source(data);
+  mcap::McapReader reader;
+  ASSERT_TRUE(reader.open(source).ok());
+  ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+  const auto& last = reader.chunkIndexes().back();
+  const auto end = last.chunkStartOffset + last.chunkLength;
+  auto view = reader.readMessages([](const auto& status) { ADD_FAILURE() << status.message; });
+  auto it = view.begin();
+  ASSERT_NE(it, view.end());
+  const auto& first = reader.chunkIndexes().front();
+  const auto start = first.chunkStartOffset + first.chunkLength - first.compressedSize + it->messageOffset.offset;
+  const auto length = 9 + readU64(data, start + 1);
+  const std::vector<uint8_t> standalone(data.data() + start, data.data() + start + length);
+  data.insert(data.begin() + static_cast<std::ptrdiff_t>(end), standalone.begin(), standalone.end());
+  mcap::McapReader recovered;
+  ASSERT_TRUE(recovered.open(source).ok());
+  ASSERT_TRUE(recovered.readSummary(mcap::ReadSummaryMethod::ForceScan).ok());
+  EXPECT_FALSE(recovered.canReadInLogTimeOrder());
+  EXPECT_EQ(countDeliveredMessages(recovered, mcap::ReadMessageOptions::ReadOrder::FileOrder), 101u);
+  EXPECT_EQ(countDeliveredMessages(recovered, mcap::ReadMessageOptions::ReadOrder::LogTimeOrder), 0u);
+}
+
 TEST(McapMessageIndexTest, UnchunkedRecordingLacksMessageIndexes) {
   auto data = createTestMcap(/*message_count=*/10, /*chunked=*/false);
   MemoryReadable readable(data);
@@ -583,7 +885,7 @@ TEST(McapMessageIndexTest, UnchunkedRecordingLacksMessageIndexes) {
   ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan).ok());
 
   EXPECT_TRUE(reader.chunkIndexes().empty());
-  EXPECT_TRUE(lacksMessageIndexes(reader.chunkIndexes()));
+  EXPECT_FALSE(reader.canReadInLogTimeOrder());
 }
 
 TEST(McapMessageIndexTest, ChunkedRecordingWithIndexesHasThem) {
@@ -594,13 +896,11 @@ TEST(McapMessageIndexTest, ChunkedRecordingWithIndexesHasThem) {
   ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan).ok());
 
   ASSERT_FALSE(reader.chunkIndexes().empty());
-  EXPECT_FALSE(lacksMessageIndexes(reader.chunkIndexes()));
+  EXPECT_TRUE(reader.canReadInLogTimeOrder());
   // Healthy indexed recordings keep the fast path.
   EXPECT_EQ(countDeliveredMessages(reader, mcap::ReadMessageOptions::ReadOrder::LogTimeOrder), 400u);
 }
 
-// A valid, undamaged recording that opted out of message indexes: chunkIndexes() is non-empty, so an "is it empty?"
-// test wrongly concludes log-time replay is possible.
 TEST(McapMessageIndexTest, ValidRecordingWrittenWithoutMessageIndexes) {
   auto data = createTestMcap(/*message_count=*/400, /*chunked=*/true, /*with_message_index=*/false);
   MemoryReadable readable(data);
@@ -609,7 +909,8 @@ TEST(McapMessageIndexTest, ValidRecordingWrittenWithoutMessageIndexes) {
   ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan).ok());
 
   ASSERT_FALSE(reader.chunkIndexes().empty()) << "chunk indexes exist; only message indexes are absent";
-  EXPECT_TRUE(lacksMessageIndexes(reader.chunkIndexes()));
+  EXPECT_TRUE(reader.canReadInLogTimeOrder());
+  EXPECT_EQ(countDeliveredMessages(reader, mcap::ReadMessageOptions::ReadOrder::LogTimeOrder), 400u);
 }
 
 // Damaging the trailing magic forces readSummary() down the fallback scan, which synthesizes chunk indexes with
@@ -626,18 +927,7 @@ TEST(McapMessageIndexTest, SummaryReconstructedByFallbackScanLacksIndexes) {
 
   EXPECT_FALSE(reader.footer().has_value()) << "footer is unreadable, summary came from the scan";
   ASSERT_FALSE(reader.chunkIndexes().empty()) << "the scan synthesized chunk indexes";
-  EXPECT_TRUE(lacksMessageIndexes(reader.chunkIndexes()));
-}
-
-// LogTimeOrder without message indexes silently yields nothing, while FileOrder recovers every message.
-TEST(McapMessageIndexTest, LogTimeOrderYieldsNothingWithoutMessageIndexes) {
-  auto data = createTestMcap(/*message_count=*/400, /*chunked=*/true, /*with_message_index=*/false);
-  MemoryReadable readable(data);
-  mcap::McapReader reader;
-  ASSERT_TRUE(reader.open(readable).ok());
-  ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan).ok());
-
-  EXPECT_EQ(countDeliveredMessages(reader, mcap::ReadMessageOptions::ReadOrder::LogTimeOrder), 0u);
+  EXPECT_TRUE(reader.canReadInLogTimeOrder());
 }
 
 TEST(McapMessageIndexTest, FileOrderRecoversMessagesWithoutMessageIndexes) {
@@ -647,7 +937,7 @@ TEST(McapMessageIndexTest, FileOrderRecoversMessagesWithoutMessageIndexes) {
   ASSERT_TRUE(reader.open(readable).ok());
   ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan).ok());
 
-  ASSERT_TRUE(lacksMessageIndexes(reader.chunkIndexes()));
+  ASSERT_TRUE(reader.canReadInLogTimeOrder());
   EXPECT_EQ(countDeliveredMessages(reader, mcap::ReadMessageOptions::ReadOrder::FileOrder), 400u);
 }
 
@@ -661,8 +951,8 @@ TEST(McapMessageIndexTest, FileOrderRecoversFooterDamagedRecording) {
   ASSERT_TRUE(reader.open(readable).ok());
   ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan).ok());
 
-  ASSERT_TRUE(lacksMessageIndexes(reader.chunkIndexes()));
-  EXPECT_EQ(countDeliveredMessages(reader, mcap::ReadMessageOptions::ReadOrder::LogTimeOrder), 0u);
+  ASSERT_TRUE(reader.canReadInLogTimeOrder());
+  EXPECT_EQ(countDeliveredMessages(reader, mcap::ReadMessageOptions::ReadOrder::LogTimeOrder), 400u);
   EXPECT_EQ(countDeliveredMessages(reader, mcap::ReadMessageOptions::ReadOrder::FileOrder), 400u);
 }
 

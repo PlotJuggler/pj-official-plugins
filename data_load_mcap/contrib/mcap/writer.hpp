@@ -152,6 +152,14 @@ public:
    */
   virtual void flush() {}
 
+  /**
+   * @brief Returns the write status of this sink. Non-Success indicates that a
+   * previous write, flush, or close failed.
+   */
+  virtual Status status() const {
+    return StatusCode::Success;
+  }
+
 protected:
   virtual void handleWrite(const std::byte* data, uint64_t size) = 0;
 
@@ -173,10 +181,12 @@ public:
   void end() override;
   void flush() override;
   uint64_t size() const override;
+  Status status() const override;
 
 private:
   std::FILE* file_ = nullptr;
   uint64_t size_ = 0;
+  Status status_;
 };
 
 /**
@@ -191,10 +201,12 @@ public:
   void end() override;
   void flush() override;
   uint64_t size() const override;
+  Status status() const override;
 
 private:
   std::ostream& stream_;
   uint64_t size_ = 0;
+  Status status_;
 };
 
 /**
@@ -359,7 +371,8 @@ public:
 
   /**
    * @brief Write the MCAP footer, flush pending writes to the output stream,
-   * and reset internal state. The writer may be re-used with another call to open afterwards.
+   * and reset internal state. Check status() after close() for buffered write failures
+   * before reusing the writer with another call to open().
    */
   void close();
 
@@ -444,6 +457,12 @@ public:
    */
   void closeLastChunk();
 
+  /**
+   * @brief Returns the current write status of the writer (including any error
+   * latched during write(), flush(), or close()).
+   */
+  Status status() const;
+
   // The following static methods are used for serialization of records and
   // primitives to an output stream. They are not intended to be used directly
   // unless you are implementing a lower level writer or tests
@@ -503,6 +522,7 @@ private:
   Compression compression_ = Compression::None;
   uint64_t uncompressedSize_ = 0;
   bool opened_ = false;
+  Status lastStatus_;
 
   IWritable& getOutput();
   IChunkWriter* getChunkWriter();

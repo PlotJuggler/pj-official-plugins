@@ -2,8 +2,8 @@
 //
 // parallel_reader.hpp
 //
-// Parallel, memory-capped MCAP message reader for TIMESTAMP order (log-time,
-// forward and reverse). Decompresses chunks on a thread pool ahead of the merge
+// Parallel, memory-capped MCAP message reader for indexed files in file order or
+// forward and reverse log-time order. Decompresses chunks on a thread pool ahead of the merge
 // frontier, then emits messages in exactly the same order as the serial
 // IndexedMessageReader (verified against it by the parity tests).
 //
@@ -18,7 +18,7 @@
 //         budget is full we simply don't prefetch yet -> back-pressure).
 //   * Workers only decompress: read compressed bytes from a concurrent
 //     IReadable (ConcurrentFileReader), DecompressAll into an owned buffer, parse
-//     the trailing MessageIndex records into a sorted, filtered entry list, fulfill
+//     the decompressed records into a sorted, filtered entry list, fulfill
 //     a promise. Budget is released when the ReadyChunk is destroyed.
 //   * A k-way merge over per-chunk cursors emits the global (timestamp,
 //     RecordOffset) order, reusing mcap::RecordOffset's operators so tie-breaks
@@ -162,8 +162,13 @@ struct PMsgEntry {
 // budget credits back to the semaphore on destruction (RAII).
 struct ReadyChunk {
   RawByteArray bytes;
+  size_t recordsOffset = 0;
+  // Only for chunks containing exactly one Message record. Retaining this
+  // allocation must not retain the ReadyChunk or its prefetch credits.
+  std::shared_ptr<RawByteArray> singleMessage;
   std::vector<PMsgEntry> entries;
   Status status;
+  bool skipChunk = false;  // A local failure after locating a complete chunk record.
   std::shared_ptr<ByteSemaphore> sem;
   std::shared_ptr<ParallelStats> stats;
   uint64_t budgetHeld = 0;
@@ -176,8 +181,10 @@ struct ChunkPlan {
   Timestamp startTime = 0;
   Timestamp endTime = 0;
   ByteOffset chunkStartOffset = 0;
-  ByteOffset messageIndexEndOffset = 0;
+  ByteOffset chunkEndOffset = 0;
+  ByteOffset messageIndexEndOffset = 0;  // Physical adjacency for batching only.
   uint64_t uncompressedSize = 0;
+  bool raw = false;
 };
 
 // Canonical emit order: true if message A should be emitted before B.
@@ -237,6 +244,7 @@ public:
     // store the locked shared_ptr: pinning a chunk past the reader's byte-budget
     // eviction grows memory unboundedly.
     std::weak_ptr<const void> currentBuffer() const;
+    std::weak_ptr<const void> singleMessageBuffer() const;
 
     Iterator& operator++();
     void operator++(int);
@@ -269,12 +277,18 @@ private:
     size_t cursorId;
   };
 
-  std::function<bool(const HeapItem&, const HeapItem&)> makeHeapComparator();
+  struct Later {
+    bool reverse;
+    bool operator()(const HeapItem& a, const HeapItem& b) const {
+      return internal::messageOrderLess(b.timestamp, b.ro, a.timestamp, a.ro, reverse);
+    }
+  };
+  void advanceHeap(const Cursor& cursor);
+  const internal::ReadyChunkPtr& currentChunk() const;
+  using Result = std::promise<internal::ReadyChunkPtr>;
   void init();
-  void runChunkJob(size_t planIdx, uint64_t budgetHeld,
-                   std::shared_ptr<std::promise<internal::ReadyChunkPtr>> prom);
-  void orderEntries(std::vector<internal::PMsgEntry>& entries,
-                    const std::vector<std::pair<size_t, size_t>>& runs) const;
+  void runChunkJob(size_t planIdx, Result& result, const std::byte* batch);
+  void orderEntries(std::vector<internal::PMsgEntry>& entries) const;
   bool scheduleChunk(size_t planIdx, bool force);
   void prefetch();
   void addCursor(size_t planIdx);
@@ -300,9 +314,8 @@ private:
   BudgetDecision budget_;
 
   std::vector<Cursor> cursors_;
-  std::priority_queue<HeapItem, std::vector<HeapItem>,
-                      std::function<bool(const HeapItem&, const HeapItem&)>>
-    heap_;
+  std::vector<HeapItem> heap_;
+  size_t currentCursor_ = 0;
 
   Message curMessage_;
   std::optional<MessageView> curView_;
@@ -313,6 +326,7 @@ private:
   SchemaPtr emptySchema_;
   std::atomic<bool> cancelled_{false};
   Status status_;
+  Status skippedChunk_;  // Report a partial read even when later chunks succeeded.
 };
 
 // A self-contained multithreaded MCAP reader. It COMPOSES a McapReader (used via

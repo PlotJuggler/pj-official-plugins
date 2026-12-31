@@ -82,8 +82,8 @@ class McapSource : public PJ::FileSourceBase {
   static constexpr uint64_t kMaxMessageDecodedBytes = kMaxChunkUncompressedBytes;
 #else
   // Cold-path chunk cache budget of the MessageByteStore: 128 MiB holds tens of typical 4 MiB chunks, so a scrubbing
-  // consumer rarely re-decompresses. Only post-import lazy pulls populate it; eager import-time fetches come straight
-  // from the parallel reader's pinned chunk (zero-copy, no cache).
+  // consumer rarely re-decompresses. Only post-import lazy pulls populate it. Eager import-time fetches
+  // copy the payload from the pinned chunk without another decompression.
   static constexpr size_t kChunkCacheCapacityBytes = 128ULL * 1024 * 1024;
   // In-flight decompression budget of the parallel import.
   static constexpr uint64_t kParallelImportBudgetBytes = 256ULL * 1024 * 1024;
@@ -162,6 +162,11 @@ class McapSource : public PJ::FileSourceBase {
             std::string("cannot open MCAP file") + (multi_file ? " " + path : std::string{}) + ": " + st.message;
         runtimeHost().showError("MCAP import failed", msg);
         return PJ::unexpected(msg);
+      }
+      if (!reader->reader().footer()) {
+        runtimeHost().reportMessage(
+            PJ::DataSourceMessageLevel::kWarning,
+            "MCAP footer missing or damaged. Recovered records by scanning " + path);
       }
       readers.push_back(std::move(reader));
     }
@@ -334,11 +339,11 @@ class McapSource : public PJ::FileSourceBase {
 
     // The parallel reader decompresses chunks on a worker pool ahead of the merge frontier and pins each chunk only
     // while a message from it is being emitted. Every message hands the host a MessageByteFetcher:
-    //   * invoked eagerly during this loop, it returns a zero-copy view into the still-pinned decompressed bytes;
+    //   * invoked eagerly during this loop, it shares a large single-message buffer or copies just the payload;
     //   * invoked lazily after import, the pinned chunk is gone, so it falls back to the byte store's bounded cold
     //     re-decompression.
     // LinearMessageView (the indexless branch) exposes no status(), so this callback is that branch's only failure
-    // channel. Only problems that actually end the scan belong in first_problem (see
+    // channel. Only problems that make the import incomplete belong in first_problem (see
     // PJ::McapHelpers::problemIsTerminal); every problem is still surfaced to the user as a warning.
     std::optional<mcap::Status> first_problem;
     auto on_problem = [&](const mcap::Status& problem) {
@@ -475,16 +480,18 @@ class McapSource : public PJ::FileSourceBase {
       return true;
     };
 
-    // Serial file-order scan: the primary path for recordings without message indexes, and the recovery path when an
-    // indexed read fails outright (see shouldRetryInFileOrder below).
+    // Serial file-order scan: the primary path for recordings without usable chunk indexes, and the recovery path when
+    // an indexed read fails outright (see shouldRetryInFileOrder below).
     auto read_file_order = [&](mcap::ParallelReader& parallel_reader, const std::string& path) {
       // A chunk-free recording keeps every Message record uncompressed at a stable file offset, so each fetcher retains
       // only a small locator and re-reads its payload on demand: retention stays bounded however many object-topic
       // messages the host defers (the ObjectStore keeps those fetchers for the whole session). Only a chunked recording
-      // whose summary lacks message indexes pays a message-sized eager copy: its in-chunk messages have no stable file
+      // read through this fallback pays a message-sized eager copy: its in-chunk messages have no stable file
       // offset to re-read from.
       auto payload_store = std::make_shared<mcap::UnchunkedPayloadStore>(path);
-      auto messages = parallel_reader.reader().readMessages(on_problem, parallel_opts.read);
+      auto scan = parallel_opts.read;
+      scan.skipUnselectedChunks = false;  // Recovery must not trust the damaged index.
+      auto messages = parallel_reader.reader().readMessages(on_problem, scan);
       for (const auto& mv : messages) {
         if (mv.channel == nullptr || mv.message.data == nullptr) {
           continue;
@@ -528,14 +535,18 @@ class McapSource : public PJ::FileSourceBase {
         first_problem.reset();
         file_status = mcap::Status{};
 
-        // Recordings without Message Index records cannot be replayed in LogTimeOrder (the reader rejects it and the
-        // import would be silently empty): file order is the only deterministic order left. This is NOT the same as
-        // "has no chunk indexes", see PJ::McapHelpers::lacksMessageIndexes.
-        const bool lacks_message_indexes = PJ::McapHelpers::lacksMessageIndexes(parallel_reader.chunkIndexes());
-        parallel_opts.read.readOrder = lacks_message_indexes ? mcap::ReadMessageOptions::ReadOrder::FileOrder
-                                                             : mcap::ReadMessageOptions::ReadOrder::LogTimeOrder;
+        // Chunk scans support log-time replay even without per-message indexes.
+        const bool time_order = parallel_reader.reader().canReadInLogTimeOrder();
+        // Without channel indexes all overlapping chunks can be live at once.
+        // An indexed file can also contain individual definition-only chunks.
+        const auto& chunks = parallel_reader.chunkIndexes();
+        const bool unindexed = std::all_of(
+            chunks.begin(), chunks.end(), [](const auto& chunk) { return chunk.messageIndexOffsets.empty(); });
+        parallel_opts.capPolicy = unindexed ? mcap::MemoryCapPolicy::FallBackToSerial : mcap::MemoryCapPolicy::Adapt;
+        parallel_opts.read.readOrder = time_order ? mcap::ReadMessageOptions::ReadOrder::LogTimeOrder
+                                                  : mcap::ReadMessageOptions::ReadOrder::FileOrder;
 
-        if (lacks_message_indexes) {
+        if (!time_order) {
           read_file_order(parallel_reader, path);
           if (first_problem) {
             file_status = *first_problem;
@@ -558,11 +569,10 @@ class McapSource : public PJ::FileSourceBase {
           }
           file_status = messages.status();
 
-          // The summary advertised message indexes, but the index records themselves can be truncated or corrupt, and
-          // then the reader dies having produced nothing. A file-order scan never consults them, so it can still
-          // recover the whole file. Only taken when the first pass delivered nothing from THIS file, so nothing is
-          // ingested twice.
-          if (PJ::McapHelpers::shouldRetryInFileOrder(
+          // A serial scan can bypass damaged chunk indexes. Retry only before any delivery.
+          // Both paths check the same chunk CRC, so a replay cannot repair a CRC failure.
+          if (file_status.code != mcap::StatusCode::InvalidCrc &&
+              PJ::McapHelpers::shouldRetryInFileOrder(
                   file_status.ok(), msg_count - pushed_before, accepted_count - accepted_before,
                   runtimeHost().isStopRequested())) {
             runtimeHost().reportMessage(

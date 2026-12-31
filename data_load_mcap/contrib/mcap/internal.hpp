@@ -1,7 +1,9 @@
 #pragma once
 
+#include "crc32.hpp"
 #include "types.hpp"
 #include <cstring>
+#include <string_view>
 
 // Do not compile on systems with non-8-bit bytes
 static_assert(std::numeric_limits<unsigned char>::digits == 8);
@@ -186,6 +188,95 @@ inline std::string MagicToHex(const std::byte* data) {
   return internal::ToHex(data[0]) + internal::ToHex(data[1]) + internal::ToHex(data[2]) +
          internal::ToHex(data[3]) + internal::ToHex(data[4]) + internal::ToHex(data[5]) +
          internal::ToHex(data[6]) + internal::ToHex(data[7]);
+}
+
+inline Status VerifyChunkCrc(uint32_t expectedCrc, const std::byte* data, uint64_t size) {
+  if (expectedCrc == 0) {
+    return StatusCode::Success;
+  }
+  const uint32_t actual = crc32Final(crc32Update(CRC32_INIT, data, size));
+  if (actual != expectedCrc) {
+    const auto msg = StrCat("chunk CRC mismatch: expected ", expectedCrc, ", got ", actual);
+    return Status{StatusCode::InvalidCrc, msg};
+  }
+  return StatusCode::Success;
+}
+
+// Adapted from foxglove/mcap #1938. Scan only the fixed fields needed for
+// ordering. The caller retains the verified chunk and parses payloads on demand.
+template <typename Channels, typename Emit>
+Status ScanChunkMessages(const std::byte* data, uint64_t size, ByteOffset chunkStart,
+                         const Channels& selected, Timestamp start, Timestamp end, Emit emit) {
+  constexpr uint64_t header = 1 + 8;
+  constexpr uint64_t messageFields = 2 + 4 + 8 + 8;
+  for (uint64_t offset = 0; offset < size;) {
+    if (size - offset < header) {
+      return {StatusCode::InvalidRecord, StrCat("truncated record header in chunk at ", chunkStart)};
+    }
+    const auto length = ParseUint64(data + offset + 1);
+    const auto body = offset + header;
+    if (length > size - body) {
+      return {StatusCode::InvalidRecord, StrCat("record exceeds chunk at ", chunkStart)};
+    }
+    const auto opcode = OpCode(data[offset]);
+    if (opcode == OpCode::Message) {
+      if (length < messageFields) {
+        return {StatusCode::InvalidRecord, StrCat("short message in chunk at ", chunkStart)};
+      }
+      const auto timestamp = ParseUint64(data + body + 2 + 4);
+      if (timestamp >= start && timestamp < end && selected.count(ParseUint16(data + body))) {
+        emit(timestamp, offset);
+      }
+    } else if (opcode != OpCode::Schema && opcode != OpCode::Channel &&
+               opcode >= OpCode::Header && opcode <= OpCode::DataEnd) {
+      return {StatusCode::InvalidOpCode, StrCat("unexpected record in chunk at ", chunkStart)};
+    }
+    offset = body + length;
+  }
+  return StatusCode::Success;
+}
+
+// A topic filter may exclude every channel. A reference to an unknown channel
+// instead means the index cannot be trusted. Definition-only chunks have no index.
+inline Status ValidateChunkChannels(const ChunkIndex& ci,
+                                    const std::unordered_map<ChannelId, ChannelPtr>& channels) {
+  if (!ci.messageIndexOffsets.empty() && !ci.messageIndexLength) {
+    return Status{StatusCode::InvalidRecord,
+                  StrCat("zero message index length for chunk at ", ci.chunkStartOffset)};
+  }
+  if (ci.messageIndexOffsets.empty() && ci.messageIndexLength) {
+    return Status{StatusCode::NoMessageIndexesAvailable,
+                  StrCat("missing message indexes for chunk at ", ci.chunkStartOffset)};
+  }
+  for (const auto& [id, offset] : ci.messageIndexOffsets) {
+    // A shortened range can end cleanly between two MessageIndex records.
+    // Every advertised offset must still have room for a record header.
+    if (offset < ci.chunkStartOffset || offset - ci.chunkStartOffset < ci.chunkLength ||
+        ci.messageIndexLength < 9 ||
+        offset - ci.chunkStartOffset - ci.chunkLength > ci.messageIndexLength - 9) {
+      return Status{StatusCode::InvalidRecord,
+                    StrCat("message index outside range for chunk at ", ci.chunkStartOffset)};
+    }
+    if (!channels.count(id)) {
+      return Status{StatusCode::InvalidChannelId,
+                    StrCat("chunk at ", ci.chunkStartOffset, " references unknown channel ", id)};
+    }
+  }
+  return StatusCode::Success;
+}
+
+/**
+ * @brief Compares `sizeof(Magic)` bytes at `data` against the MCAP magic bytes.
+ *
+ * @param where Names the location of the bytes in the error message, e.g. "in Header".
+ * @return Success, or MagicMismatch with a message that includes the bytes found.
+ */
+inline Status CheckMagic(const std::byte* data, std::string_view where) {
+  if (std::memcmp(data, Magic, sizeof(Magic)) == 0) {
+    return StatusCode::Success;
+  }
+  const auto msg = StrCat("invalid magic bytes ", where, ": 0x", MagicToHex(data));
+  return Status{StatusCode::MagicMismatch, msg};
 }
 
 }  // namespace internal
