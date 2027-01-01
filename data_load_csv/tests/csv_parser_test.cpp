@@ -481,6 +481,89 @@ TEST(CsvTimestamp, ParseFractionalSeconds) {
   EXPECT_GT(*ts, 0.0);
 }
 
+// What a time column whose cells all look like `text` gets for it, in Unix seconds.
+double parseDetected(const std::string& text) {
+  return ParseWithType(text, DetectColumnType(text)).value_or(std::numeric_limits<double>::quiet_NaN());
+}
+
+constexpr double kTenOClockUtc = 1798452000.0;  // 2026-12-28 10:00:00 UTC
+
+TEST(CsvTimestamp, UtcOffsetIsApplied) {
+  for (const char* text :
+       {"2026-12-28T10:00:00Z", "2026-12-28T10:00:00+00:00", "2026-12-28T12:00:00+02:00", "2026-12-28T12:00:00+0200",
+        "2026-12-28 12:00:00+02", "2026-12-28 04:30:00-05:30", "2026-12-28 04:30:00 -0530", "2026/12/28 12:00:00+02:00",
+        "12/28/2026 12:00:00 +0200", "2026-12-28 12:00:00 +0200 CEST"}) {
+    EXPECT_DOUBLE_EQ(parseDetected(text), kTenOClockUtc) << text;
+    EXPECT_DOUBLE_EQ(AutoParseTimestamp(text).value_or(0.0), kTenOClockUtc) << text;
+  }
+}
+
+TEST(CsvTimestamp, FractionBeforeAnOffsetIsRead) {
+  const std::string digits = "123456789";
+  for (size_t count = 1; count <= digits.size(); ++count) {
+    const std::string fraction = "." + digits.substr(0, count);
+    for (const char* offset : {"", "Z", "+02:00", "+0200", "+02", "-05:30", " +02:00", " +0200 CEST"}) {
+      const std::string text = "2026-12-28T10:00:00" + fraction + offset;
+      EXPECT_NEAR(
+          parseDetected(text) - parseDetected(std::string("2026-12-28T10:00:00") + offset), std::stod("0" + fraction),
+          1e-6)
+          << text;
+    }
+  }
+}
+
+TEST(CsvTimestamp, OffsetAndFractionBefore1970) {
+  EXPECT_DOUBLE_EQ(parseDetected("1970-01-01T00:00:00.25+02:00"), -7199.75);
+  EXPECT_DOUBLE_EQ(parseDetected("1969-12-31T18:30:00.5-05:30"), 0.5);
+}
+
+// Text that is no offset after the time is ignored, and only a sign after a clock time starts an offset.
+TEST(CsvTimestamp, TextThatIsNoUtcOffsetIsIgnored) {
+  for (const char* tail :
+       {"", " UTC", " CET", " -", "+2", "-250", "+25:00", "+02:60", "+02:00:00", " -05.3", " 192.168.1.5:8080"}) {
+    EXPECT_DOUBLE_EQ(parseDetected(std::string("2026-12-28 10:00:00") + tail), kTenOClockUtc) << tail;
+  }
+  EXPECT_DOUBLE_EQ(parseDetected("2026-12-28+02:00"), kTenOClockUtc - 36000.0);
+  EXPECT_EQ(DetectColumnType("1:2.5:3").type, ColumnType::STRING);
+}
+
+// What `datetime.now(timezone.utc).isoformat()` writes: no fraction on a whole second.
+TEST(CsvParse, IsoTimestampsWithOffsetKeepTheirFraction) {
+  CsvParseConfig config;
+  config.time_column_index = 0;
+  const auto result = ParseCsvData(
+      "time,a\n"
+      "2026-12-28T10:00:00+00:00,1\n"
+      "2026-12-28T10:00:00.100000+00:00,2\n"
+      "2026-12-28T12:00:00.200000+02:00,3\n"
+      "2026-12-28T10:00:00.300000,4\n",
+      config);
+  ASSERT_TRUE(result.success);
+  EXPECT_TRUE(result.warnings.empty());
+  ASSERT_EQ(result.columns[1].numeric_points.size(), 4u);
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_NEAR(result.columns[1].numeric_points[i].first, kTenOClockUtc + 0.1 * static_cast<double>(i), 1e-6);
+  }
+}
+
+TEST(CsvTimestamp, FractionIsReadWhenTheFirstRowHasNone) {
+  EXPECT_DOUBLE_EQ(
+      *ParseWithType("2026-12-28 10:00:00.25", DetectColumnType("2026-12-28 10:00:00")), kTenOClockUtc + 0.25);
+  EXPECT_DOUBLE_EQ(*ParseWithType("10:00:00.25", DetectColumnType("10:00:00")), 36000.25);
+  EXPECT_DOUBLE_EQ(
+      *ParseCombinedDateTime("2026-12-28", "10:00:00.25", DetectColumnType("2026-12-28"), DetectColumnType("10:00:00")),
+      kTenOClockUtc + 0.25);
+}
+
+// A time of day keeps its clock value; next to a date it is an instant, so the offset counts.
+TEST(CsvTimestamp, OffsetOfATimeColumnCountsOnlyWithADate) {
+  EXPECT_DOUBLE_EQ(parseDetected("12:00:00.25+02:00"), 43200.25);
+  EXPECT_DOUBLE_EQ(
+      *ParseCombinedDateTime(
+          "2026-12-28", "12:00:00.25+02:00", DetectColumnType("2026-12-28"), DetectColumnType("12:00:00.25+02:00")),
+      kTenOClockUtc + 0.25);
+}
+
 TEST(CsvTimestamp, Trim) {
   EXPECT_EQ(Trim("  hello  "), "hello");
   EXPECT_EQ(Trim("\t\n"), "");
@@ -624,6 +707,24 @@ TEST(CsvFormatParseTimestamp, ReadsAShortFraction) {
   const auto hundredths = FormatParseTimestamp("2024-03-05 10:00:01.25", "yyyy-MM-dd hh:mm:ss.zz");
   ASSERT_TRUE(hundredths.has_value());
   EXPECT_NEAR(*hundredths - *base, 0.25, 1e-6);
+}
+
+TEST(CsvFormatParseTimestamp, UtcOffsetAfterTheFormatIsApplied) {
+  EXPECT_DOUBLE_EQ(*FormatParseTimestamp("28.12.2026 12:00:00+02:00", "dd.MM.yyyy hh:mm:ss"), kTenOClockUtc);
+  EXPECT_DOUBLE_EQ(
+      *FormatParseTimestamp("28.12.2026 04:30:00.25 -0530", "dd.MM.yyyy hh:mm:ss.zzz"), kTenOClockUtc + 0.25);
+  EXPECT_DOUBLE_EQ(*FormatParseTimestamp("28.12.2026 12:00+02:00", "dd.MM.yyyy hh:mm"), kTenOClockUtc);
+  // The format leaves the fraction out, not the offset.
+  EXPECT_DOUBLE_EQ(*FormatParseTimestamp("28.12.2026 12:00:00.25+02:00", "dd.MM.yyyy hh:mm:ss"), kTenOClockUtc);
+}
+
+// Whatever the format itself reads is not read again as an offset.
+TEST(CsvFormatParseTimestamp, TextReadByTheFormatIsNoUtcOffset) {
+  EXPECT_DOUBLE_EQ(*FormatParseTimestamp("2026-12-28 12:00:00+0200", "yyyy-MM-dd hh:mm:ss%z"), kTenOClockUtc);
+  EXPECT_DOUBLE_EQ(*FormatParseTimestamp("2026-12-28 10:00:00+02:00", "yyyy-MM-dd hh:mm:ss+02:00"), kTenOClockUtc);
+  EXPECT_DOUBLE_EQ(*FormatParseTimestamp("10:00:00-12-28-2026", "hh:mm:ss-MM-dd-yyyy"), kTenOClockUtc);
+  // Without colons a dash separates fields: this is 5 hundredths, not five hours.
+  EXPECT_DOUBLE_EQ(*FormatParseTimestamp("2026-12-28 10-00-00-05", "yyyy-MM-dd hh-mm-ss"), kTenOClockUtc);
 }
 
 // --- ForEachRecord ---
